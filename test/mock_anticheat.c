@@ -1250,6 +1250,59 @@ int openat(int dirfd, const char *path, int flags, ...)
     }
 }
 
+/* raw syscall(): #96 ac_open_regular() calls syscall(SYS_openat2, ...)
+ * directly, which bypasses open()/openat()/openat64() interposition.
+ * Intercept ONLY SYS_openat2 to preserve the AC_MOCK_MANIFEST injection;
+ * everything else is forwarded. (Our code uses raw syscall solely for
+ * openat2; libc internals use __syscall, not syscall@plt.) */
+long syscall(long number, ...)
+{
+    static long (*real_syscall)(long, ...);
+    va_list ap;
+    if (!real_syscall)
+        real_syscall = dlsym(RTLD_NEXT, "syscall");
+    va_start(ap, number);
+#ifdef SYS_openat2
+    if (number == SYS_openat2) {
+        int dirfd = va_arg(ap, int);
+        const char *path = va_arg(ap, const char *);
+        void *how = va_arg(ap, void *);
+        size_t hsz = va_arg(ap, size_t);
+        (void)dirfd;
+        if (getenv("AC_MOCK_MANIFEST") && path && strstr(path, "mock_layer.json")) {
+            int fd = make_fake_manifest_fd();
+            va_end(ap);
+            if (fd >= 0) return fd;
+            return real_syscall ? real_syscall(number, dirfd, path, how, hsz) : -1;
+        }
+        va_end(ap);
+        return real_syscall ? real_syscall(number, dirfd, path, how, hsz) : -1;
+    }
+#endif
+#ifdef SYS_pidfd_open
+    if (number == SYS_pidfd_open) {
+        int pid = va_arg(ap, int); unsigned int pflags = va_arg(ap, unsigned int);
+        va_end(ap);
+        return real_syscall ? real_syscall(number, pid, pflags) : -1;
+    }
+#endif
+#ifdef SYS_pidfd_send_signal
+    if (number == SYS_pidfd_send_signal) {
+        int pidfd = va_arg(ap, int); int sig = va_arg(ap, int);
+        void *info = va_arg(ap, void *); unsigned int sflags = va_arg(ap, unsigned int);
+        va_end(ap);
+        return real_syscall ? real_syscall(number, pidfd, sig, info, sflags) : -1;
+    }
+#endif
+    {
+        /* final fallthrough: forward six long varargs; nothing is zeroed. */
+        long a1 = va_arg(ap, long), a2 = va_arg(ap, long), a3 = va_arg(ap, long);
+        long a4 = va_arg(ap, long), a5 = va_arg(ap, long), a6 = va_arg(ap, long);
+        va_end(ap);
+        return real_syscall ? real_syscall(number, a1, a2, a3, a4, a5, a6) : -1;
+    }
+}
+
 int openat64(int dirfd, const char *path, int flags, ...)
 {
     static int (*real)(int, const char *, int, ...);
