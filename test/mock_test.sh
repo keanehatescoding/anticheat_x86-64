@@ -275,6 +275,19 @@ expect_out "start: mismatched version error names module's version" \
 expect_out "start: mismatched version error refuses to start" \
     "refusing to start" env AC_MOCK_VERSION=99 ./anticheat start --foreground
 
+# The handshake is not start-only (#29): every subcommand that opens the
+# device must refuse a stale module before it parses structs whose layout
+# may differ from what that module speaks.
+expect_rc  "status: mismatched version fails fast" 1 \
+    env AC_MOCK_VERSION=99 ./anticheat status
+expect_out "status: mismatch error names both versions" \
+    "version mismatch" env AC_MOCK_VERSION=99 ./anticheat status
+expect_rc  "scan: mismatched version fails fast" 1 \
+    env AC_MOCK_VERSION=99 ./anticheat scan --pid 1
+expect_out "protect: mismatch error names the daemon's version" \
+    "AC_IOCTL_VERSION=$daemon_ioctl_version" \
+    env AC_MOCK_VERSION=99 ./anticheat protect --pid 1
+
 echo "== monitoring daemon (start --foreground) =="
 # --preserve-status: report the command's own exit status; a clean exit after
 # SIGTERM is rc=0, a hang is caught by -k (SIGKILL -> 137).
