@@ -178,7 +178,10 @@ static unsigned int clamp_vma_count(unsigned int n)
     return n;
 }
 
-static int ac_open(void)
+static int ioctl_ok(unsigned long req, void *arg);   /* defined just below */
+static void ac_check_abi_version(const char *verb);
+
+static int ac_open(const char *verb)
 {
     dev_fd = open(AC_DEV_PATH, O_RDWR | O_CLOEXEC);
     if (dev_fd < 0)
@@ -187,6 +190,14 @@ static int ac_open(void)
     /* O_CLOEXEC atomically sets FD_CLOEXEC, but set it explicitly too for
      * kernels that ignore the flag and as defense in depth after the open. */
     fcntl(dev_fd, F_SETFD, FD_CLOEXEC);
+    /* ABI version handshake at the one place every device-using subcommand
+     * goes through (issue #29): it used to live only in cmd_start(), so
+     * status/protect/unprotect/list/scan/syscalls/modules/events/lock could
+     * all misparse structs from a stale module -- garbage fields, or an
+     * out-of-range count that the clamp helpers then silently truncate --
+     * while start alone refused to run. `verb` keeps start's original
+     * "refusing to start" wording intact. */
+    ac_check_abi_version(verb);
     return dev_fd;
 }
 
@@ -205,6 +216,25 @@ static int ioctl_ok(unsigned long req, void *arg)
     if (r < 0)
         fprintf(stderr, "ioctl %#lx failed: %s\n", req, strerror(errno));
     return r;
+}
+
+/* Fail closed before any subcommand interprets a struct whose layout the
+ * loaded module may disagree with. A mismatch is a build/deployment error,
+ * never something a command should paper over with clamps or partial reads.
+ * `verb` is only for the error message ("start" vs. the other commands). */
+static void ac_check_abi_version(const char *verb)
+{
+    struct ac_status st;
+
+    if (ioctl_ok(AC_IOCTL_STATUS, &st) < 0)
+        die("cannot query module status via %s -- refusing to %s",
+            AC_DEV_PATH, verb);
+    if (st.version != AC_IOCTL_VERSION)
+        die("ioctl ABI version mismatch: daemon built for "
+            "AC_IOCTL_VERSION=%d, but the loaded kernel module reports "
+            "version=%llu -- refusing to %s. Rebuild/reload a matching "
+            "daemon and module pair.",
+            AC_IOCTL_VERSION, st.version, verb);
 }
 
 static const char *ev_type_str(unsigned int t)
@@ -260,7 +290,7 @@ static int cmd_status(void)
 {
     struct ac_status st;
 
-    ac_open();
+    ac_open("operate");
     if (ioctl_ok(AC_IOCTL_STATUS, &st) < 0)
         return 1;
     printf("anticheat kernel module\n");
@@ -469,7 +499,7 @@ static int cmd_protect(int argc, char **argv)
     if (ref_pid >= 0 && pid < 0)
         die("usage: --ns-of requires --pid");
 
-    ac_open();
+    ac_open("operate");
     if (comm) {
         int pids[256];
         int protected_count = 0;
@@ -545,7 +575,7 @@ static int cmd_unprotect(int argc, char **argv)
     if (pid < 0)
         die("usage: anticheat unprotect --pid N [--ns-of REFPID]");
 
-    ac_open();
+    ac_open("operate");
     memset(&id, 0, sizeof(id));
     id.pid = pid;
     id.ref_pid = ref_pid;
@@ -561,7 +591,7 @@ static int cmd_list(void)
     struct ac_prot_list pl;
     unsigned int i;
 
-    ac_open();
+    ac_open("operate");
     memset(&pl, 0, sizeof(pl));
     if (ioctl_ok(AC_IOCTL_LIST_PROTECTED, &pl) < 0)
         return 1;
@@ -2284,7 +2314,7 @@ static int cmd_scan(int argc, char **argv)
             "[--check-hooks] [--check-preload] [--check-vklayers] "
             "[--check-implicit-layers]");
 
-    ac_open();
+    ac_open("operate");
     memset(&b, 0, sizeof(b));
     b.pid = pid;
     b.ref_pid = ref_pid;
@@ -2474,7 +2504,7 @@ static int cmd_syscalls(void)
 {
     struct ac_syscall_check c;
 
-    ac_open();
+    ac_open("operate");
     memset(&c, 0, sizeof(c));
     if (ioctl(dev_fd, AC_IOCTL_CHECK_SYSCALLS, &c) < 0) {
         if (errno == ENODEV)
@@ -2646,7 +2676,7 @@ static int cmd_modules(void)
 {
     long hidden;
 
-    ac_open();
+    ac_open("operate");
     hidden = crosscheck_modules(1);
     ac_close();
     if (hidden < 0)
@@ -2846,7 +2876,7 @@ static int cmd_events(int argc, char **argv)
         if (strcmp(argv[i], "--watch") == 0)
             watch = 1;
 
-    ac_open();
+    ac_open("operate");
     for (;;) {
         struct ac_event_list el;
 
@@ -2871,7 +2901,7 @@ static int cmd_events(int argc, char **argv)
 /* ------------------------------------------------------------------ */
 static int cmd_lock(int lock)
 {
-    ac_open();
+    ac_open("operate");
     if (ioctl_ok(lock ? AC_IOCTL_LOCK : AC_IOCTL_UNLOCK, NULL) < 0)
         return 1;
     printf("module %s (rmmod will %s while pinned)\n",
@@ -5240,25 +5270,11 @@ static int cmd_start(int argc, char **argv)
     if (geteuid() != 0)
         die("anticheat start must run as root");
 
-    ac_open();   /* holds /dev/anticheat open -> module pinned while we live */
-
-    /* ABI version handshake: fail fast, before forking into the
-     * background, rather than let a stale module/daemon pairing surface
-     * later as confusing runtime behavior (struct layout mismatches,
-     * garbage fields, ...). See issue #64. */
-    {
-        struct ac_status st;
-
-        if (ioctl_ok(AC_IOCTL_STATUS, &st) < 0)
-            die("cannot query module status via %s -- refusing to start",
-                AC_DEV_PATH);
-        if (st.version != AC_IOCTL_VERSION)
-            die("ioctl ABI version mismatch: daemon built for "
-                "AC_IOCTL_VERSION=%d, but the loaded kernel module reports "
-                "version=%llu -- refusing to start. Rebuild/reload a "
-                "matching daemon and module pair.",
-                AC_IOCTL_VERSION, st.version);
-    }
+    /* ac_open() does the ABI handshake here, before forking into the
+     * background, so a stale module/daemon pairing fails fast instead of
+     * surfacing later as confusing runtime behavior (struct layout
+     * mismatches, garbage fields, ...). See issues #64 and #29. */
+    ac_open("start");   /* holds /dev/anticheat open -> module pinned while we live */
 
     if (!foreground) {
         /* Classic double-fork daemonization: the first child exits right
