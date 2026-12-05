@@ -70,6 +70,95 @@ static void test_openat2_enosys_eperm(int dirfd, const char *inside) {
     ac_openat2_probe();
 }
 
+
+/* PR1b: start-time source injectable; mismatch => skip, not clean/finding. */
+static unsigned long long fake_start_value;
+static int fake_start_calls;
+static unsigned long long fake_start_seq[4];
+static int fake_start_len;
+static int fake_start_time(int pid, unsigned long long *out) {
+    (void)pid;
+    unsigned long long v;
+    if (fake_start_len > 0) {
+        int i = fake_start_calls < fake_start_len ? fake_start_calls : fake_start_len - 1;
+        v = fake_start_seq[i];
+    } else { v = fake_start_value; }
+    fake_start_calls++; *out = v; return 0;
+}
+
+static void test_comm_paren_parse(void) {
+    unsigned long long v = 0;
+    const char *stat = "123 (a) 1 2 (b) S 1 1 1 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 123456";
+    CHECK(ac_parse_start_time(stat, &v) == 0 && v == 123456, "comm 'a) 1 2 (b': last-')' parse, field-22");
+    CHECK(ac_parse_start_time("7 (x) 999 999) S 1 1 1 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 4242", &v) == 0 && v == 4242,
+          "fields inside comm ignored; last-')' used");
+    CHECK(ac_parse_start_time("123 (no-close S 1", &v) < 0, "no ')' rejected");
+    CHECK(ac_parse_start_time("123 (x) S", &v) < 0, "too few fields rejected");
+    CHECK(ac_parse_start_time("123 (x) S 1 1 1 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 notanumber", &v) < 0, "non-numeric field-22 rejected");
+    CHECK(ac_parse_start_time("123 (x) S 1 1 1 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0", &v) < 0, "zero field-22 rejected");
+    CHECK(ac_parse_start_time("123 (x) S 1 1 1 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 99999999999999999999999999", &v) < 0, "ERANGE field-22 rejected");
+}
+
+static void test_start_time(void) {
+    unsigned long long real_t = 0, got = 0, out = 0;
+    int selfpid = (int)getpid();
+    int fd;
+
+    CHECK(ac_proc_start_time(selfpid, &real_t) == 0 && real_t != 0, "ac_proc_start_time field-22");
+    fake_start_value = 424242; fake_start_calls = 0; fake_start_len = 0;
+    ac_set_start_time_reader(fake_start_time);
+    CHECK(ac_proc_start_time(selfpid, &got) == 0 && got == 424242, "start-time source injectable");
+    CHECK(fake_start_calls == 1, "injected reader used once");
+
+    fake_start_value = 777; fake_start_calls = 0; fake_start_len = 0;
+    fd = ac_open_proc_regular(selfpid, "stat", O_RDONLY, AC_START_CAPTURE, &out);
+    CHECK(fd >= 0, "ac_open_proc_regular beneath /proc/<pid>");
+    if (fd >= 0) { CHECK(out == 777, "start_out returned"); close(fd); }
+
+    /* MAIN GAP #29: expected_start differs from live => -1 not clean. */
+    fake_start_value = 100; fake_start_calls = 0; fake_start_len = 0;
+    fd = ac_open_proc_regular(selfpid, "stat", O_RDONLY, 100, NULL);
+    CHECK(fd >= 0, "expected_start provided + stable => ok");
+    if (fd >= 0) close(fd);
+    fake_start_seq[0]=999; fake_start_seq[1]=999; fake_start_len=2; fake_start_calls=0;
+    fd = ac_open_proc_regular(selfpid, "stat", O_RDONLY, 100, NULL);
+    CHECK(fd < 0, "reuse discovery->call => -1 not clean/finding");
+    if (fd >= 0) close(fd);
+    /* (100,100,999,999): stable before, mismatch after open */
+    fake_start_seq[0]=100; fake_start_seq[1]=100; fake_start_seq[2]=999; fake_start_seq[3]=999; fake_start_len=4; fake_start_calls=0;
+    fd = ac_open_proc_regular(selfpid, "stat", O_RDONLY, AC_START_CAPTURE, NULL);
+    CHECK(fd < 0, "start-time mismatch => skip -1, never clean/finding");
+    if (fd >= 0) close(fd);
+    /* (100,999): mismatch */
+    fake_start_seq[0]=100; fake_start_seq[1]=999; fake_start_len=2; fake_start_calls=0;
+    fd = ac_open_proc_regular(selfpid, "stat", O_RDONLY, 100, NULL);
+    CHECK(fd < 0, "reuse before/after open => -1 not clean/finding");
+    if (fd >= 0) close(fd);
+
+    /* check #4: openat2 ENOSYS -> fallback; start-time checks STILL run;
+     * ENOSYS + mismatch => -1, not clean/finding. */
+    ac_set_openat2_force_enosys(1);
+    ac_set_start_time_reader(fake_start_time);
+    fake_start_value = 555; fake_start_calls = 0; fake_start_len = 0;
+    fd = ac_open_proc_regular(selfpid, "stat", O_RDONLY, AC_START_CAPTURE, &out);
+    CHECK(fd >= 0, "openat2 ENOSYS + PR1b start-time checks still run");
+    if (fd >= 0) { CHECK(out == 555, "start_out on ENOSYS fallback"); close(fd); }
+    /* {1,1,2,2} mismatching sequence */
+    fake_start_seq[0]=1; fake_start_seq[1]=1; fake_start_seq[2]=2; fake_start_seq[3]=2;
+    fake_start_len = 4; fake_start_calls = 0;
+    fd = ac_open_proc_regular(selfpid, "stat", O_RDONLY, AC_START_CAPTURE, NULL);
+    CHECK(fd < 0, "ENOSYS fallback + start-time mismatch => -1, not clean");
+    if (fd >= 0) close(fd);
+    /* reset */
+    ac_set_openat2_force_enosys(0);
+    ac_openat2_probe();
+    ac_set_start_time_reader(NULL);
+
+    /* invalid pid */
+    ac_openat2_probe();
+    CHECK(ac_proc_start_time(-1, &got) < 0, "invalid pid start-time fails");
+}
+
 int main(void) {
     char tmpl[] = "/tmp/ac_open_test.XXXXXX";
     char *d = mkdtemp(tmpl);
@@ -112,19 +201,15 @@ int main(void) {
         close(fd);
     }
 
-    /* symlink escape rejected STRICT (requires openat2; skip on fallback) */
-    if (ac_openat2_probe()) {
-        fd = ac_open_regular(dirfd, "escape", O_RDONLY, AC_OPEN_STRICT);
-        CHECK(fd < 0, "STRICT rejects symlink escape outside dirfd");
-        /* `..` escape rejected STRICT */
-        fd = ac_open_regular(dirfd, "../" "x", O_RDONLY, AC_OPEN_STRICT); /* harmless nonexistent */
-        CHECK(fd < 0, "STRICT rejects `..` escape");
-        /* absolute path rejected STRICT (BENEATH rejects absolute) */
-        fd = ac_open_regular(dirfd, out, O_RDONLY, AC_OPEN_STRICT);
-        CHECK(fd < 0, "STRICT rejects absolute path");
-    } else {
-        printf("ok: SKIP BENEATH assertions (openat2 unavailable; fallback active)\n");
-    }
+    /* symlink escape rejected STRICT */
+    fd = ac_open_regular(dirfd, "escape", O_RDONLY, AC_OPEN_STRICT);
+    CHECK(fd < 0, "STRICT rejects symlink escape outside dirfd");
+    /* `..` escape rejected STRICT */
+    fd = ac_open_regular(dirfd, "../" "x", O_RDONLY, AC_OPEN_STRICT); /* harmless nonexistent */
+    CHECK(fd < 0, "STRICT rejects `..` escape");
+    /* absolute path rejected STRICT (BENEATH rejects absolute) */
+    fd = ac_open_regular(dirfd, out, O_RDONLY, AC_OPEN_STRICT);
+    CHECK(fd < 0, "STRICT rejects absolute path");
     /* FOLLOW still allows symlink escape for normal symlinks */
     fd = ac_open_regular(AT_FDCWD, link, O_RDONLY, AC_OPEN_FOLLOW);
     CHECK(fd >= 0, "FOLLOW follows normal symlink");
@@ -180,6 +265,9 @@ int main(void) {
         CHECK(fd < 0, "symlinked manifest rejected in STRICT");
         if (d2 >= 0) close(d2);
     }
+
+    test_comm_paren_parse();
+    test_start_time();
 
     test_openat2_enosys_eperm(dirfd, "inside.txt");
 
