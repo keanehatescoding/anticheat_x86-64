@@ -35,3 +35,7 @@ server/*.db-wal
 server/*.db-shm
 server/__pycache__/
 server/stress-failure-artifacts/
+
+# new test binaries (#96)
+test/ac_open_regular_test
+test/ac_open_proc_regular_real
