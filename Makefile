@@ -208,13 +208,6 @@ ioctl-fuzz: test/ioctl_fuzz
 test/ioctl_fuzz: test/ioctl_fuzz.c src/anticheat.h
 	$(CC) $(CFLAGS) -o $@ $< $(LDFLAGS)
 
-# ac_open_regular() openat2 hardening unit test (#96)
-ac-open-regular-test: test/ac_open_regular_test
-	./test/ac_open_regular_test
-
-test/ac_open_regular_test: test/ac_open_regular_test.c src/ac_open.c src/ac_open.h
-	$(CC) $(CFLAGS) -o $@ test/ac_open_regular_test.c src/ac_open.c $(LDFLAGS)
-
 # baseline-file unit test (#51): pulls anticheat_daemon.c in directly (no
 # kernel/mock scan involved -- baseline_save_record()/baseline_load_records()/
 # baseline_find_record() are pure file I/O) and proves a second (inode,
@@ -222,6 +215,21 @@ test/ac_open_regular_test: test/ac_open_regular_test.c src/ac_open.c src/ac_open
 # the first, and (#86) that a baselined mapping split with madvise() is
 # still verified as one run -- patched-then-split is a mismatch, a hole
 # in the baselined range is unverifiable/CRIT. See test/baseline_test.c.
+# ac_open_regular() openat2 hardening unit test (#96)
+ac-open-regular-test: test/ac_open_regular_test
+	./test/ac_open_regular_test
+
+test/ac_open_regular_test: test/ac_open_regular_test.c src/ac_open.c src/ac_open.h
+	$(CC) $(CFLAGS) -o $@ test/ac_open_regular_test.c src/ac_open.c $(LDFLAGS)
+
+# REAL-KERNEL no-mock smoke test (#96 PR1b, #82); NOT in `make ci`.
+# PRECONDITION ptrace for /proc/<pid>/mem; see test header (Yama ptrace_scope=1, CAP_SYS_PTRACE in prod); `make real-test`.
+real-test: test/ac_open_proc_regular_real
+	./test/ac_open_proc_regular_real --self-fork
+
+test/ac_open_proc_regular_real: test/ac_open_proc_regular_real.c src/ac_open.c src/ac_open.h
+	$(CC) $(CFLAGS) -o $@ test/ac_open_proc_regular_real.c src/ac_open.c $(LDFLAGS)
+
 baseline-test: test/baseline_test
 	./test/baseline_test
 
@@ -306,7 +314,7 @@ ci:
 
 clean:
 	@if [ -d $(KDIR) ]; then $(MAKE) -C $(KDIR) M=$(PWD) clean; fi
-	rm -f anticheat test/ac_open_regular_test test/libmock_anticheat.so test/priv_drop_test test/render_hook_test test/mount_ns_probe test/anon_exec_test test/thread_exit_migration_test test/thread_spawn_after_protect_test test/clone_vm_exec_test test/process_vm_test test/pagination_test test/ioctl_fuzz test/baseline_test test/ac_report_status_test test/ac_report_url_test test/daemon_robustness_test test/libwaitpid_eintr_fault.so
+	rm -f anticheat test/ac_open_regular_test test/ac_open_proc_regular_real test/libmock_anticheat.so test/priv_drop_test test/render_hook_test test/mount_ns_probe test/anon_exec_test test/thread_exit_migration_test test/thread_spawn_after_protect_test test/clone_vm_exec_test test/process_vm_test test/pagination_test test/ioctl_fuzz test/baseline_test test/ac_report_status_test test/ac_report_url_test test/daemon_robustness_test test/libwaitpid_eintr_fault.so
 	rm -rf test/lld
 
 install: all
@@ -336,4 +344,4 @@ install-deck: all
 uninstall-deck:
 	rm -rf $(DECK_PREFIX)
 
-.PHONY: all module daemon mock ac-open-regular-test test-mock priv-drop-test render-hook-test lld-render-lib mount-ns-test thread-exit-migration-test thread-spawn-after-protect-test clone-vm-exec-test process-vm-test pagination-test ioctl-fuzz baseline-test ac-report-status-test ac-report-url-test daemon-robustness-test ci clean install uninstall install-deck uninstall-deck
+.PHONY: all module daemon mock ac-open-regular-test real-test test-mock priv-drop-test render-hook-test lld-render-lib mount-ns-test thread-exit-migration-test thread-spawn-after-protect-test clone-vm-exec-test process-vm-test pagination-test ioctl-fuzz baseline-test ac-report-status-test ac-report-url-test daemon-robustness-test ci clean install uninstall install-deck uninstall-deck

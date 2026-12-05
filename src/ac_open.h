@@ -62,4 +62,39 @@ int  ac_openat2_probe(void); /* one-time: ENOSYS/EPERM -> unavailable.
                                   Call ONCE at startup before spawning
                                   threads; flag is _Atomic relaxed. */
 
+
+/*
+ * PR1b (#96/#29): pid-reuse-safe opening of plain procfs files.
+ * ac_proc_start_time reads /proc/<pid>/stat field 22 (starttime); source
+ * INJECTABLE (ac_set_start_time_reader). ac_proc_dirfd opens /proc/<pid>
+ * O_PATH|O_DIRECTORY|O_CLOEXEC; openat2(RESOLVE_BENEATH) rejects absolute
+ * so files are opened RELATIVE. ac_pidfd_open/ac_pidfd_alive (pidfd);
+ * pidfd does NOT close discovery->open reuse; start-time still checked.
+ * ac_open_proc_regular(pid,name,flags,expected_start,start_out):
+ *   1. use expected_start (caller-supplied) or capture field-22 now if
+ *      AC_START_CAPTURE(0); no caller currently supplies a real
+ *      discovery-time; kernel scan ABI carries no starttime; 2. open
+ *      dirfd; 3. verify ==t0; 4. open `name` relative AC_OPEN_STRICT;
+ *      5. re-verify ==t0 + liveness after open. mismatch/death/error:
+ *      log (rate-limited) + -1; NEVER clean/finding; caller skips.
+ *      mem fd bound to mm at open; race only at open. field-22 does NOT
+ *      change on exec(); exec between discovery and open passes + mem
+ *      opens the new image (different race). start-time needs no new
+ *      syscall; works on openat2-less fallback. stderr rate-limited.
+ * map_files/exe/root intentionally exempt; exe/comm/status/map_files/
+ * ld_inject_vars/map_file_identity + render unconverted.
+ * NOTE seccomp #34: openat2 + pidfd_open + pidfd_send_signal.
+ */
+typedef int (*ac_start_time_fn)(int pid, unsigned long long *out);
+void ac_set_start_time_reader(ac_start_time_fn fn);
+int  ac_proc_start_time(int pid, unsigned long long *out);
+int  ac_parse_start_time(const char *stat, unsigned long long *out);
+int  ac_proc_dirfd(int pid);
+int  ac_pidfd_open(int pid);
+int  ac_pidfd_alive(int pidfd);
+int  ac_open_proc_regular(int pid, const char *name, int flags,
+                          unsigned long long expected_start,
+                          unsigned long long *start_out);
+#define AC_START_CAPTURE 0ULL
+
 #endif /* AC_OPEN_H */

@@ -296,6 +296,9 @@ static int is_environ_path(const char *path)
     if (!slash) return 0;
     return strcmp(slash, "/environ") == 0;
 }
+static int is_environ_path_or_bare(const char *path) {
+    return is_environ_path(path) || (path && strcmp(path, "environ") == 0);
+}
 static int is_mem_path(const char *path)
 {
     if (!path) return 0;
@@ -303,6 +306,9 @@ static int is_mem_path(const char *path)
     const char *slash = strchr(path+6, '/');
     if (!slash) return 0;
     return strcmp(slash, "/mem") == 0;
+}
+static int is_mem_path_or_bare(const char *path) {
+    return is_mem_path(path) || (path && strcmp(path, "mem") == 0);
 }
 static int __attribute__((unused)) is_manifest_json_path(const char *path)
 {
@@ -1275,8 +1281,19 @@ long syscall(long number, ...)
             if (fd >= 0) return fd;
             return real_syscall ? real_syscall(number, dirfd, path, how, hsz) : -1;
         }
+        if (getenv("AC_MOCK_ENVIRON") && is_environ_path_or_bare(path)) {
+            int fd = make_fake_environ_fd();
+            va_end(ap);
+            if (fd >= 0) return fd;
+            return real_syscall ? real_syscall(number, dirfd, path, how, hsz) : -1;
+        }
         va_end(ap);
-        return real_syscall ? real_syscall(number, dirfd, path, how, hsz) : -1;
+        {
+            long r = real_syscall ? real_syscall(number, dirfd, path, how, hsz) : -1;
+            if (r >= 0 && getenv("AC_MOCK_HOOK_LIB") && is_mem_path_or_bare(path))
+                track_mem_fd((int)r);
+            return r;
+        }
     }
 #endif
 #ifdef SYS_pidfd_open

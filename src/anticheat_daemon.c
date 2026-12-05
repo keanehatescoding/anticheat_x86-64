@@ -1090,10 +1090,8 @@ static void baseline_check_run(const struct ac_bl_vma *v, int i, int j,
         if (r->offset == rs && r->size == run_len)
             res->len_changed = 0;
         if (*mem_fd == -1) {
-            char mem_path[64];
-
-            snprintf(mem_path, sizeof(mem_path), "/proc/%d/mem", pid);
-            *mem_fd = open(mem_path, O_RDONLY);
+            *mem_fd = ac_open_proc_regular(pid, "mem", O_RDONLY,
+                                           AC_START_CAPTURE, NULL);
             if (*mem_fd < 0)
                 *mem_fd = -2;
         }
@@ -1735,7 +1733,6 @@ static int check_render_lib(int pid, const struct ac_lib_result *res,
     unsigned char expected[AC_HOOK_CHECK_MAX_BYTES];
     struct ac_map_id ids[AC_RENDER_MAX_MAPS];
     int id_ok[AC_RENDER_MAX_MAPS];
-    char memp[64];
     int hooked = 0, inconclusive = res->incomplete, clean = 0;
     unsigned int i, j;
     int memfd;
@@ -1747,8 +1744,8 @@ static int check_render_lib(int pid, const struct ac_lib_result *res,
      * is the cheapest liveness probe; ESRCH means the pid is gone. */
     if (kill(pid, 0) < 0 && errno == ESRCH)
         return -1;
-    snprintf(memp, sizeof(memp), "/proc/%d/mem", pid);
-    memfd = open(memp, O_RDONLY);
+    memfd = ac_open_proc_regular(pid, "mem", O_RDONLY,
+                                 AC_START_CAPTURE, NULL);
     if (memfd < 0)
         return -1;
 
@@ -2350,7 +2347,8 @@ static int cmd_scan(int argc, char **argv)
          * below: a process can have many executable file-backed VMAs,
          * and they all read through the same /proc/<pid>/mem fd. */
         snprintf(mem_path, sizeof(mem_path), "/proc/%d/mem", host_pid);
-        mem_fd = open(mem_path, O_RDONLY);
+        mem_fd = ac_open_proc_regular(host_pid, "mem", O_RDONLY,
+                                      AC_START_CAPTURE, NULL);
         if (mem_fd < 0)
             fprintf(stderr, "cannot open %s: %s\n", mem_path, strerror(errno));
     }
@@ -3252,7 +3250,6 @@ static void ac_parse_environ_buf(const char *buf, size_t total,
 static int ac_read_environ_vars(int pid, struct ac_environ_query *vars,
                                  unsigned int nvars)
 {
-    char path[64];
     char *buf;
     size_t total = 0;
     ssize_t n;
@@ -3266,12 +3263,8 @@ static int ac_read_environ_vars(int pid, struct ac_environ_query *vars,
         vars[i].occurrences = 0;
     }
 
-    snprintf(path, sizeof(path), "/proc/%d/environ", pid);
-    /* O_CLOEXEC: this fd must not leak into forked children (the DNS
-     * resolver child inherits everything -- see ac_close_extra_fds()).
-     * O_NOFOLLOW: /proc/<pid>/environ is never a symlink; fail closed
-     * on the unexpected rather than reading through one (#29). */
-    fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    fd = ac_open_proc_regular(pid, "environ", O_RDONLY,
+                              AC_START_CAPTURE, NULL);
     if (fd < 0)
         return -1;
     buf = malloc(AC_ENVIRON_BUF);
