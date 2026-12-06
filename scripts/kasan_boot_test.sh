@@ -28,6 +28,25 @@
 # workflow passes a fresh seed each run instead, so repeated nightly
 # runs accumulate coverage rather than re-fuzzing the identical sequence
 # forever.
+#
+# Boot noise vs module findings (#130): a kernel report that appears
+# BEFORE the module is loaded (e.g. the sporadic KASAN wild-memory-access
+# in swapper/0 during start_kernel under QEMU) cannot have been caused by
+# the module, but it makes KASAN stop reporting (one report per boot
+# unless kasan_multi_shot) and lockdep disable itself ("Disabling lock
+# debugging due to kernel taint"), so a run that merely survived such a
+# boot would test the module nearly blind. Such a boot is therefore
+# DISCARDED and retried, up to KASAN_BOOT_ATTEMPTS boots (default 3); each
+# discarded console log is kept as kasan-console.boot-noise-N.log. A
+# finding at or after the module's first printk is always fatal at once.
+# If every attempt has early noise the script exits 3 ("boot noise,
+# module NOT tested"), distinct from a real finding or a hung payload
+# (exit 1). Findings are classified by their kernel timestamp, so the
+# final dmesg dump re-printing early lines is not mistaken for a module
+# finding.
+# KASAN_BOOT_CLASSIFY_ONLY=<console.log> classifies an existing log and
+# exits (0 clean, 3 early boot noise only, 1 otherwise): no kernel build,
+# no VM.
 set -euo pipefail
 
 cd "$(dirname "$0")/.." || exit 1
@@ -37,6 +56,11 @@ IOCTL_FUZZ_ITERATIONS="${IOCTL_FUZZ_ITERATIONS:-300}"
 IOCTL_FUZZ_SEED="${IOCTL_FUZZ_SEED:-20260819}"
 if ! [[ "$IOCTL_FUZZ_ITERATIONS" =~ ^[1-9][0-9]*$ && "$IOCTL_FUZZ_SEED" =~ ^[0-9]+$ ]]; then
     echo "IOCTL_FUZZ_ITERATIONS must be a positive integer and IOCTL_FUZZ_SEED a non-negative integer (got ITERATIONS=$IOCTL_FUZZ_ITERATIONS SEED=$IOCTL_FUZZ_SEED)" >&2
+    exit 2
+fi
+KASAN_BOOT_ATTEMPTS="${KASAN_BOOT_ATTEMPTS:-3}"
+if ! [[ "$KASAN_BOOT_ATTEMPTS" =~ ^[1-9][0-9]*$ ]]; then
+    echo "KASAN_BOOT_ATTEMPTS must be a positive integer (got $KASAN_BOOT_ATTEMPTS)" >&2
     exit 2
 fi
 
@@ -54,6 +78,92 @@ cleanup() {
     rm -rf "$WORKDIR"
 }
 trap cleanup EXIT
+
+# What counts as a kernel-side finding.
+FINDING_RE='BUG:|KASAN:|WARNING:|Call Trace:|INFO: possible circular locking dependency|INFO: suspicious RCU usage|general protection fault|Oops:'
+# The module's first printk in dmesg/console format ("[  391.9] anticheat: ...").
+# Everything stamped earlier than this line happened before the module existed.
+MODULE_MARKER_RE='[]] anticheat: '
+
+# classify_console LOG -- sets PAYLOAD_DONE, INSMOD_FAILED, MARKER_TS,
+# EARLY_HITS (findings stamped before the module's first printk) and
+# LATE_HITS (findings at/after it, or with no usable timestamp).
+classify_console() {
+    local log="$1" noload_early=0 out
+    PAYLOAD_DONE=0
+    INSMOD_FAILED=0
+    grep -q "AC_KASAN_BOOT: payload complete" "$log" && PAYLOAD_DONE=1
+    grep -q "AC_KASAN_BOOT: insmod failed" "$log" && INSMOD_FAILED=1
+    # No module printk at all and no completion: the module never loaded,
+    # so every timestamped finding predates it. (A completed payload with
+    # no marker means the marker format changed: gate the whole log, as the
+    # script always did.)
+    if [ "$PAYLOAD_DONE" -eq 0 ] && [ "$INSMOD_FAILED" -eq 0 ]; then
+        noload_early=1
+    fi
+    out=$(awk -v finding="$FINDING_RE" -v marker="$MODULE_MARKER_RE" \
+              -v noload_early="$noload_early" '
+        function ts(l,    t) {
+            if (match(l, /^\[ *[0-9]+\.[0-9]+\]/)) {
+                t = substr(l, RSTART + 1, RLENGTH - 2)
+                gsub(/ /, "", t)
+                return t + 0
+            }
+            return -1
+        }
+        { line[NR] = $0 }
+        END {
+            t0 = -1
+            found = 0
+            for (i = 1; i <= NR; i++)
+                if (line[i] ~ marker) { t0 = ts(line[i]); found = 1; break }
+            if (!found && noload_early + 0) t0 = 1e18
+            for (i = 1; i <= NR; i++) {
+                if (line[i] !~ finding) continue
+                t = ts(line[i])
+                if (t0 >= 0 && t >= 0 && t < t0)
+                    print "EARLY:" i ":" line[i]
+                else
+                    print "LATE:" i ":" line[i]
+            }
+            print "MARKER:" (found ? t0 : "none")
+        }' "$log")
+    MARKER_TS=$(printf '%s\n' "$out" | sed -n 's/^MARKER://p')
+    EARLY_HITS=$(printf '%s\n' "$out" | grep '^EARLY:' | head -5 || true)
+    LATE_HITS=$(printf '%s\n' "$out" | grep '^LATE:' | head -5 || true)
+}
+
+# verdict -- one word for the classification above. Order matters: a real
+# finding is fatal even if the same log also has boot noise; boot noise
+# alone means "retry"; anything else without completion is a failure.
+verdict() {
+    if [ "$INSMOD_FAILED" -eq 1 ]; then
+        echo FAIL_INSMOD
+    elif [ -n "$LATE_HITS" ]; then
+        echo FAIL_FINDING
+    elif [ -n "$EARLY_HITS" ]; then
+        echo BOOT_NOISE
+    elif [ "$PAYLOAD_DONE" -ne 1 ]; then
+        echo FAIL_NOCOMPLETE
+    else
+        echo PASS
+    fi
+}
+
+# Offline mode: classify an existing console log, no kernel build or VM.
+if [ -n "${KASAN_BOOT_CLASSIFY_ONLY:-}" ]; then
+    classify_console "$KASAN_BOOT_CLASSIFY_ONLY"
+    echo "payload_done=$PAYLOAD_DONE insmod_failed=$INSMOD_FAILED marker_ts=$MARKER_TS"
+    if [ -n "$EARLY_HITS" ]; then echo "early findings:"; printf '%s\n' "$EARLY_HITS"; fi
+    if [ -n "$LATE_HITS" ]; then echo "late findings:"; printf '%s\n' "$LATE_HITS"; fi
+    v=$(verdict)
+    echo "verdict=$v"
+    case "$v" in
+    PASS) exit 0 ;;
+    BOOT_NOISE) exit 3 ;;
+    *) exit 1 ;;
+    esac
+fi
 
 echo "== fetching linux-$KVER =="
 # Download to a file with retries rather than piping straight into tar:
@@ -223,7 +333,6 @@ echo "AC_KASAN_BOOT: payload complete"
 PAYLOAD_EOF
 chmod +x "$PAYLOAD"
 
-echo "== booting via virtme-ng =="
 # --memory bumped from vng's own default: KASAN's shadow memory roughly
 # doubles effective memory pressure, and a too-small guest failing to
 # boot at all would otherwise look identical to a genuine hang.
@@ -235,21 +344,54 @@ echo "== booting via virtme-ng =="
 # $CONSOLE_LOG directly at its final ($REPO_ROOT) location as output
 # arrives, so a cancellation partway through still leaves a real partial
 # log on disk -- see the CONSOLE_LOG assignment above for why that's not
-# just under $WORKDIR.
-vng --run "$KDIR" --memory 3072M --exec "$PAYLOAD" 2>&1 | tee "$CONSOLE_LOG" || true
+# just under $WORKDIR. Each attempt starts a fresh $CONSOLE_LOG (tee
+# truncates), so an early finding from a discarded boot cannot
+# contaminate the next one; the discarded log is saved first.
+attempt=1
+discarded=0
+while :; do
+    echo "== booting via virtme-ng (attempt $attempt of $KASAN_BOOT_ATTEMPTS) =="
+    vng --run "$KDIR" --memory 3072M --exec "$PAYLOAD" 2>&1 | tee "$CONSOLE_LOG" || true
 
-if ! grep -q "AC_KASAN_BOOT: payload complete" "$CONSOLE_LOG"; then
-    echo "FAIL: payload never reported completion -- boot, insmod, or the in-VM script likely crashed/hung before finishing. See $CONSOLE_LOG." >&2
-    exit 1
+    echo "== checking captured console output for KASAN/lockdep/oops findings =="
+    # Pass/fail is this classification, not the ioctl_fuzz harness's own
+    # exit code -- consistent with that harness's own header comment: its
+    # exit code only reflects whether *userspace* survived, not the kernel.
+    classify_console "$CONSOLE_LOG"
+    case "$(verdict)" in
+    BOOT_NOISE)
+        echo "== kernel report(s) BEFORE the module loaded (not attributable to it): ==" >&2
+        printf '%s\n' "$EARLY_HITS" >&2
+        if [ "$attempt" -lt "$KASAN_BOOT_ATTEMPTS" ]; then
+            cp "$CONSOLE_LOG" "$REPO_ROOT/kasan-console.boot-noise-$attempt.log"
+            echo "== discarding boot $attempt (saved as kasan-console.boot-noise-$attempt.log): a kernel report before the module loads turns KASAN reporting off and disables lockdep, so this run would test the module nearly blind. Retrying. ==" >&2
+            attempt=$((attempt + 1))
+            discarded=$((discarded + 1))
+            continue
+        fi
+        echo "FAIL: boot noise before the module loaded persisted across $attempt attempt(s); the module was NOT tested under a clean KASAN+lockdep state. See $CONSOLE_LOG and kasan-console.boot-noise-*.log." >&2
+        exit 3
+        ;;
+    FAIL_INSMOD)
+        echo "FAIL: insmod failed inside the guest -- the module did not load. See $CONSOLE_LOG." >&2
+        exit 1
+        ;;
+    FAIL_FINDING)
+        echo "FAIL: kernel-side finding detected in the console log above (at or after the module's first message)." >&2
+        printf '%s\n' "$LATE_HITS" >&2
+        exit 1
+        ;;
+    FAIL_NOCOMPLETE)
+        echo "FAIL: payload never reported completion -- boot, insmod, or the in-VM script likely crashed/hung before finishing. See $CONSOLE_LOG." >&2
+        exit 1
+        ;;
+    PASS)
+        break
+        ;;
+    esac
+done
+
+if [ "$discarded" -gt 0 ]; then
+    echo "NOTE: $discarded boot(s) discarded for pre-module boot noise (kasan-console.boot-noise-*.log); the passing run above had none."
 fi
-
-echo "== checking captured console output for KASAN/lockdep/oops findings =="
-# Pass/fail is this grep, not the ioctl_fuzz harness's own exit code --
-# consistent with that harness's own header comment: its exit code only
-# reflects whether *userspace* survived, not the kernel.
-if grep -qE 'BUG:|KASAN:|WARNING:|Call Trace:|INFO: possible circular locking dependency|INFO: suspicious RCU usage|general protection fault|Oops:' "$CONSOLE_LOG"; then
-    echo "FAIL: kernel-side finding detected in the console log above." >&2
-    exit 1
-fi
-
 echo "PASS: kernel survived the real ioctl fuzz harness + CLI exercise under KASAN+lockdep with no findings"
