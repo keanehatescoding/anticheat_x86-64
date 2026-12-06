@@ -14,6 +14,10 @@
  *     still scanned, while magic links stay blocked;
  *   - openat2 ENOSYS fallback exercised via ac_set_openat2_force_enosys;
  *     EPERM/seccomp probe exercised via ac_set_openat2_force_eperm.
+ *
+ * Fixtures are checked: a missing fixture is a FAIL (or an explicit SKIP
+ * for bind()), never a passing rejection. Rejections of existing targets
+ * must not be ENOENT.
  */
 #define _GNU_SOURCE
 #include "../src/ac_open.h"
@@ -34,9 +38,22 @@ static int fails;
     if (!(cond)) { fprintf(stderr, "FAIL: %s\n", msg); fails++; } \
     else { printf("ok: %s\n", msg); } } while (0)
 
-static void wr(const char *p, const char *s) {
+static int wr(const char *p, const char *s) {
     int fd = open(p, O_WRONLY | O_CREAT | O_TRUNC, 0644);
-    if (fd >= 0) { ssize_t n = write(fd, s, strlen(s)); (void)n; close(fd); }
+    ssize_t n;
+    if (fd < 0) return -1;
+    n = write(fd, s, strlen(s));
+    close(fd);
+    return n == (ssize_t)strlen(s) ? 0 : -1;
+}
+
+/* Call immediately after ac_open_regular(): true only if the open failed for
+ * a reason other than a missing path. ENOENT means a fixture is missing, not
+ * that the guard held. Closes fd if the open unexpectedly succeeded. */
+static int rejected(int fd) {
+    int e = errno;
+    if (fd >= 0) { close(fd); return 0; }
+    return e != ENOENT;
 }
 
 /* PR1: ENOSYS hook + EPERM seccomp probe + fallback, manifest preserved. */
@@ -73,29 +90,38 @@ static void test_openat2_enosys_eperm(int dirfd, const char *inside) {
 int main(void) {
     char tmpl[] = "/tmp/ac_open_test.XXXXXX";
     char *d = mkdtemp(tmpl);
-    char in[512], out[512], link[512], dotdot[512], fifo[512], sock[512], jlink[512], payload[512], proc_link[512];
+    char in[512], out[512], link[512], fifo[512], sock[512], jlink[512],
+         payload[512], proc_link[512];
     char buf[64];
     int fd, dirfd, s, fl, n;
     struct sockaddr_un un;
+    struct stat st;
 
     if (!d) { perror("mkdtemp"); return 2; }
+
+    /* The daemon probes openat2 once in main() before any open. Do the same
+     * so an ENOSYS/EPERM host selects the documented fallback before the
+     * first assertion. */
+    ac_openat2_probe();
+
     snprintf(in, sizeof in, "%s/inside.txt", d);
     snprintf(out, sizeof out, "%s_outside.txt", d); /* sibling, outside dir */
     snprintf(link, sizeof link, "%s/escape", d);
-    snprintf(dotdot, sizeof dotdot, "%s/../%s_outside.txt", d, d);
     snprintf(fifo, sizeof fifo, "%s/a.fifo", d);
     snprintf(sock, sizeof sock, "%s/a.sock", d);
     snprintf(jlink, sizeof jlink, "%s/evil.json", d);
     snprintf(payload, sizeof payload, "%s/payload.json", d);
     snprintf(proc_link, sizeof proc_link, "%s/proc_magic", d);
 
-    wr(in, "inside");
-    wr(out, "OUTSIDE-SECRET");
-    wr(payload, "{\"name\":\"x\",\"library_path\":\"/x.so\"}");
-    if (symlink(out, link) != 0) perror("symlink");
-    if (symlink(payload, jlink) != 0) perror("symlink");
-    if (symlink("/proc/self/exe", proc_link) != 0) perror("symlink");
-    (void)mkfifo(fifo, 0600);
+    CHECK(wr(in, "inside") == 0, "fixture: inside.txt");
+    CHECK(wr(out, "OUTSIDE-SECRET") == 0, "fixture: outside sibling file");
+    CHECK(wr(payload, "{\"name\":\"x\",\"library_path\":\"/x.so\"}") == 0,
+          "fixture: payload.json");
+    CHECK(symlink(out, link) == 0, "fixture: escape symlink");
+    CHECK(symlink(payload, jlink) == 0, "fixture: evil.json symlink");
+    CHECK(symlink("/proc/self/exe", proc_link) == 0, "fixture: proc magic symlink");
+    CHECK(mkfifo(fifo, 0600) == 0 && stat(fifo, &st) == 0 && S_ISFIFO(st.st_mode),
+          "fixture: FIFO");
 
     dirfd = open(d, O_PATH | O_DIRECTORY | O_CLOEXEC);
     CHECK(dirfd >= 0, "open tmpdir O_PATH|O_DIRECTORY");
@@ -115,7 +141,7 @@ int main(void) {
     /* symlink escape rejected STRICT (requires openat2; skip on fallback) */
     if (ac_openat2_probe()) {
         fd = ac_open_regular(dirfd, "escape", O_RDONLY, AC_OPEN_STRICT);
-        CHECK(fd < 0, "STRICT rejects symlink escape outside dirfd");
+        CHECK(rejected(fd), "STRICT rejects symlink escape outside dirfd");
         /* `..` escape to an EXISTING sibling rejected STRICT (not unrelated ENOENT) */
         {
             char *sl = strrchr(out, '/');
@@ -126,11 +152,11 @@ int main(void) {
             CHECK(fd >= 0, "sibling `out` itself opens unconstrained (FOLLOW)");
             if (fd >= 0) close(fd);
             fd = ac_open_regular(dirfd, dotdot, O_RDONLY, AC_OPEN_STRICT);
-            CHECK(fd < 0, "STRICT rejects `..` escape to existing sibling");
+            CHECK(rejected(fd), "STRICT rejects `..` escape to existing sibling");
         }
         /* absolute path rejected STRICT (BENEATH rejects absolute) */
         fd = ac_open_regular(dirfd, out, O_RDONLY, AC_OPEN_STRICT);
-        CHECK(fd < 0, "STRICT rejects absolute path");
+        CHECK(rejected(fd), "STRICT rejects absolute path");
     } else {
         printf("ok: SKIP BENEATH assertions (openat2 unavailable; fallback active)\n");
     }
@@ -144,44 +170,54 @@ int main(void) {
     /* magic links blocked BOTH modes; require openat2 (RESOLVE_NO_MAGICLINKS).
      * On the documented FOLLOW fallback openat2 is absent and these would
      * open, so probe first. Regular, ordinary-symlink and special-file
-     * tests above stay active in fallback mode. */
+     * tests stay active in fallback mode. */
     if (ac_openat2_probe()) {
         fd = ac_open_regular(AT_FDCWD, "/proc/self/exe", O_RDONLY, AC_OPEN_FOLLOW);
-        CHECK(fd < 0, "magic link /proc/self/exe rejected (FOLLOW, NO_MAGICLINKS)");
+        CHECK(rejected(fd), "magic link /proc/self/exe rejected (FOLLOW, NO_MAGICLINKS)");
         fd = ac_open_regular(AT_FDCWD, proc_link, O_RDONLY, AC_OPEN_FOLLOW);
-        CHECK(fd < 0, "tmp symlink -> /proc/self/exe rejected (NO_MAGICLINKS)");
+        CHECK(rejected(fd), "tmp symlink -> /proc/self/exe rejected (NO_MAGICLINKS)");
         /* magic-link fd target */
         {
             int z = open(in, O_RDONLY);
-            char fdpath[64]; snprintf(fdpath, sizeof fdpath, "/proc/self/fd/%d", z);
+            char fdpath[64];
+            CHECK(z >= 0, "fixture: fd for /proc/self/fd/N");
+            snprintf(fdpath, sizeof fdpath, "/proc/self/fd/%d", z);
             fd = ac_open_regular(AT_FDCWD, fdpath, O_RDONLY, AC_OPEN_FOLLOW);
-            CHECK(fd < 0, "magic link /proc/self/fd/N rejected");
+            CHECK(rejected(fd), "magic link /proc/self/fd/N rejected");
             if (z >= 0) close(z);
         }
     } else {
         printf("ok: SKIP magic-link assertions (openat2 unavailable; fallback active)\n");
     }
 
-    /* FIFO no-writer must not hang + reject */
+    /* FIFO no-writer must not hang + reject (fixture verified above) */
     fd = ac_open_regular(AT_FDCWD, fifo, O_RDONLY, AC_OPEN_FOLLOW);
     CHECK(fd < 0, "FIFO rejected (O_NONBLOCK + S_ISREG), no hang");
+    if (fd >= 0) close(fd);
 
-    /* socket rejected */
+    /* socket rejected; only counts if the socket fixture really exists */
     s = socket(AF_UNIX, SOCK_STREAM, 0);
-    if (s >= 0) {
+    if (s < 0) {
+        printf("SKIP socket rejection: socket() failed (%s)\n", strerror(errno));
+    } else {
         memset(&un, 0, sizeof un); un.sun_family = AF_UNIX;
         snprintf(un.sun_path, sizeof un.sun_path, "%.*s",
                  (int)sizeof(un.sun_path) - 1, sock);
         if (bind(s, (struct sockaddr *)&un, sizeof un) == 0) {
+            CHECK(stat(sock, &st) == 0 && S_ISSOCK(st.st_mode), "fixture: socket");
             fd = ac_open_regular(AT_FDCWD, sock, O_RDONLY, AC_OPEN_FOLLOW);
             CHECK(fd < 0, "socket rejected (S_ISREG)");
-        } else CHECK(1, "socket rejected (S_ISREG) [bind skipped]");
+            if (fd >= 0) close(fd);
+        } else {
+            printf("SKIP socket rejection: bind() failed (%s)\n", strerror(errno));
+        }
         close(s); unlink(sock);
     }
 
     /* device rejected */
     fd = ac_open_regular(AT_FDCWD, "/dev/null", O_RDONLY, AC_OPEN_FOLLOW);
     CHECK(fd < 0, "device /dev/null rejected (S_ISREG)");
+    if (fd >= 0) close(fd);
 
     /* #97 regression: symlinked manifest still scanned in FOLLOW */
     fd = ac_open_regular(AT_FDCWD, jlink, O_RDONLY, AC_OPEN_FOLLOW);
@@ -193,7 +229,7 @@ int main(void) {
     {
         int d2 = open(d, O_PATH | O_DIRECTORY | O_CLOEXEC);
         fd = ac_open_regular(d2 >= 0 ? d2 : AT_FDCWD, "evil.json", O_RDONLY, AC_OPEN_STRICT);
-        CHECK(fd < 0, "symlinked manifest rejected in STRICT");
+        CHECK(rejected(fd), "symlinked manifest rejected in STRICT");
         if (d2 >= 0) close(d2);
     }
 
@@ -205,7 +241,8 @@ int main(void) {
 
     if (dirfd >= 0) close(dirfd);
     /* best-effort cleanup */
-    unlink(in); unlink(out); unlink(link); unlink(fifo); unlink(jlink); unlink(payload); unlink(proc_link); rmdir(d);
+    unlink(in); unlink(out); unlink(link); unlink(fifo); unlink(jlink);
+    unlink(payload); unlink(proc_link); rmdir(d);
 
     if (fails) { fprintf(stderr, "ac_open_regular_test: %d FAILED\n", fails); return 1; }
     printf("ac_open_regular_test: all passed\n");
