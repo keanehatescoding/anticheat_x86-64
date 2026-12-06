@@ -75,6 +75,7 @@
 #include <sys/wait.h>
 #include <linux/limits.h>
 
+#include "ac_open.h"
 #include "anticheat.h"
 #include "sha256.h"
 
@@ -3803,7 +3804,6 @@ static void ac_scan_implicit_layer_dir(const char *dir,
         char path[PATH_MAX];
         size_t namelen = strlen(de->d_name);
         int fd;
-        struct stat st;
         char *buf;
         ssize_t n;
         struct ac_implicit_layer *layer;
@@ -3826,23 +3826,16 @@ static void ac_scan_implicit_layer_dir(const char *dir,
          * json_extract below with no read-back channel to the attacker).
          * Following symlinks keeps detection parity with the loader; the
          * FIFO/special-file risk holds through a symlink too and is still
-         * closed by the S_ISREG gate below. */
-        fd = open(path, O_RDONLY | O_NONBLOCK);
+         * closed by the S_ISREG gate in ac_open_regular(). #96 routes
+         * this through ac_open_regular(AC_OPEN_FOLLOW): O_NONBLOCK +
+         * fstat/S_ISREG as before, PLUS openat2 RESOLVE_NO_MAGICLINKS so
+         * a `$HOME` symlink cannot point this root scan at
+         * /proc/<pid>/fd, /proc/<pid>/root or other magic links. On an
+         * openat2-less kernel it warns once and falls back to the current
+         * guards. */
+        fd = ac_open_regular(AT_FDCWD, path, O_RDONLY, AC_OPEN_FOLLOW);
         if (fd < 0)
             continue;
-        if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
-            close(fd);
-            continue;
-        }
-        /* O_NONBLOCK was only needed to make the FIFO-with-no-writer
-         * open() return instead of blocking; a regular file reads the
-         * same either way, but clear it so the subsequent read() has
-         * plain blocking semantics. */
-        {
-            int fl = fcntl(fd, F_GETFL);
-            if (fl >= 0)
-                (void)fcntl(fd, F_SETFL, fl & ~O_NONBLOCK);
-        }
         buf = malloc(AC_MANIFEST_MAX_BYTES);
         if (!buf) {
             close(fd);
@@ -5626,6 +5619,17 @@ static void usage(const char *prog)
 int main(int argc, char **argv)
 {
     const char *cmd = argc > 1 ? argv[1] : "help";
+
+    /* #96: probe openat2 ONCE at startup, before any threads, so a
+     * container seccomp profile returning EPERM (or old kernel ENOSYS)
+     * selects the openat()+O_NONBLOCK+fstat/S_ISREG(+O_NOFOLLOW) fallback
+     * up front instead of every ac_open_regular silently failing. */
+    {
+        int openat2_ok = ac_openat2_probe();
+        /* quiet when available; only warn (once) when not */
+        if (!openat2_ok)
+            fprintf(stderr, "ac_openat2_probe: openat2 unavailable; using fallback guards\n");
+    }
 
     if (geteuid() != 0 && strcmp(cmd, "help") != 0) {
         /* the kernel device enforces CAP_SYS_ADMIN anyway; pre-check helps */
