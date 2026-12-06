@@ -87,6 +87,164 @@ static void test_openat2_enosys_eperm(int dirfd, const char *inside) {
     ac_openat2_probe();
 }
 
+
+/* PR1b: start-time source injectable; mismatch => skip, not clean/finding. */
+static unsigned long long fake_start_value;
+static int fake_start_calls;
+static unsigned long long fake_start_seq[4];
+static int fake_start_len;
+static int fake_start_time(int pid, unsigned long long *out) {
+    (void)pid;
+    unsigned long long v;
+    if (fake_start_len > 0) {
+        int i = fake_start_calls < fake_start_len ? fake_start_calls : fake_start_len - 1;
+        v = fake_start_seq[i];
+    } else { v = fake_start_value; }
+    fake_start_calls++; *out = v; return 0;
+}
+
+/* Identity failure injection: whatever the raw errno, ac_open_proc_regular
+ * must report EAGAIN (inconclusive), never a clean/finding verdict. */
+static int fake_start_errno;
+static int fake_start_fail(int pid, unsigned long long *out) {
+    (void)pid; (void)out;
+    errno = fake_start_errno;
+    return -1;
+}
+
+static void test_comm_paren_parse(void) {
+    unsigned long long v = 0;
+    const char *stat = "123 (a) 1 2 (b) S 1 1 1 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 123456";
+    CHECK(ac_parse_start_time(stat, &v) == 0 && v == 123456, "comm 'a) 1 2 (b': last-')' parse, field-22");
+    CHECK(ac_parse_start_time("7 (x) 999 999) S 1 1 1 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 4242", &v) == 0 && v == 4242,
+          "fields inside comm ignored; last-')' used");
+    CHECK(ac_parse_start_time("123 (no-close S 1", &v) < 0, "no ')' rejected");
+    CHECK(ac_parse_start_time("123 (x) S", &v) < 0, "too few fields rejected");
+    CHECK(ac_parse_start_time("123 (x) S 1 1 1 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 notanumber", &v) < 0, "non-numeric field-22 rejected");
+    CHECK(ac_parse_start_time("123 (x) S 1 1 1 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0", &v) < 0, "zero field-22 rejected");
+    CHECK(ac_parse_start_time("123 (x) S 1 1 1 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 99999999999999999999999999", &v) < 0, "ERANGE field-22 rejected");
+}
+
+static void test_start_time(void) {
+    unsigned long long real_t = 0, got = 0, out = 0;
+    int selfpid = (int)getpid();
+    int fd;
+
+    CHECK(ac_proc_start_time(selfpid, &real_t) == 0 && real_t != 0, "ac_proc_start_time field-22");
+    fake_start_value = 424242; fake_start_calls = 0; fake_start_len = 0;
+    ac_set_start_time_reader(fake_start_time);
+    CHECK(ac_proc_start_time(selfpid, &got) == 0 && got == 424242, "start-time source injectable");
+    CHECK(fake_start_calls == 1, "injected reader used once");
+
+    fake_start_value = 777; fake_start_calls = 0; fake_start_len = 0;
+    fd = ac_open_proc_regular(selfpid, "stat", O_RDONLY, AC_START_CAPTURE, &out);
+    CHECK(fd >= 0, "ac_open_proc_regular beneath /proc/<pid>");
+    if (fd >= 0) { CHECK(out == 777, "start_out returned"); close(fd); }
+
+    /* MAIN GAP #29: expected_start differs from live => -1 not clean. */
+    fake_start_value = 100; fake_start_calls = 0; fake_start_len = 0;
+    fd = ac_open_proc_regular(selfpid, "stat", O_RDONLY, 100, NULL);
+    CHECK(fd >= 0, "expected_start provided + stable => ok");
+    if (fd >= 0) close(fd);
+    fake_start_seq[0]=999; fake_start_seq[1]=999; fake_start_len=2; fake_start_calls=0;
+    fd = ac_open_proc_regular(selfpid, "stat", O_RDONLY, 100, NULL);
+    CHECK(fd < 0, "reuse discovery->call => -1 not clean/finding");
+    if (fd >= 0) close(fd);
+    /* (100,100,999,999): stable before, mismatch after open */
+    fake_start_seq[0]=100; fake_start_seq[1]=100; fake_start_seq[2]=999; fake_start_seq[3]=999; fake_start_len=4; fake_start_calls=0;
+    fd = ac_open_proc_regular(selfpid, "stat", O_RDONLY, AC_START_CAPTURE, NULL);
+    CHECK(fd < 0, "start-time mismatch => skip -1, never clean/finding");
+    if (fd >= 0) close(fd);
+    /* (100,999): mismatch */
+    fake_start_seq[0]=100; fake_start_seq[1]=999; fake_start_len=2; fake_start_calls=0;
+    fd = ac_open_proc_regular(selfpid, "stat", O_RDONLY, 100, NULL);
+    CHECK(fd < 0, "reuse before/after open => -1 not clean/finding");
+    if (fd >= 0) close(fd);
+
+    /* check #4: openat2 ENOSYS -> fallback; start-time checks STILL run;
+     * ENOSYS + mismatch => -1, not clean/finding. */
+    ac_set_openat2_force_enosys(1);
+    ac_set_start_time_reader(fake_start_time);
+    fake_start_value = 555; fake_start_calls = 0; fake_start_len = 0;
+    fd = ac_open_proc_regular(selfpid, "stat", O_RDONLY, AC_START_CAPTURE, &out);
+    CHECK(fd >= 0, "openat2 ENOSYS + PR1b start-time checks still run");
+    if (fd >= 0) { CHECK(out == 555, "start_out on ENOSYS fallback"); close(fd); }
+    /* {1,1,2,2} mismatching sequence */
+    fake_start_seq[0]=1; fake_start_seq[1]=1; fake_start_seq[2]=2; fake_start_seq[3]=2;
+    fake_start_len = 4; fake_start_calls = 0;
+    fd = ac_open_proc_regular(selfpid, "stat", O_RDONLY, AC_START_CAPTURE, NULL);
+    CHECK(fd < 0, "ENOSYS fallback + start-time mismatch => -1, not clean");
+    if (fd >= 0) close(fd);
+    /* reset */
+    ac_set_openat2_force_enosys(0);
+    ac_openat2_probe();
+    ac_set_start_time_reader(NULL);
+
+    /* Identity failures are inconclusive regardless of the raw errno. */
+    {
+        const int errs[] = { EMFILE, EIO, EINVAL, ENOENT };
+        unsigned int k;
+
+        for (k = 0; k < sizeof(errs) / sizeof(errs[0]); k++) {
+            char msg[80];
+
+            fake_start_errno = errs[k];
+            ac_set_start_time_reader(fake_start_fail);
+            errno = 0;
+            fd = ac_open_proc_regular(selfpid, "stat", O_RDONLY, AC_START_CAPTURE, NULL);
+            snprintf(msg, sizeof msg, "start-time reader %s -> EAGAIN", strerror(errs[k]));
+            CHECK(fd < 0 && errno == EAGAIN, msg);
+            if (fd >= 0) close(fd);
+        }
+        ac_set_start_time_reader(NULL);
+    }
+    /* Nonexistent pid with a supplied expected_start skips step 1, but the
+     * /proc/<pid> dirfd open still fails -> EAGAIN too. */
+    errno = 0;
+    fd = ac_open_proc_regular(99999999, "stat", O_RDONLY, 123, NULL);
+    CHECK(fd < 0 && errno == EAGAIN, "proc dirfd open failure -> EAGAIN");
+    if (fd >= 0) close(fd);
+
+    /* invalid pid */
+    ac_openat2_probe();
+    CHECK(ac_proc_start_time(-1, &got) < 0, "invalid pid start-time fails");
+}
+
+/* pidfd liveness: only ESRCH means dead. EPERM (a live process this caller
+ * cannot signal) and ENOSYS must not make ac_open_proc_regular() skip it. */
+static void test_pidfd_liveness_errno(void)
+{
+    int self = getpid();
+    int pf = ac_pidfd_open(self);
+    int fd;
+
+    if (pf < 0) {
+        printf("SKIP: pidfd liveness errno tests (pidfd_open unavailable: %s)\n",
+               strerror(errno));
+        return;
+    }
+    ac_set_pidfd_force_errno(EPERM);
+    CHECK(ac_pidfd_alive(pf) == 0, "pidfd_send_signal EPERM -> alive (live process we cannot signal)");
+    errno = 0;
+    fd = ac_open_proc_regular(self, "stat", O_RDONLY, AC_START_CAPTURE, NULL);
+    CHECK(fd >= 0, "EPERM liveness signal does not skip the open");
+    if (fd >= 0) close(fd);
+
+    ac_set_pidfd_force_errno(ENOSYS);
+    CHECK(ac_pidfd_alive(pf) == 0, "pidfd_send_signal ENOSYS -> not dead");
+
+    ac_set_pidfd_force_errno(ESRCH);
+    CHECK(ac_pidfd_alive(pf) == -1, "pidfd_send_signal ESRCH -> dead");
+    errno = 0;
+    fd = ac_open_proc_regular(self, "stat", O_RDONLY, AC_START_CAPTURE, NULL);
+    CHECK(fd < 0 && errno == ESRCH, "ESRCH liveness signal skips the open (inconclusive)");
+    if (fd >= 0) close(fd);
+
+    ac_set_pidfd_force_errno(0);
+    CHECK(ac_pidfd_alive(pf) == 0, "real pidfd_send_signal on a live pid -> alive");
+    close(pf);
+}
+
 int main(void) {
     char tmpl[] = "/tmp/ac_open_test.XXXXXX";
     char *d = mkdtemp(tmpl);
@@ -233,11 +391,16 @@ int main(void) {
         if (d2 >= 0) close(d2);
     }
 
+    test_comm_paren_parse();
+    test_start_time();
+
     test_openat2_enosys_eperm(dirfd, "inside.txt");
 
     /* NULL path */
     fd = ac_open_regular(dirfd, NULL, O_RDONLY, AC_OPEN_STRICT);
     CHECK(fd < 0, "NULL path rejected");
+
+    test_pidfd_liveness_errno();
 
     if (dirfd >= 0) close(dirfd);
     /* best-effort cleanup */

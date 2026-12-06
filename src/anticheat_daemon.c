@@ -1090,10 +1090,8 @@ static void baseline_check_run(const struct ac_bl_vma *v, int i, int j,
         if (r->offset == rs && r->size == run_len)
             res->len_changed = 0;
         if (*mem_fd == -1) {
-            char mem_path[64];
-
-            snprintf(mem_path, sizeof(mem_path), "/proc/%d/mem", pid);
-            *mem_fd = open(mem_path, O_RDONLY);
+            *mem_fd = ac_open_proc_regular(pid, "mem", O_RDONLY,
+                                           AC_START_CAPTURE, NULL);
             if (*mem_fd < 0)
                 *mem_fd = -2;
         }
@@ -1735,7 +1733,6 @@ static int check_render_lib(int pid, const struct ac_lib_result *res,
     unsigned char expected[AC_HOOK_CHECK_MAX_BYTES];
     struct ac_map_id ids[AC_RENDER_MAX_MAPS];
     int id_ok[AC_RENDER_MAX_MAPS];
-    char memp[64];
     int hooked = 0, inconclusive = res->incomplete, clean = 0;
     unsigned int i, j;
     int memfd;
@@ -1747,8 +1744,8 @@ static int check_render_lib(int pid, const struct ac_lib_result *res,
      * is the cheapest liveness probe; ESRCH means the pid is gone. */
     if (kill(pid, 0) < 0 && errno == ESRCH)
         return -1;
-    snprintf(memp, sizeof(memp), "/proc/%d/mem", pid);
-    memfd = open(memp, O_RDONLY);
+    memfd = ac_open_proc_regular(pid, "mem", O_RDONLY,
+                                 AC_START_CAPTURE, NULL);
     if (memfd < 0)
         return -1;
 
@@ -2350,7 +2347,8 @@ static int cmd_scan(int argc, char **argv)
          * below: a process can have many executable file-backed VMAs,
          * and they all read through the same /proc/<pid>/mem fd. */
         snprintf(mem_path, sizeof(mem_path), "/proc/%d/mem", host_pid);
-        mem_fd = open(mem_path, O_RDONLY);
+        mem_fd = ac_open_proc_regular(host_pid, "mem", O_RDONLY,
+                                      AC_START_CAPTURE, NULL);
         if (mem_fd < 0)
             fprintf(stderr, "cannot open %s: %s\n", mem_path, strerror(errno));
     }
@@ -3252,7 +3250,6 @@ static void ac_parse_environ_buf(const char *buf, size_t total,
 static int ac_read_environ_vars(int pid, struct ac_environ_query *vars,
                                  unsigned int nvars)
 {
-    char path[64];
     char *buf;
     size_t total = 0;
     ssize_t n;
@@ -3266,12 +3263,8 @@ static int ac_read_environ_vars(int pid, struct ac_environ_query *vars,
         vars[i].occurrences = 0;
     }
 
-    snprintf(path, sizeof(path), "/proc/%d/environ", pid);
-    /* O_CLOEXEC: this fd must not leak into forked children (the DNS
-     * resolver child inherits everything -- see ac_close_extra_fds()).
-     * O_NOFOLLOW: /proc/<pid>/environ is never a symlink; fail closed
-     * on the unexpected rather than reading through one (#29). */
-    fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    fd = ac_open_proc_regular(pid, "environ", O_RDONLY,
+                              AC_START_CAPTURE, NULL);
     if (fd < 0)
         return -1;
     buf = malloc(AC_ENVIRON_BUF);
@@ -3863,11 +3856,46 @@ static void ac_scan_implicit_layer_dir(const char *dir,
     closedir(d);
 }
 
+/* What one disable_environment lookup proves about a manifest's layer. */
+enum ac_layer_verdict {
+    AC_LAYER_ACTIVE,        /* not provably disabled: list it */
+    AC_LAYER_DISABLED,      /* its disable_environment variable is set */
+    AC_LAYER_INCONCLUSIVE,  /* target gone or replaced: conclude nothing */
+};
+
+/* rc/err are ac_read_environ_vars()'s return value and errno; found is the
+ * query's result. */
+static enum ac_layer_verdict ac_layer_env_verdict(int rc, int err, int found)
+{
+    if (rc == 0)
+        return found ? AC_LAYER_DISABLED : AC_LAYER_ACTIVE;
+    /* Only EMSGSIZE leaves a usable prefix behind (same rule as the
+     * LD_PRELOAD check): a variable found in it really is set; otherwise
+     * the disable state is unprovable and the layer stays listed. */
+    if (err == EMSGSIZE)
+        return found ? AC_LAYER_DISABLED : AC_LAYER_ACTIVE;
+    /* The target exited, or its identity could not be established or
+     * confirmed (start-time unreadable/changed, /proc/<pid> dirfd open
+     * failed, PID reuse): ac_open_proc_regular() reports every such
+     * identity failure as EAGAIN, so /proc/<pid> now says nothing about
+     * the process the scan started on and the layer is neither disabled
+     * nor active. */
+    if (err == EAGAIN || err == ESRCH || err == ENOENT)
+        return AC_LAYER_INCONCLUSIVE;
+    /* Same live process, disable state unprovable (EACCES, an empty environ
+     * -> ENODATA, ENOMEM...). A layer that cannot be proven disabled must not
+     * be hidden: a target could otherwise empty or pad its environment to
+     * suppress the report. */
+    return AC_LAYER_ACTIVE;
+}
+
 /* Enumerates every standard implicit_layer.d directory and returns the
  * layers that are actually active for this specific target: present,
  * and not disabled via its own "disable_environment" variable (if the
  * manifest defines one) in the target's own environ. Returns the count
- * found (0 is normal and common). */
+ * found (0 is normal and common), or -1 if the target exited or was
+ * replaced mid-scan: inconclusive, so nothing may be reported or dropped
+ * on that evidence (see ac_layer_env_verdict()). */
 static int ac_scan_active_implicit_layers(int pid,
                                            struct ac_implicit_layer *out,
                                            unsigned int outcap)
@@ -3892,11 +3920,20 @@ static int ac_scan_active_implicit_layers(int pid,
     for (i = 0; i < nfound && nactive < outcap; i++) {
         if (found[i].disable_env[0]) {
             struct ac_environ_query q;
+            int rc, err;
 
             memset(&q, 0, sizeof(q));
             q.name = found[i].disable_env;
-            if (ac_read_environ_vars(pid, &q, 1) == 0 && q.found)
-                continue;   /* explicitly disabled for this process */
+            rc = ac_read_environ_vars(pid, &q, 1);
+            err = errno;
+            switch (ac_layer_env_verdict(rc, err, q.found)) {
+            case AC_LAYER_DISABLED:
+                continue;       /* explicitly disabled for this process */
+            case AC_LAYER_INCONCLUSIVE:
+                return -1;
+            case AC_LAYER_ACTIVE:
+                break;
+            }
         }
         out[nactive++] = found[i];
     }
@@ -3912,7 +3949,14 @@ static int check_implicit_layers(int pid)
     int n = ac_scan_active_implicit_layers(pid, layers, AC_MAX_IMPLICIT_LAYERS);
     int i, unknown = 0;
 
-    if (n <= 0) {
+    if (n < 0) {
+        /* Not "none active": the target exited or was replaced mid-scan, so
+         * this says nothing either way. */
+        printf("  Implicit Vulkan-layer check: inconclusive (pid %d exited or "
+               "was replaced during the scan)\n", pid);
+        return -1;
+    }
+    if (n == 0) {
         printf("  Implicit Vulkan-layer check: none active for this process\n");
         return 0;
     }
@@ -3982,6 +4026,9 @@ static void check_implicit_layers_periodic(void)
         size_t noff = 0;
         unsigned int unknown = 0, j, slot = AC_MAX_PROTS, free_slot = AC_MAX_PROTS;
 
+        /* Inconclusive: the target exited or was replaced mid-scan, so this
+         * observation says nothing. Retry next interval and leave the
+         * layer-count baseline untouched. */
         if (n < 0)
             continue;
         for (j = 0; j < (unsigned int)n; j++) {
