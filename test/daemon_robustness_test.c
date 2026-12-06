@@ -82,6 +82,32 @@ static int looks_like_clock(const char *s)
         isdigit((unsigned char)s[6]) && isdigit((unsigned char)s[7]);
 }
 
+/* #96: a failed disable_environment read must not silently hide a layer,
+ * but a target that exited or was replaced (PID reuse) is inconclusive. */
+static void test_layer_env_verdict(void)
+{
+    struct {
+        int rc, err, found;
+        enum ac_layer_verdict want;
+        const char *msg;
+    } cases[] = {
+        {  0,       0, 1, AC_LAYER_DISABLED,     "success + found -> disabled" },
+        {  0,       0, 0, AC_LAYER_ACTIVE,       "success + not found -> active" },
+        { -1,  EAGAIN, 0, AC_LAYER_INCONCLUSIVE, "EAGAIN (PID reuse) -> inconclusive" },
+        { -1,  ESRCH,  0, AC_LAYER_INCONCLUSIVE, "ESRCH (target exited) -> inconclusive" },
+        { -1,  ENOENT, 0, AC_LAYER_INCONCLUSIVE, "ENOENT (target gone) -> inconclusive" },
+        { -1, ENODATA, 0, AC_LAYER_ACTIVE,       "empty environ -> active" },
+        { -1,  EACCES, 0, AC_LAYER_ACTIVE,       "EACCES -> active, not hidden" },
+        { -1, EMSGSIZE, 0, AC_LAYER_ACTIVE,      "oversized environ, no match -> active" },
+        { -1, EMSGSIZE, 1, AC_LAYER_DISABLED,    "oversized environ, match in prefix -> disabled" },
+    };
+    size_t i;
+
+    for (i = 0; i < sizeof(cases) / sizeof(cases[0]); i++)
+        CHECK(ac_layer_env_verdict(cases[i].rc, cases[i].err, cases[i].found) == cases[i].want,
+              cases[i].msg);
+}
+
 /* Runs the #29 robustness checks against the daemon's own helpers (the .c
  * is #included above): event-time formatting, the bounded resolver-child
  * reap, and environ parsing -- repeated names, value truncation, an empty
@@ -90,6 +116,12 @@ static int looks_like_clock(const char *s)
 int main(void)
 {
     char ts[32];
+
+    /* main() of the daemon is renamed away here, so its startup probe
+     * never ran: probe before any converted procfs open can be reached. */
+    ac_openat2_probe();
+
+    test_layer_env_verdict();
 
     /* --- format_event_time: ordinary timestamps render as a clock --- */
     memset(ts, 'X', sizeof(ts));

@@ -139,6 +139,11 @@ int main(void)
     char hex[65];
     int n, i, legacy;
 
+    /* The daemon probes openat2 once in main(); this test includes the
+     * daemon source but not its main(), so probe before baseline_check_run
+     * reaches the converted procfs opens (fallback on ENOSYS/EPERM hosts). */
+    ac_openat2_probe();
+
     if (!mkdtemp(tmpdir)) {
         perror("mkdtemp");
         return 1;

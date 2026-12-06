@@ -19,6 +19,12 @@
  *   opendir/readdir/closedir     — fakes implicit_layer.d for manifest mock
  *   time                         — steps the realtime clock back while
  *                                  AC_MOCK_CLOCK_STEP=1
+ *   syscall(SYS_openat2)         — the daemon's raw openat2 (#96); same
+ *                                  manifest/environ/mem injection as the
+ *                                  open family (bare "environ"/"mem" count
+ *                                  only relative to a /proc/<pid> dirfd,
+ *                                  and the openat() fallback honours the
+ *                                  same rule); see AC_MOCK_OPENAT2_ENOSYS
  *
  * State (protected list, lock, event queue) persists across CLI
  * invocations in $AC_MOCK_STATE (default /tmp/ac_mock_state), mirroring
@@ -62,6 +68,12 @@
  *                       flood that overwrites the whole ring, evicting
  *                       anything it just pushed (e.g. the rising-edge
  *                       SYSCALL_HOOK) and bumping the drop count (#89)
+ *   AC_MOCK_OPENAT2_ENOSYS=1
+ *                       make syscall(SYS_openat2) fail with ENOSYS, as on
+ *                       a kernel without openat2: the daemon's startup
+ *                       probe then selects the openat() fallback, so the
+ *                       environ/mem/manifest scenarios can be run through
+ *                       that path too (#96)
  */
 #define _GNU_SOURCE
 
@@ -303,6 +315,43 @@ static int is_mem_path(const char *path)
     const char *slash = strchr(path+6, '/');
     if (!slash) return 0;
     return strcmp(slash, "/mem") == 0;
+}
+
+/* True if dirfd refers to a /proc/<pid> directory, i.e. what the daemon's
+ * ac_proc_dirfd() passes to ac_open_regular(). Both its openat2 path and
+ * its openat() fallback then name the file by a bare "environ" / "mem",
+ * which only means the procfs file relative to such a dirfd. */
+static int dirfd_is_proc_pid(int dirfd)
+{
+    char link[64], target[64];
+    const char *p;
+    ssize_t n;
+
+    if (dirfd < 0)              /* AT_FDCWD or invalid */
+        return 0;
+    snprintf(link, sizeof(link), "/proc/self/fd/%d", dirfd);
+    n = readlink(link, target, sizeof(target) - 1);
+    if (n < 7)                  /* need "/proc/" plus at least one digit */
+        return 0;
+    target[n] = '\0';
+    if (strncmp(target, "/proc/", 6) != 0)
+        return 0;
+    for (p = target + 6; *p; p++)
+        if (*p < '0' || *p > '9')
+            return 0;
+    return 1;
+}
+/* An absolute /proc/<pid>/<name> path, or a bare <name> relative to a
+ * /proc/<pid> dirfd (openat2 and the openat() fallback alike). */
+static int is_environ_at(int dirfd, const char *path)
+{
+    return is_environ_path(path) ||
+           (path && strcmp(path, "environ") == 0 && dirfd_is_proc_pid(dirfd));
+}
+static int is_mem_at(int dirfd, const char *path)
+{
+    return is_mem_path(path) ||
+           (path && strcmp(path, "mem") == 0 && dirfd_is_proc_pid(dirfd));
 }
 static int __attribute__((unused)) is_manifest_json_path(const char *path)
 {
@@ -1216,6 +1265,10 @@ int open64(const char *path, int flags, ...)
     }
 }
 
+/* openat() is also what ac_open_regular() falls back to when openat2 is
+ * unavailable (ENOSYS/EPERM), with a bare "environ"/"mem" relative to the
+ * /proc/<pid> dirfd, so it applies the same injection rules as the openat2
+ * branch of syscall() below. */
 int openat(int dirfd, const char *path, int flags, ...)
 {
     static int (*real)(int, const char *, int, ...);
@@ -1226,7 +1279,7 @@ int openat(int dirfd, const char *path, int flags, ...)
     if (is_mock_path(path))
         return mock_open_common();
     path = map_files_redirect(path);
-    if (getenv("AC_MOCK_ENVIRON") && is_environ_path(path)) {
+    if (getenv("AC_MOCK_ENVIRON") && is_environ_at(dirfd, path)) {
         int fd = make_fake_environ_fd();
         if (fd >= 0) return fd;
     }
@@ -1243,7 +1296,7 @@ int openat(int dirfd, const char *path, int flags, ...)
     }
     {
         int fd = real(dirfd, path, flags, mode);
-        if (fd >= 0 && getenv("AC_MOCK_HOOK_LIB") && is_mem_path(path)) {
+        if (fd >= 0 && getenv("AC_MOCK_HOOK_LIB") && is_mem_at(dirfd, path)) {
             track_mem_fd(fd);
         }
         return fd;
@@ -1254,7 +1307,9 @@ int openat(int dirfd, const char *path, int flags, ...)
  * directly, which bypasses open()/openat()/openat64() interposition.
  * Intercept ONLY SYS_openat2 to preserve the AC_MOCK_MANIFEST injection;
  * everything else is forwarded. (Our code uses raw syscall solely for
- * openat2; libc internals use __syscall, not syscall@plt.) */
+ * openat2; libc internals use __syscall, not syscall@plt.)
+ * AC_MOCK_OPENAT2_ENOSYS=1 makes openat2 fail with ENOSYS so the daemon's
+ * startup probe selects the openat() fallback (see openat() above). */
 long syscall(long number, ...)
 {
     static long (*real_syscall)(long, ...);
@@ -1268,15 +1323,30 @@ long syscall(long number, ...)
         const char *path = va_arg(ap, const char *);
         void *how = va_arg(ap, void *);
         size_t hsz = va_arg(ap, size_t);
-        (void)dirfd;
+        if (getenv("AC_MOCK_OPENAT2_ENOSYS")) {
+            va_end(ap);
+            errno = ENOSYS;
+            return -1;
+        }
         if (getenv("AC_MOCK_MANIFEST") && path && strstr(path, "mock_layer.json")) {
             int fd = make_fake_manifest_fd();
             va_end(ap);
             if (fd >= 0) return fd;
             return real_syscall ? real_syscall(number, dirfd, path, how, hsz) : -1;
         }
+        if (getenv("AC_MOCK_ENVIRON") && is_environ_at(dirfd, path)) {
+            int fd = make_fake_environ_fd();
+            va_end(ap);
+            if (fd >= 0) return fd;
+            return real_syscall ? real_syscall(number, dirfd, path, how, hsz) : -1;
+        }
         va_end(ap);
-        return real_syscall ? real_syscall(number, dirfd, path, how, hsz) : -1;
+        {
+            long r = real_syscall ? real_syscall(number, dirfd, path, how, hsz) : -1;
+            if (r >= 0 && getenv("AC_MOCK_HOOK_LIB") && is_mem_at(dirfd, path))
+                track_mem_fd((int)r);
+            return r;
+        }
     }
 #endif
 #ifdef SYS_pidfd_open
@@ -1330,7 +1400,7 @@ int openat64(int dirfd, const char *path, int flags, ...)
     }
     {
         int fd = real(dirfd, path, flags, mode);
-        if (fd >= 0 && getenv("AC_MOCK_HOOK_LIB") && is_mem_path(path)) {
+        if (fd >= 0 && getenv("AC_MOCK_HOOK_LIB") && is_mem_at(dirfd, path)) {
             track_mem_fd(fd);
         }
         return fd;
