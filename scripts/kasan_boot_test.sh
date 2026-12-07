@@ -40,8 +40,10 @@
 # discarded console log is kept as kasan-console.boot-noise-N.log. A
 # finding at or after the module's first printk is always fatal at once.
 # If every attempt has early noise the script exits 3 ("boot noise,
-# module NOT tested"), distinct from a real finding or a hung payload
-# (exit 1). Findings are classified by their kernel timestamp, so the
+# module NOT tested"), distinct from a real finding (exit 1). A payload
+# that never completes after the module loaded still fails at once; one
+# that never got as far as loading the module, under early boot noise,
+# is retried. Findings are classified by their kernel timestamp, so the
 # final dmesg dump re-printing early lines is not mistaken for a module
 # finding.
 # KASAN_BOOT_CLASSIFY_ONLY=<console.log> classifies an existing log and
@@ -141,12 +143,17 @@ verdict() {
         echo FAIL_INSMOD
     elif [ -n "$LATE_HITS" ]; then
         echo FAIL_FINDING
-    elif [ -n "$EARLY_HITS" ]; then
+    elif [ "$PAYLOAD_DONE" -eq 1 ]; then
+        # Completed run: boot noise alone is retried, otherwise it passes.
+        if [ -n "$EARLY_HITS" ]; then echo BOOT_NOISE; else echo PASS; fi
+    elif [ -n "$EARLY_HITS" ] && [ "$MARKER_TS" = "none" ]; then
+        # The boot died under noise before the module's first message: the
+        # module never ran, so it cannot be implicated. Retry.
         echo BOOT_NOISE
-    elif [ "$PAYLOAD_DONE" -ne 1 ]; then
-        echo FAIL_NOCOMPLETE
     else
-        echo PASS
+        # Payload never finished and the module had loaded (or no noise to
+        # blame): a real failure, never retried away.
+        echo FAIL_NOCOMPLETE
     fi
 }
 
