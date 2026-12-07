@@ -365,6 +365,7 @@ while :; do
         if [ "$attempt" -lt "$KASAN_BOOT_ATTEMPTS" ]; then
             cp "$CONSOLE_LOG" "$REPO_ROOT/kasan-console.boot-noise-$attempt.log"
             echo "== discarding boot $attempt (saved as kasan-console.boot-noise-$attempt.log): a kernel report before the module loads turns KASAN reporting off and disables lockdep, so this run would test the module nearly blind. Retrying. ==" >&2
+            echo "::warning title=KASAN boot noise::discarded boot $attempt of $KASAN_BOOT_ATTEMPTS (kernel report before the module loaded); see kasan-console.boot-noise-$attempt.log"
             attempt=$((attempt + 1))
             discarded=$((discarded + 1))
             continue

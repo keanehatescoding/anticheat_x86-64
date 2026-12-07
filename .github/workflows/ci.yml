@@ -374,6 +374,7 @@ jobs:
               - 'Makefile'
               - 'dkms.conf'
               - 'test/ioctl_fuzz.c'
+              - 'scripts/kasan_boot_test.sh'
               - 'src/sha256.*'
 
   # --- real-module fuzz seed: short KASAN run against the actual module ---
@@ -475,4 +476,12 @@ jobs:
           path: |
             kasan-console*.log
             anticheat.ko
+          if-no-files-found: ignore
+
+      - name: Upload discarded-boot logs (retry evidence)
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        with:
+          name: kasan-boot-noise-logs
+          path: kasan-console.boot-noise-*.log
           if-no-files-found: ignore
