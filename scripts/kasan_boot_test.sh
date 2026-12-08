@@ -153,6 +153,10 @@ echo "== building userspace (daemon + ioctl_fuzz) =="
 make -C "$REPO_ROOT" CFLAGS="-O2 -Wall -Wextra -Werror" daemon ioctl-fuzz
 
 echo "== writing in-VM payload =="
+# Shared by the host-side checks below and the in-VM pre-insmod bail-out
+# (expanded into the payload heredoc): the guest must recognize exactly the
+# same set of findings as the host.
+FINDINGS_RE='BUG:|KASAN:|WARNING:|Call Trace:|INFO: possible circular locking dependency|INFO: suspicious RCU usage|general protection fault|Oops:'
 PAYLOAD="$WORKDIR/in_vm_payload.sh"
 cat > "$PAYLOAD" <<PAYLOAD_EOF
 #!/bin/bash
@@ -181,6 +185,17 @@ cd "$REPO_ROOT" || exit 1
 # could not see it otherwise. The post-module dump further down still
 # covers everything the module itself printed.
 dmesg
+# If that dump already shows a finding, stop before loading the module:
+# the kernel taints itself and disables further KASAN/lockdep reports
+# after the first one, so module exercise would be blind anyway -- and a
+# post-load finding from this attempt would be silently lost when the
+# host retries and the next attempt's tee overwrites this log. The host
+# retries based on the early finding in the prefix above the marker.
+if dmesg | grep -E "$FINDINGS_RE"; then
+    echo "AC_KASAN_BOOT: early-boot finding; skipping module exercise"
+    echo "AC_KASAN_BOOT: pre-insmod"
+    exit 0
+fi
 echo "AC_KASAN_BOOT: pre-insmod"
 insmod ./anticheat.ko ac_verbose=1 || { echo "AC_KASAN_BOOT: insmod failed"; exit 1; }
 sleep 0.3
@@ -244,7 +259,6 @@ echo "== booting via virtme-ng =="
 # arrives, so a cancellation partway through still leaves a real partial
 # log on disk -- see the CONSOLE_LOG assignment above for why that's not
 # just under $WORKDIR.
-FINDINGS_RE='BUG:|KASAN:|WARNING:|Call Trace:|INFO: possible circular locking dependency|INFO: suspicious RCU usage|general protection fault|Oops:'
 MAX_BOOT_ATTEMPTS=${KASAN_BOOT_ATTEMPTS:-3}
 attempt=1
 while :; do
