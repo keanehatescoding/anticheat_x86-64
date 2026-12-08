@@ -191,11 +191,19 @@ dmesg
 # post-load finding from this attempt would be silently lost when the
 # host retries and the next attempt's tee overwrites this log. The host
 # retries based on the early finding in the prefix above the marker.
+#
+# Tracing off around just this check: with set -x, the trace of the grep
+# below prints the expanded regex itself (including "BUG:"/"KASAN:") to
+# stderr before the marker, which the host's prefix check would then match
+# even on a clean boot -- forcing a retry/failure every time. The grep's
+# own output (real findings) is stdout and stays visible either way.
+set +x
 if dmesg | grep -E "$FINDINGS_RE"; then
     echo "AC_KASAN_BOOT: early-boot finding; skipping module exercise"
     echo "AC_KASAN_BOOT: pre-insmod"
     exit 0
 fi
+set -x
 echo "AC_KASAN_BOOT: pre-insmod"
 insmod ./anticheat.ko ac_verbose=1 || { echo "AC_KASAN_BOOT: insmod failed"; exit 1; }
 sleep 0.3
