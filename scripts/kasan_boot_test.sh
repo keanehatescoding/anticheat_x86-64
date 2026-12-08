@@ -282,12 +282,16 @@ while :; do
     # can SIGPIPE a still-writing head (large boot prefix) and turn the
     # pipeline -- and thus this check -- into a false negative.
     if [ -n "$marker" ] && head -n "$marker" "$CONSOLE_LOG" | grep -E "$FINDINGS_RE" >/dev/null; then
+        # Keep the discarded boot: the next attempt's tee overwrites $CONSOLE_LOG,
+        # and without the evidence nobody can see how often this happens.
+        cp "$CONSOLE_LOG" "$REPO_ROOT/kasan-console.boot-noise-$attempt.log"
         if [ "$attempt" -lt "$MAX_BOOT_ATTEMPTS" ]; then
+            echo "::warning title=KASAN boot noise::discarded boot $attempt of $MAX_BOOT_ATTEMPTS (finding before the module loaded); see kasan-console.boot-noise-$attempt.log"
             echo "WARN: finding during early boot (before the module loaded); KASAN/lockdep are blind after it. Retrying boot." >&2
             attempt=$((attempt + 1))
             continue
         fi
-        echo "FAIL: early-boot finding on every one of $MAX_BOOT_ATTEMPTS attempts; module testing would be blind. See $CONSOLE_LOG." >&2
+        echo "FAIL: early-boot finding on every one of $MAX_BOOT_ATTEMPTS attempts; module testing would be blind. See $CONSOLE_LOG and kasan-console.boot-noise-*.log." >&2
         exit 1
     fi
     break
