@@ -174,6 +174,13 @@ cat > "$PAYLOAD" <<PAYLOAD_EOF
 set -x
 cd "$REPO_ROOT" || exit 1
 
+# Dump the ring buffer before the marker too, not just after rmmod: an
+# early-boot finding (raised before this payload even ran) is only in the
+# ring buffer, never in this script's own stdout, so the host-side retry
+# check -- which inspects the log prefix up to the pre-insmod marker --
+# could not see it otherwise. The post-module dump further down still
+# covers everything the module itself printed.
+dmesg
 echo "AC_KASAN_BOOT: pre-insmod"
 insmod ./anticheat.ko ac_verbose=1 || { echo "AC_KASAN_BOOT: insmod failed"; exit 1; }
 sleep 0.3
@@ -249,7 +256,10 @@ while :; do
     # further KASAN/lockdep reports, so the run cannot be trusted as a
     # pass either. Retry the boot instead of failing or ignoring it.
     marker=$(grep -n 'AC_KASAN_BOOT: pre-insmod' "$CONSOLE_LOG" | tail -n1 | cut -d: -f1 || true)
-    if [ -n "$marker" ] && head -n "$marker" "$CONSOLE_LOG" | grep -qE "$FINDINGS_RE"; then
+    # Not grep -q: with pipefail, grep exiting early on the first match
+    # can SIGPIPE a still-writing head (large boot prefix) and turn the
+    # pipeline -- and thus this check -- into a false negative.
+    if [ -n "$marker" ] && head -n "$marker" "$CONSOLE_LOG" | grep -E "$FINDINGS_RE" >/dev/null; then
         if [ "$attempt" -lt "$MAX_BOOT_ATTEMPTS" ]; then
             echo "WARN: finding during early boot (before the module loaded); KASAN/lockdep are blind after it. Retrying boot." >&2
             attempt=$((attempt + 1))
