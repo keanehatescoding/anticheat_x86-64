@@ -153,6 +153,10 @@ echo "== building userspace (daemon + ioctl_fuzz) =="
 make -C "$REPO_ROOT" CFLAGS="-O2 -Wall -Wextra -Werror" daemon ioctl-fuzz
 
 echo "== writing in-VM payload =="
+# Shared by the host-side checks below and the in-VM pre-insmod bail-out
+# (expanded into the payload heredoc): the guest must recognize exactly the
+# same set of findings as the host.
+FINDINGS_RE='BUG:|KASAN:|WARNING:|Call Trace:|INFO: possible circular locking dependency|INFO: suspicious RCU usage|general protection fault|Oops:'
 PAYLOAD="$WORKDIR/in_vm_payload.sh"
 cat > "$PAYLOAD" <<PAYLOAD_EOF
 #!/bin/bash
@@ -174,6 +178,33 @@ cat > "$PAYLOAD" <<PAYLOAD_EOF
 set -x
 cd "$REPO_ROOT" || exit 1
 
+# Dump the ring buffer before the marker too, not just after rmmod: an
+# early-boot finding (raised before this payload even ran) is only in the
+# ring buffer, never in this script's own stdout, so the host-side retry
+# check -- which inspects the log prefix up to the pre-insmod marker --
+# could not see it otherwise. The post-module dump further down still
+# covers everything the module itself printed.
+dmesg
+# If that dump already shows a finding, stop before loading the module:
+# the kernel taints itself and disables further KASAN/lockdep reports
+# after the first one, so module exercise would be blind anyway -- and a
+# post-load finding from this attempt would be silently lost when the
+# host retries and the next attempt's tee overwrites this log. The host
+# retries based on the early finding in the prefix above the marker.
+#
+# Tracing off around just this check: with set -x, the trace of the grep
+# below prints the expanded regex itself (including "BUG:"/"KASAN:") to
+# stderr before the marker, which the host's prefix check would then match
+# even on a clean boot -- forcing a retry/failure every time. The grep's
+# own output (real findings) is stdout and stays visible either way.
+set +x
+if dmesg | grep -E "$FINDINGS_RE"; then
+    echo "AC_KASAN_BOOT: early-boot finding; skipping module exercise"
+    echo "AC_KASAN_BOOT: pre-insmod"
+    exit 0
+fi
+set -x
+echo "AC_KASAN_BOOT: pre-insmod"
 insmod ./anticheat.ko ac_verbose=1 || { echo "AC_KASAN_BOOT: insmod failed"; exit 1; }
 sleep 0.3
 
@@ -236,7 +267,31 @@ echo "== booting via virtme-ng =="
 # arrives, so a cancellation partway through still leaves a real partial
 # log on disk -- see the CONSOLE_LOG assignment above for why that's not
 # just under $WORKDIR.
-vng --run "$KDIR" --memory 3072M --exec "$PAYLOAD" 2>&1 | tee "$CONSOLE_LOG" || true
+MAX_BOOT_ATTEMPTS=${KASAN_BOOT_ATTEMPTS:-3}
+attempt=1
+while :; do
+    echo "== boot attempt $attempt/$MAX_BOOT_ATTEMPTS =="
+    vng --run "$KDIR" --memory 3072M --exec "$PAYLOAD" 2>&1 | tee "$CONSOLE_LOG" || true
+
+    # An early-boot finding (before the payload starts) is runner noise
+    # unrelated to the module, but it taints the kernel and disables
+    # further KASAN/lockdep reports, so the run cannot be trusted as a
+    # pass either. Retry the boot instead of failing or ignoring it.
+    marker=$(grep -n 'AC_KASAN_BOOT: pre-insmod' "$CONSOLE_LOG" | tail -n1 | cut -d: -f1 || true)
+    # Not grep -q: with pipefail, grep exiting early on the first match
+    # can SIGPIPE a still-writing head (large boot prefix) and turn the
+    # pipeline -- and thus this check -- into a false negative.
+    if [ -n "$marker" ] && head -n "$marker" "$CONSOLE_LOG" | grep -E "$FINDINGS_RE" >/dev/null; then
+        if [ "$attempt" -lt "$MAX_BOOT_ATTEMPTS" ]; then
+            echo "WARN: finding during early boot (before the module loaded); KASAN/lockdep are blind after it. Retrying boot." >&2
+            attempt=$((attempt + 1))
+            continue
+        fi
+        echo "FAIL: early-boot finding on every one of $MAX_BOOT_ATTEMPTS attempts; module testing would be blind. See $CONSOLE_LOG." >&2
+        exit 1
+    fi
+    break
+done
 
 if ! grep -q "AC_KASAN_BOOT: payload complete" "$CONSOLE_LOG"; then
     echo "FAIL: payload never reported completion -- boot, insmod, or the in-VM script likely crashed/hung before finishing. See $CONSOLE_LOG." >&2
@@ -247,7 +302,7 @@ echo "== checking captured console output for KASAN/lockdep/oops findings =="
 # Pass/fail is this grep, not the ioctl_fuzz harness's own exit code --
 # consistent with that harness's own header comment: its exit code only
 # reflects whether *userspace* survived, not the kernel.
-if grep -qE 'BUG:|KASAN:|WARNING:|Call Trace:|INFO: possible circular locking dependency|INFO: suspicious RCU usage|general protection fault|Oops:' "$CONSOLE_LOG"; then
+if grep -qE "$FINDINGS_RE" "$CONSOLE_LOG"; then
     echo "FAIL: kernel-side finding detected in the console log above." >&2
     exit 1
 fi
