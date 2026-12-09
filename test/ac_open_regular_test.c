@@ -237,7 +237,7 @@ static void test_pidfd_liveness_errno(void)
     CHECK(ac_pidfd_alive(pf) == -1, "pidfd_send_signal ESRCH -> dead");
     errno = 0;
     fd = ac_open_proc_regular(self, "stat", O_RDONLY, AC_START_CAPTURE, NULL);
-    CHECK(fd < 0 && errno == ESRCH, "ESRCH liveness signal skips the open (inconclusive)");
+    CHECK(fd < 0 && errno == EAGAIN, "ESRCH liveness signal skips the open (EAGAIN inconclusive)");
     if (fd >= 0) close(fd);
 
     ac_set_pidfd_force_errno(0);

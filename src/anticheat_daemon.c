@@ -3740,22 +3740,34 @@ static int json_extract_disable_env(const char *json, size_t json_len,
  * per-user implicit-layer manifest paths can be checked correctly --
  * the daemon runs as root, so its own $HOME is irrelevant to what a
  * game running as a different, unprivileged user would actually have
- * loaded. Returns 0 on success (fills home), -1 if the pid is gone or
- * the uid can't be resolved to a passwd entry (not fatal to the overall
- * check -- the system-wide directories are still checked either way). */
+ * loaded. Returns 0 on success (fills home), -1 otherwise. The scan
+ * caller makes inconclusive (EAGAIN/ESRCH/ENOENT) resolve failures
+ * fatal; other failures (e.g. no passwd entry) fall back to
+ * system-wide directories as before. */
 static int ac_resolve_pid_home(int pid, char *home, size_t homesz)
 {
-    char path[64];
-    FILE *f;
     char line[256];
     uid_t uid = (uid_t)-1;
     struct passwd pwbuf, *pw = NULL;
     char pwdata[4096];
+    FILE *f;
+    int fd;
 
-    snprintf(path, sizeof(path), "/proc/%d/status", pid);
-    f = fopen(path, "r");
-    if (!f)
+    /* Identity is checked around the open (start-time), so a reused PID
+     * cannot make us scan some other user's home. A failure to confirm
+     * identity is EAGAIN (see ac_open_proc_regular()); "no such user" is
+     * EINVAL, so callers can tell "inconclusive" from "no home". */
+    fd = ac_open_proc_regular(pid, "status", O_RDONLY, AC_START_CAPTURE, NULL);
+    if (fd < 0)
         return -1;
+    f = fdopen(fd, "r");
+    if (!f) {
+        int e = errno;
+
+        close(fd);
+        errno = e;
+        return -1;
+    }
     while (fgets(line, sizeof(line), f)) {
         unsigned long v;
 
@@ -3764,13 +3776,27 @@ static int ac_resolve_pid_home(int pid, char *home, size_t homesz)
             break;
         }
     }
-    fclose(f);
-    if (uid == (uid_t)-1)
-        return -1;
+    {
+        int read_errno = 0;
+        int read_failed = ferror(f);
 
-    if (getpwuid_r(uid, &pwbuf, pwdata, sizeof(pwdata), &pw) != 0 ||
-        !pw || !pw->pw_dir)
+        if (read_failed)
+            read_errno = errno ? errno : EIO;
+        fclose(f);
+        if (read_failed) {      /* propagate read errno, not EINVAL */
+            errno = read_errno;
+            return -1;
+        }
+    }
+    if (uid == (uid_t)-1) {     /* read completed; no usable Uid */
+        errno = EINVAL;
         return -1;
+    }
+    if (getpwuid_r(uid, &pwbuf, pwdata, sizeof(pwdata), &pw) != 0 ||
+        !pw || !pw->pw_dir) {
+        errno = EINVAL;
+        return -1;
+    }
     snprintf(home, homesz, "%s", pw->pw_dir);
     return 0;
 }
@@ -3863,6 +3889,14 @@ enum ac_layer_verdict {
     AC_LAYER_INCONCLUSIVE,  /* target gone or replaced: conclude nothing */
 };
 
+/* Shared by implicit-layer inconclusive checks: target identity/liveness
+ * can no longer be confirmed, or its data can no longer be read because
+ * the process went away. */
+static int ac_errno_target_gone(int err)
+{
+    return err == EAGAIN || err == ESRCH || err == ENOENT;
+}
+
 /* rc/err are ac_read_environ_vars()'s return value and errno; found is the
  * query's result. */
 static enum ac_layer_verdict ac_layer_env_verdict(int rc, int err, int found)
@@ -3880,7 +3914,7 @@ static enum ac_layer_verdict ac_layer_env_verdict(int rc, int err, int found)
      * identity failure as EAGAIN, so /proc/<pid> now says nothing about
      * the process the scan started on and the layer is neither disabled
      * nor active. */
-    if (err == EAGAIN || err == ESRCH || err == ENOENT)
+    if (ac_errno_target_gone(err))
         return AC_LAYER_INCONCLUSIVE;
     /* Same live process, disable state unprovable (EACCES, an empty environ
      * -> ENODATA, ENOMEM...). A layer that cannot be proven disabled must not
@@ -3911,6 +3945,8 @@ static int ac_scan_active_implicit_layers(int pid,
         ac_scan_implicit_layer_dir(dir, found, &nfound);
         snprintf(dir, sizeof(dir), "%s/.local/share/vulkan/implicit_layer.d", home);
         ac_scan_implicit_layer_dir(dir, found, &nfound);
+    } else if (ac_errno_target_gone(errno)) {
+        return -1;      /* inconclusive, not "only system layers" */
     }
     ac_scan_implicit_layer_dir("/etc/vulkan/implicit_layer.d", found, &nfound);
     ac_scan_implicit_layer_dir("/usr/local/etc/vulkan/implicit_layer.d", found, &nfound);

@@ -340,7 +340,7 @@ int ac_open_proc_regular(int pid, const char *name, int flags,
     if (pidfd >= 0 && ac_pidfd_alive(pidfd) != 0) {
         ac_proc_log("ac_open_proc_regular: pid %d not alive; "
                 "skipping (not clean, not finding)\n", pid);
-        close(pidfd); close(dfd); errno = ESRCH; return -1;
+        close(pidfd); close(dfd); errno = EAGAIN; return -1;
     }
 
     /* 4. open name RELATIVE to dirfd (openat2 STRICT) */

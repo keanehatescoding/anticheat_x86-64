@@ -85,10 +85,12 @@ int  ac_openat2_probe(void); /* one-time: ENOSYS/EPERM -> unavailable.
  *      opens the new image (different race). start-time needs no new
  *      syscall; works on openat2-less fallback. stderr rate-limited.
  *      Every failure to establish or confirm the target's identity
- *      (start-time unreadable or changed, /proc/<pid> dirfd open failed)
- *      is reported as EAGAIN; only the final file open keeps its own errno.
+ *      (start-time unreadable or changed, /proc/<pid> dirfd open failed,
+ *      pidfd reports dead before open, PID reuse) is reported as EAGAIN;
+ *      only the final file open keeps its own errno. ESRCH/ENOENT from
+ *      the final open can mean the target went away.
  * map_files/exe/root intentionally exempt; exe/comm/status/map_files/
- * ld_inject_vars/map_file_identity + render unconverted.
+ * map_file_identity + render unconverted.
  * NOTE seccomp #34: openat2 + pidfd_open + pidfd_send_signal.
  */
 typedef int (*ac_start_time_fn)(int pid, unsigned long long *out);
