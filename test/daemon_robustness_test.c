@@ -112,7 +112,6 @@ static void test_resolve_pid_home(void)
 
     /* Normal success path for this process; skip if the test user has no
      * passwd entry. */
-    ac_set_start_time_reader(NULL);
     errno = 0;
     if (getpwuid(getuid()) == NULL) {
         printf("SKIP: ac_resolve_pid_home own pid (no passwd entry)\n");

@@ -89,7 +89,7 @@ int  ac_openat2_probe(void); /* one-time: ENOSYS/EPERM -> unavailable.
  *      pidfd reports dead before open, PID reuse) is reported as EAGAIN;
  *      only the final file open keeps its own errno. ESRCH/ENOENT from
  *      the final open can mean the target went away.
- * map_files/exe/root intentionally exempt; exe/comm/status/map_files/
+ * map_files/exe/root intentionally exempt; exe/comm/map_files/
  * map_file_identity + render unconverted.
  * NOTE seccomp #34: openat2 + pidfd_open + pidfd_send_signal.
  */
