@@ -84,6 +84,44 @@ static int looks_like_clock(const char *s)
 
 /* #96: a failed disable_environment read must not silently hide a layer,
  * but a target that exited or was replaced (PID reuse) is inconclusive. */
+
+static int ac_fake_start_time_fail(int pid, unsigned long long *out)
+{
+    (void)pid;
+    (void)out;
+    errno = EIO;        /* ac_open_proc_regular reports this as EAGAIN */
+    return -1;
+}
+
+static void test_resolve_pid_home(void)
+{
+    char home[PATH_MAX];
+    struct ac_implicit_layer layers[AC_MAX_IMPLICIT_LAYERS];
+
+    /* A failure to read/confirm start-time (or any identity check) must
+     * not silently narrow the scan to system directories. */
+    memset(layers, 0, sizeof(layers));
+    ac_set_start_time_reader(ac_fake_start_time_fail);
+    errno = 0;
+    CHECK(ac_resolve_pid_home(getpid(), home, sizeof(home)) < 0 && errno == EAGAIN,
+          "ac_resolve_pid_home start-time failure -> -1 EAGAIN");
+    errno = 0;
+    CHECK(ac_scan_active_implicit_layers(getpid(), layers, AC_MAX_IMPLICIT_LAYERS) < 0,
+          "ac_scan_active_implicit_layers resolve EAGAIN -> inconclusive -1");
+    ac_set_start_time_reader(NULL);
+
+    /* Normal success path for this process; skip if the test user has no
+     * passwd entry. */
+    ac_set_start_time_reader(NULL);
+    errno = 0;
+    if (getpwuid(getuid()) == NULL) {
+        printf("SKIP: ac_resolve_pid_home own pid (no passwd entry)\n");
+    } else {
+        CHECK(ac_resolve_pid_home(getpid(), home, sizeof(home)) == 0 && home[0] != '\0',
+              "ac_resolve_pid_home own pid -> home");
+    }
+}
+
 static void test_layer_env_verdict(void)
 {
     struct {
@@ -121,6 +159,7 @@ int main(void)
      * never ran: probe before any converted procfs open can be reached. */
     ac_openat2_probe();
 
+    test_resolve_pid_home();
     test_layer_env_verdict();
 
     /* --- format_event_time: ordinary timestamps render as a clock --- */
