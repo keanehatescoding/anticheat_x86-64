@@ -3776,8 +3776,19 @@ static int ac_resolve_pid_home(int pid, char *home, size_t homesz)
             break;
         }
     }
-    fclose(f);
-    if (uid == (uid_t)-1) {
+    {
+        int read_errno = 0;
+        int read_failed = ferror(f);
+
+        if (read_failed)
+            read_errno = errno ? errno : EIO;
+        fclose(f);
+        if (read_failed) {      /* propagate read errno, not EINVAL */
+            errno = read_errno;
+            return -1;
+        }
+    }
+    if (uid == (uid_t)-1) {     /* read completed; no usable Uid */
         errno = EINVAL;
         return -1;
     }
