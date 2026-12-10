@@ -21,12 +21,14 @@
  */
 #define _GNU_SOURCE
 #include "../src/ac_open.h"
+#include "../src/anticheat.h"
 
 #include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/types.h>
@@ -208,6 +210,39 @@ static void test_start_time(void) {
     /* invalid pid */
     ac_openat2_probe();
     CHECK(ac_proc_start_time(-1, &got) < 0, "invalid pid start-time fails");
+}
+
+/* Real discovery-time starttime from SCAN_BEGIN (or, in this focused
+ * unit test, ac_proc_start_time standing in for SCAN_BEGIN's pinned task):
+ * opening mem uses scan.starttime; any different process incarnation is
+ * inconclusive EAGAIN, never clean/finding. Never substitute AC_START_CAPTURE. */
+static void test_scan_discovery_starttime(void)
+{
+    struct ac_scan_begin scan;
+    int pid = (int)getpid();
+    int fd;
+
+    memset(&scan, 0, sizeof(scan));
+    scan.pid = pid;
+    scan.resolved_pid = pid;
+    errno = 0;
+    CHECK(ac_proc_start_time(scan.resolved_pid, &scan.starttime) == 0 &&
+          scan.starttime != 0, "scan.starttime real field-22 value");
+
+    errno = 0;
+    fd = ac_open_proc_regular(scan.resolved_pid, "mem", O_RDONLY,
+                              scan.starttime, NULL); /* expected_start = scan.starttime */
+    CHECK(fd >= 0, "mem opens with expected_start = scan.starttime");
+    if (fd >= 0)
+        close(fd);
+
+    errno = 0;
+    fd = ac_open_proc_regular(scan.resolved_pid, "mem", O_RDONLY,
+                              scan.starttime + 1, NULL); /* scan.starttime + 1 */
+    CHECK(fd < 0 && errno == EAGAIN,
+          "scan.starttime + 1 returns -1 EAGAIN, never clean/finding");
+    if (fd >= 0)
+        close(fd);
 }
 
 /* pidfd liveness: only ESRCH means dead. EPERM (a live process this caller
@@ -393,6 +428,7 @@ int main(void) {
 
     test_comm_paren_parse();
     test_start_time();
+    test_scan_discovery_starttime();
 
     test_openat2_enosys_eperm(dirfd, "inside.txt");
 

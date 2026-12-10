@@ -76,6 +76,10 @@
 #include "anticheat.h"
 #include "sha256.h"
 
+#if (NSEC_PER_SEC % USER_HZ) != 0
+#error "SCAN_BEGIN starttime requires NSEC_PER_SEC % USER_HZ == 0"
+#endif
+
 #ifndef __NR_syscalls
 # define __NR_syscalls 512
 #endif
@@ -3084,6 +3088,8 @@ struct ac_fd_state {
     struct ac_vma_info *vmas;   /* SCAN snapshot */
     int resolved_pid;           /* host-namespace pid of the last SCAN_BEGIN
                                   * target, for ac_scan_begin.resolved_pid */
+    unsigned long long starttime; /* /proc field 22, USER_HZ ticks since boot;
+                                   * from the same pinned task as resolved_pid */
     unsigned int n_vmas;
     unsigned int rwx_count;
     unsigned int exec_count;
@@ -3215,6 +3221,7 @@ static int ac_build_vma_snapshot(struct ac_fd_state *st, int pid,
     st->vmas = NULL;
     st->n_vmas = st->rwx_count = st->exec_count = st->anon_exec_count = st->truncated = 0;
     st->resolved_pid = 0;
+    st->starttime = 0;
 
     task = ref_pid > 0 ? ac_find_task_in_ns_of(pid, ref_pid)
                         : ac_find_task(pid);
@@ -3228,6 +3235,14 @@ static int ac_build_vma_snapshot(struct ac_fd_state *st, int pid,
      * same reference-liveness reasoning as ac_find_task_in_ns_of()'s own
      * comment. */
     st->resolved_pid = task_pid_nr(task);
+    /* Linux fs/proc/array.c proc_pid_stat() field 22:
+     * nsec_to_clock_t(timens_add_boottime_ns(task->start_boottime)).
+     * This project requires NSEC_PER_SEC % USER_HZ == 0 (checked above),
+     * so nsec_to_clock_t's first branch reduces to div_u64(x,
+     * NSEC_PER_SEC / USER_HZ). The caller is assumed to read /proc in
+     * the init time namespace. Read this immutable per-task value while
+     * `task` is pinned; do not re-resolve resolved_pid/pid afterward. */
+    st->starttime = div_u64(task->start_boottime, NSEC_PER_SEC / USER_HZ);
     get_task_comm(tcomm, task);
     mm = get_task_mm(task);
     put_task_struct(task);
@@ -3480,6 +3495,7 @@ static long ac_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
         ret = ac_build_vma_snapshot(st, b.pid, b.ref_pid, b.emit_events);
         if (!ret) {
             b.resolved_pid = st->resolved_pid;
+            b.starttime = st->starttime;
             b.n_vmas = st->n_vmas;
             b.rwx_count = st->rwx_count;
             b.exec_count = st->exec_count;
@@ -3539,6 +3555,7 @@ static long ac_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
             st->n_vmas = st->rwx_count = st->exec_count =
                 st->anon_exec_count = st->truncated = 0;
             st->resolved_pid = 0;
+            st->starttime = 0;
             mutex_unlock(&st->lock);
         }
         return 0;

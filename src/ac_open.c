@@ -303,11 +303,12 @@ int ac_open_proc_regular(int pid, const char *name, int flags,
 
     if (pid <= 0 || !name || !*name) { errno = EINVAL; return -1; }
 
-    /* 1. EXPECTED discovery start-time. expected_start==AC_START_CAPTURE(0)
+    /* 1. EXPECTED discovery start-time. expected_start==AC_START_CAPTURE
      * means "capture now": read field 22 at call time and compare against
      * re-reads after open. If a real discovery-time value is supplied
-     * (NOT AC_START_CAPTURE), compare against THAT. NOTE: no caller
-     * currently supplies one; kernel scan ABI carries no starttime. */
+     * (NOT AC_START_CAPTURE), compare against THAT. Converted SCAN_BEGIN
+     * scans supply SCAN_BEGIN.starttime; callers without discovery-time
+     * starttime retain AC_START_CAPTURE. */
     if (expected_start != AC_START_CAPTURE) {
         t0 = expected_start;
     } else if (ac_proc_start_time(pid, &t0) != 0) {

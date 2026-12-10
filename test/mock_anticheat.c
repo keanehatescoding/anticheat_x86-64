@@ -670,6 +670,54 @@ static struct fake_dir *find_fake_dir(DIR *d)
     return NULL;
 }
 
+/* Independently read /proc/<pid>/stat field 22 (starttime). comm may
+ * contain spaces and ')'; split only after the LAST ')'. Values are
+ * nonzero USER_HZ ticks since boot. Reject unreadable/malformed/zero
+ * field 22; SCAN_BEGIN consumers then return inconclusive EAGAIN. */
+static int mock_read_starttime(int pid, unsigned long long *out)
+{
+    char path[64], line[4096], *rparen, *p, *end = NULL;
+    unsigned long long v;
+    int field = 3;             /* first token after ')' is field 3 (state) */
+    size_t n;
+    FILE *f;
+
+    snprintf(path, sizeof(path), "/proc/%d/stat", pid);
+    f = fopen(path, "r");
+    if (!f)
+        return -1;
+    n = fread(line, 1, sizeof(line) - 1, f);
+    fclose(f);
+    if (n == 0)
+        return -1;
+    line[n] = '\0';
+
+    rparen = strrchr(line, ')');
+    if (!rparen)
+        return -1;
+    p = rparen + 1;
+    while (*p) {
+        while (*p == ' ' || *p == '\n' || *p == '\t' || *p == '\r')
+            p++;
+        if (!*p)
+            break;
+        if (field == 22) {
+            errno = 0;
+            v = strtoull(p, &end, 10);
+            if (end == p || errno == ERANGE || v == 0 ||
+                !(*end == '\0' || *end == ' ' || *end == '\n' ||
+                  *end == '\t' || *end == '\r'))
+                return -1;
+            *out = v;
+            return 0;
+        }
+        while (*p && *p != ' ' && *p != '\n' && *p != '\t' && *p != '\r')
+            p++;
+        field++;
+    }
+    return -1;
+}
+
 static void do_scan(int pid)
 {
     char path[64], line[512];
@@ -927,6 +975,9 @@ static int do_ioctl(unsigned long req, void *arg)
         /* Mock has no real pid-namespace resolution -- mirror the input
          * pid, same as the real module's ref_pid<=0 (default) case. */
         b->resolved_pid = b->pid;
+        b->pad = 0;
+        b->starttime = 0;
+        (void)mock_read_starttime(b->pid, &b->starttime);
         b->n_vmas = snap_n;
         b->rwx_count = 0;
         b->exec_count = 0;
