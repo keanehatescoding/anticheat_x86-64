@@ -150,10 +150,13 @@ in the init time namespace. Pid namespace-relative input `pid` still uses
 For scans that begin at `SCAN_BEGIN`, a nonzero discovery-time `starttime`
 closes PID-reuse races between the kernel resolving `pid` and this daemon
 opening `/proc/<pid>/mem`: the hardened opener checks process field 22
-before and after opening. The converted paths are `cmd_scan`,
-`find_render_lib_maps` + `check_render_lib`, and their `mem` opens. Other
-`mem`, `environ`, `status`, render, baseline, implicit-layer and periodic
-checks are not converted; checks rooted at `LIST_PROTECTED` retain
+before and after opening. The converted paths are `cmd_scan` (including `--hash` and `--check`),
+`find_render_lib_maps` + `check_render_lib`, and their `mem` opens. The
+periodic render-hook check reaches the same code and validates identity
+against its own `SCAN_BEGIN`; the window between its `LIST_PROTECTED`
+snapshot and that `SCAN_BEGIN` is still unprotected. Other `mem`, `environ`,
+`status`, baseline, implicit-layer and periodic checks are not converted and
+retain `AC_START_CAPTURE`. Checks rooted at `LIST_PROTECTED` retain
 `AC_START_CAPTURE`. **Missing or zero `starttime`, a changed field 22,
 target death, PID reuse, or identity/liveness failure is inconclusive
 (`EAGAIN`), never clean and never a finding; no `AC_START_CAPTURE` fallback
