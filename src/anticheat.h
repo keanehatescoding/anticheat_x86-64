@@ -16,7 +16,7 @@
 #define AC_DEV_NAME     "anticheat"
 #define AC_DEV_PATH     "/dev/anticheat"
 #define AC_IOCTL_MAGIC  0xAC
-#define AC_IOCTL_VERSION 2
+#define AC_IOCTL_VERSION 3
 
 /* Upper bound (milliseconds) the kernel clamps struct ac_event_list's
  * block_ms field to for AC_IOCTL_GET_EVENTS -- see that struct's own
@@ -193,6 +193,15 @@ struct ac_scan_begin {
     unsigned int exec_count;    /* out */
     unsigned int anon_exec_count; /* out: executable, no backing file (see AC_EV_ANON_EXEC) */
     unsigned int truncated;     /* out: snapshot cap hit */
+    unsigned int pad;           /* explicit alignment for starttime; no implicit gap */
+    unsigned long long starttime; /* out: /proc/<pid>/stat field 22, matching a
+                                   * reader in the init time namespace.
+                                   * USER_HZ clock ticks since boot; source is
+                                   * the same pinned task as resolved_pid and
+                                   * the scanned mm. Field 22 for any other
+                                   * pid incarnation must not be substituted.
+                                   * Missing or zero starttime is inconclusive
+                                   * (EAGAIN), never AC_START_CAPTURE. */
 };
 
 struct ac_scan_get {

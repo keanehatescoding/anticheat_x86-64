@@ -225,8 +225,44 @@ echo "AC_KASAN_BOOT: list exited \$?"
 echo "AC_KASAN_BOOT: events exited \$?"
 ./anticheat syscalls
 echo "AC_KASAN_BOOT: syscalls exited \$?"
-./anticheat scan --pid \$\$
-echo "AC_KASAN_BOOT: scan exited \$?"
+
+# Real-kernel unit assertion for SCAN_BEGIN.starttime. The mock can prove
+# its own field-22 parsing but cannot catch a wrong field or unit in the
+# kernel conversion; compare the daemon value with an independent read of
+# /proc/<pid>/stat field 22 for the SAME live pid. comm may contain spaces
+# and ')'; strip through the LAST ')'. Field 3 (state) is then \$1;
+# field 22 (starttime) is \$20. Field 22 is USER_HZ ticks since boot,
+# matching /proc readers in the init time namespace.
+scan_starttime_output=\$(./anticheat scan --pid \$\$ 2>&1)
+scan_starttime_rc=\$?
+printf '%s\n' "\$scan_starttime_output"
+echo "AC_KASAN_BOOT: scan exited \$scan_starttime_rc"
+scan_starttime=\$(printf '%s\n' "\$scan_starttime_output" |
+    sed -n 's/^start-time: \([0-9][0-9]*\)$/\1/p' | head -n 1)
+proc_starttime_stat=\$(cat /proc/\$\$/stat)
+proc_starttime_rest=\${proc_starttime_stat##*) }
+set -- \$proc_starttime_rest
+proc_starttime=\${20}
+if [ -n "\$scan_starttime" ] && [ "\$scan_starttime" = "\$proc_starttime" ]; then
+    echo "AC_KASAN_BOOT: starttime MATCH"
+else
+    echo "AC_KASAN_BOOT: starttime MISMATCH"
+    echo "scan_starttime=\$scan_starttime proc_starttime=\$proc_starttime"
+fi
+
+# Real-module exercise for scans that start at SCAN_BEGIN. These use the
+# real discovery-time starttime returned for this pid; nonzero command
+# status is informational unless a separate check above rejects it.
+./anticheat scan --pid \$\$ --hash
+echo "AC_KASAN_BOOT: scan --hash exited \$?"
+./anticheat scan --pid \$\$ --check-implicit-layers
+echo "AC_KASAN_BOOT: scan --check-implicit-layers exited \$?"
+./anticheat scan --pid \$\$ --check-preload
+echo "AC_KASAN_BOOT: scan --check-preload exited \$?"
+./anticheat scan --pid \$\$ --check-vklayers
+echo "AC_KASAN_BOOT: scan --check-vklayers exited \$?"
+./anticheat scan --pid \$\$ --check-hooks
+echo "AC_KASAN_BOOT: scan --check-hooks exited \$?"
 ./anticheat modules
 echo "AC_KASAN_BOOT: modules exited \$?"
 ./anticheat vmcheck
@@ -318,6 +354,18 @@ done
 
 if ! grep -q "AC_KASAN_BOOT: payload complete" "$CONSOLE_LOG"; then
     echo "FAIL: payload never reported completion -- boot, insmod, or the in-VM script likely crashed/hung before finishing. See $CONSOLE_LOG." >&2
+    exit 1
+fi
+
+# SCAN_BEGIN.starttime must match /proc field 22 exactly (field, unit and
+# source-task check). MISMATCH always fails; MATCH is mandatory once the
+# payload has completed, not merely informational.
+if grep -q "AC_KASAN_BOOT: starttime MISMATCH" "$CONSOLE_LOG"; then
+    echo "FAIL: SCAN_BEGIN starttime does not match /proc/<pid>/stat field 22. See $CONSOLE_LOG." >&2
+    exit 1
+fi
+if ! grep -q "AC_KASAN_BOOT: starttime MATCH" "$CONSOLE_LOG"; then
+    echo "FAIL: payload completed without AC_KASAN_BOOT: starttime MATCH. See $CONSOLE_LOG." >&2
     exit 1
 fi
 

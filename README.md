@@ -135,6 +135,38 @@ anticheat lock | unlock              pin / unpin the kernel module
 anticheat start [--foreground]       monitoring daemon (events + periodic checks)
 ```
 
+`scan` prints `start-time: N`. `N` is `SCAN_BEGIN.starttime`, which matches
+`/proc/<pid>/stat` field 22 (`starttime`): **USER_HZ clock ticks since boot**
+(`getconf CLK_TCK` reports the same tick rate), not wall-clock time or
+nanoseconds. The kernel takes it from `task->start_boottime`, converted by
+`div_u64(task->start_boottime, NSEC_PER_SEC / USER_HZ)`, for the same pinned
+task used for `SCAN_BEGIN.resolved_pid` and the scanned `mm`. Builds require
+`NSEC_PER_SEC % USER_HZ == 0`. Field 22 is shown for a reader in the **init
+time namespace**; a process in a non-init time namespace can see a
+time-namespace-adjusted `/proc` value. The daemon is expected to read `/proc`
+in the init time namespace. Pid namespace-relative input `pid` still uses
+`resolved_pid` for host `/proc` access.
+
+For scans that begin at `SCAN_BEGIN`, a nonzero discovery-time `starttime`
+closes PID-reuse races between the kernel resolving `pid` and this daemon
+opening `/proc/<pid>/mem`: the hardened opener checks process field 22
+before and after opening. The converted paths are `cmd_scan` (including `--hash` and `--check`),
+`find_render_lib_maps` + `check_render_lib`, and their `mem` opens. The
+periodic render-hook check reaches the same code and validates identity
+against its own `SCAN_BEGIN`; the window between its `LIST_PROTECTED`
+snapshot and that `SCAN_BEGIN` is still unprotected. Other `mem`, `environ`,
+`status`, baseline, implicit-layer and periodic checks are not converted and
+retain `AC_START_CAPTURE`. Checks rooted at `LIST_PROTECTED` retain
+`AC_START_CAPTURE`. **Missing or zero `starttime`, a changed field 22,
+target death, PID reuse, or identity/liveness failure is inconclusive
+(`EAGAIN`), never clean and never a finding; no `AC_START_CAPTURE` fallback
+is used for this discovery-time value.** Callers without discovery-time
+starttime retain `AC_START_CAPTURE`, which reads field 22 at call time.
+`LIST_PROTECTED` snapshots are not given a `starttime`; reuse between a
+`LIST_PROTECTED` snapshot and `SCAN_BEGIN`, and reuse in periodic flows,
+remains a separate protected-list issue:
+[#139](https://github.com/keanehatescoding/anticheat_x86-64/issues/139).
+
 The daemon (`start`) protects its own pid on startup (so it can't just be
 ptrace-attached or debugged away — see `AC_IOCTL_ADD_PROC` in `cmd_start`),
 runs the same VM/hypervisor check as `vmcheck` once at startup (logged,

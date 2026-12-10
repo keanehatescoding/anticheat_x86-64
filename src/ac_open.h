@@ -75,10 +75,13 @@ int  ac_openat2_probe(void); /* one-time: ENOSYS/EPERM -> unavailable.
  * pidfd does NOT close discovery->open reuse; start-time still checked.
  * ac_open_proc_regular(pid,name,flags,expected_start,start_out):
  *   1. use expected_start (caller-supplied) or capture field-22 now if
- *      AC_START_CAPTURE(0); no caller currently supplies a real
- *      discovery-time; kernel scan ABI carries no starttime; 2. open
- *      dirfd; 3. verify ==t0; 4. open `name` relative AC_OPEN_STRICT;
- *      5. re-verify ==t0 + liveness after open. mismatch/death/error:
+ *      AC_START_CAPTURE; SCAN_BEGIN supplies real discovery-time
+ *      starttime for converted scans, while callers without it retain
+ *      AC_START_CAPTURE; 2. open dirfd; 3. verify ==t0; 4. open `name`
+ *      relative AC_OPEN_STRICT; 5. re-verify ==t0 + liveness after open.
+ *      Missing/zero expected_start must not be substituted with
+ *      AC_START_CAPTURE; converted scan callers report EAGAIN. mismatch/
+ *      death/error:
  *      log (rate-limited) + -1; NEVER clean/finding; caller skips.
  *      mem fd bound to mm at open; race only at open. field-22 does NOT
  *      change on exec(); exec between discovery and open passes + mem
@@ -90,7 +93,8 @@ int  ac_openat2_probe(void); /* one-time: ENOSYS/EPERM -> unavailable.
  *      only the final file open keeps its own errno. ESRCH/ENOENT from
  *      the final open can mean the target went away.
  * map_files/exe/root intentionally exempt; exe/comm/map_files/
- * map_file_identity + render unconverted.
+ * map_file_identity + render extras remain unconverted. check_render_lib
+ * uses SCAN_BEGIN.starttime for its mem open; no blanket render expansion.
  * NOTE seccomp #34: openat2 + pidfd_open + pidfd_send_signal.
  */
 typedef int (*ac_start_time_fn)(int pid, unsigned long long *out);

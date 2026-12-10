@@ -1728,7 +1728,8 @@ struct ac_lib_result {
  * of the same underlying check. libpath_out (AC_VMA_PATH bytes) gets
  * the path of the hooked mapping, or the first mapping's otherwise. */
 static int check_render_lib(int pid, const struct ac_lib_result *res,
-                             const char *symbol, char *libpath_out)
+                             const char *symbol, char *libpath_out,
+                             unsigned long long starttime)
 {
     unsigned char expected[AC_HOOK_CHECK_MAX_BYTES];
     struct ac_map_id ids[AC_RENDER_MAX_MAPS];
@@ -1740,12 +1741,16 @@ static int check_render_lib(int pid, const struct ac_lib_result *res,
     snprintf(libpath_out, AC_VMA_PATH, "%s", res->maps[0].path);
 
     /* TOCTOU: pid may have been reused between SCAN_BEGIN and this check.
-     * Verify it still exists before opening control files. kill(pid,0)
-     * is the cheapest liveness probe; ESRCH means the pid is gone. */
+     * kill(pid,0) is only a cheap pre-check; ac_open_proc_regular verifies
+     * that field 22 still equals the real discovery-time starttime read by
+     * SCAN_BEGIN, and re-checks it after opening mem. */
+    if (starttime == 0) {
+        errno = EAGAIN;
+        return -1;
+    }
     if (kill(pid, 0) < 0 && errno == ESRCH)
         return -1;
-    memfd = ac_open_proc_regular(pid, "mem", O_RDONLY,
-                                 AC_START_CAPTURE, NULL);
+    memfd = ac_open_proc_regular(pid, "mem", O_RDONLY, starttime, NULL);
     if (memfd < 0)
         return -1;
 
@@ -1857,7 +1862,8 @@ static int render_lib_name_matches(const char *base, const char *soname,
  * discipline as the rest of this file. results[] must have
  * AC_RENDER_APIS_COUNT entries, index-aligned with AC_RENDER_APIS[].
  * Returns 0 on success, -1 on ioctl failure. */
-static int find_render_lib_maps(int pid, struct ac_lib_result *results)
+static int find_render_lib_maps(int pid, struct ac_lib_result *results,
+                                unsigned long long *starttime)
 {
     struct ac_scan_begin b;
     size_t soname_lens[AC_RENDER_APIS_COUNT];
@@ -1875,6 +1881,12 @@ static int find_render_lib_maps(int pid, struct ac_lib_result *results)
     b.emit_events = 0;
     if (ioctl(dev_fd, AC_IOCTL_SCAN_BEGIN, &b) < 0)
         return -1;
+    if (b.starttime == 0) {
+        (void)ioctl(dev_fd, AC_IOCTL_SCAN_END, NULL);
+        errno = EAGAIN;
+        return -1;
+    }
+    *starttime = b.starttime;
     incomplete = b.truncated || b.n_vmas > AC_MAX_VMAS;
     b.n_vmas = clamp_vma_count(b.n_vmas);
     for (v = 0; v < b.n_vmas; v++) {
@@ -1935,6 +1947,7 @@ static void render_hook_statuses_for(int pid, int *statuses,
                                       char libpaths[][AC_VMA_PATH])
 {
     struct ac_lib_result *results;
+    unsigned long long starttime = 0;
     unsigned int k;
 
     for (k = 0; k < AC_RENDER_APIS_COUNT; k++) {
@@ -1946,14 +1959,14 @@ static void render_hook_statuses_for(int pid, int *statuses,
     results = calloc(AC_RENDER_APIS_COUNT, sizeof(*results));
     if (!results)
         return;
-    if (find_render_lib_maps(pid, results) == 0) {
+    if (find_render_lib_maps(pid, results, &starttime) == 0) {
         for (k = 0; k < AC_RENDER_APIS_COUNT; k++) {
             if (results[k].n == 0)
                 statuses[k] = results[k].incomplete ? -1 : -2;
             else
                 statuses[k] = check_render_lib(pid, &results[k],
                                                AC_RENDER_APIS[k].symbol,
-                                               libpaths[k]);
+                                               libpaths[k], starttime);
         }
     }
     free(results);
@@ -2319,6 +2332,13 @@ static int cmd_scan(int argc, char **argv)
     b.emit_events = 1;
     if (ioctl_ok(AC_IOCTL_SCAN_BEGIN, &b) < 0)
         return 1;
+    if (b.starttime == 0) {
+        errno = EAGAIN;
+        fprintf(stderr, "scan inconclusive: starttime unavailable (%s)\n",
+                strerror(errno));
+        (void)ioctl(dev_fd, AC_IOCTL_SCAN_END, NULL);
+        return 1;
+    }
     b.n_vmas = clamp_vma_count(b.n_vmas);
 
     /* b.resolved_pid, not `pid`, for every /proc/<pid>/... access below:
@@ -2329,6 +2349,7 @@ static int cmd_scan(int argc, char **argv)
 
     printf("scan of pid %d: %u VMA(s), %u executable, %u RWX, %u anon-exec\n",
            pid, b.n_vmas, b.exec_count, b.rwx_count, b.anon_exec_count);
+    printf("start-time: %llu\n", b.starttime);
     if (b.anon_exec_count)
         printf("  (anon-exec = executable with no backing file; vdso/vvar are\n"
                "   expected here -- treat a *growing* count across repeated\n"
@@ -2348,7 +2369,7 @@ static int cmd_scan(int argc, char **argv)
          * and they all read through the same /proc/<pid>/mem fd. */
         snprintf(mem_path, sizeof(mem_path), "/proc/%d/mem", host_pid);
         mem_fd = ac_open_proc_regular(host_pid, "mem", O_RDONLY,
-                                      AC_START_CAPTURE, NULL);
+                                      b.starttime, NULL);
         if (mem_fd < 0)
             fprintf(stderr, "cannot open %s: %s\n", mem_path, strerror(errno));
     }

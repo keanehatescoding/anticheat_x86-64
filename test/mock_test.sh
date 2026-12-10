@@ -183,6 +183,7 @@ fi
 echo "== scan (VMA + RWX) =="
 expect_rc  "scan --pid \$\$"           0 ./anticheat scan --pid $$
 expect_out "scan summary"              "VMA(s)"         ./anticheat scan --pid $$
+expect_out "scan discovery start-time" "start-time:"   ./anticheat scan --pid $$
 
 echo "== memory-integrity baselines (self-scan) =="
 expect_rc  "scan --hash --save"       0 bash -c "$SELFSCAN --hash --save"
