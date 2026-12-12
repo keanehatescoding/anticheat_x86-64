@@ -565,6 +565,37 @@ static int probe_worker_seccomp(pid_t pid)
     return 0;
 }
 
+/* 1 iff /proc/<pid>/stat exists and its state field (after the last
+ * ')') is not Z.  A zombie worker would report the same owner and
+ * EACCES environ as a live non-dumpable one, so liveness must be
+ * rechecked AFTER the probe reads, not only before them. */
+static int probe_worker_not_zombie(pid_t pid)
+{
+    char path[64];
+    char buf[1024];
+    char *rp;
+    int fd;
+    size_t total = 0;
+
+    snprintf(path, sizeof(path), "/proc/%d/stat", (int)pid);
+    fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0)
+        return 0;
+    while (total < sizeof(buf) - 1) {
+        ssize_t n = read(fd, buf + total, sizeof(buf) - 1 - total);
+
+        if (n < 0 && errno == EINTR)
+            continue;
+        if (n <= 0)
+            break;
+        total += (size_t)n;
+    }
+    close(fd);
+    buf[total] = '\0';
+    rp = strrchr(buf, ')');
+    return rp != NULL && rp[1] == ' ' && rp[2] != '\0' && rp[2] != 'Z';
+}
+
 static void test_non_dumpable_ancestor(void)
 {
     int pipefd[2] = { -1, -1 };
@@ -605,21 +636,12 @@ static void test_non_dumpable_ancestor(void)
         r.cleanup_ok = 1;
         close(pipefd[0]);
         close(sv[0]);
-        wpid = fork();
-        if (wpid == 0) {
-            close(pipefd[1]);
-            ac_vklayer_exec_worker(exe_fd, sv[1]);  /* noreturn */
-            _exit(126);
-        }
-        close(sv[1]);
-        close(exe_fd);
-        if (wpid > 0)
-            r.seccomp_on = probe_worker_seccomp(wpid);
-        /* Controls first (they drop uid themselves and signal after
-         * PR_SET_DUMPABLE), so the worker probe below happens promptly
-         * after this helper drops: the worker's 1 s self-kill alarm is
-         * running, and the peer socket (kept open by the outer parent)
-         * only holds it in recv() until then. */
+        /* Controls BEFORE the worker: they drop uid themselves and
+         * signal after PR_SET_DUMPABLE, and that setup (bounded 2 s
+         * readiness waits) must never eat into the worker's 1 s
+         * self-kill alarm window.  Controls stay alive through the
+         * probe below; the worker timeout is production behaviour
+         * and is not touched. */
         {
             int ctrl_ready = -1, sample_ready = -1;
             int ctrl_signalled, sample_signalled;
@@ -636,6 +658,16 @@ static void test_non_dumpable_ancestor(void)
                                (ctrl <= 0 || probe_wait_uid(ctrl)) &&
                                (sample <= 0 || probe_wait_uid(sample));
         }
+        wpid = fork();
+        if (wpid == 0) {
+            close(pipefd[1]);
+            ac_vklayer_exec_worker(exe_fd, sv[1]);  /* noreturn */
+            _exit(126);
+        }
+        close(sv[1]);
+        close(exe_fd);
+        if (wpid > 0)
+            r.seccomp_on = probe_worker_seccomp(wpid);
         r.drop_ok = probe_drop_worker_uid() == 0;
         if (r.drop_ok) {
             int err = 0;
@@ -646,9 +678,20 @@ static void test_non_dumpable_ancestor(void)
 
                 r.worker_alive = (wr == 0 && kill(wpid, 0) == 0);
                 if (r.worker_alive) {
+                    int st2 = 0;
+
                     r.worker_owner = probe_proc_owner(wpid);
                     r.worker_env_eacces =
                         !probe_environ(wpid, &err) && err == EACCES;
+                    /* Recheck AFTER the reads: if the alarm fired in
+                     * between, the worker is a zombie that mimics the
+                     * live non-dumpable results above.  Still WNOHANG-
+                     * unreaped and not state Z proves it was alive
+                     * through the probe window (it is reaped only in
+                     * cleanup below). */
+                    r.worker_alive =
+                        waitpid(wpid, &st2, WNOHANG) == 0 &&
+                        probe_worker_not_zombie(wpid);
                 }
             }
             if (ctrl > 0) {

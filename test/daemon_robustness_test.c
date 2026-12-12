@@ -457,8 +457,9 @@ static void test_close_range_enosys_fallback(void)
         if (setrlimit(RLIMIT_NOFILE, &rl) < 0)
             _exit(3);
         ac_vklayer_close_range_enosys(10, 4000000000U);
-        if (fcntl(leaked, F_GETFD) >= 0 && errno != EBADF)
-            _exit(4);       /* still open above the soft limit: the bug */
+        errno = 0;
+        if (!(fcntl(leaked, F_GETFD) == -1 && errno == EBADF))
+            _exit(4);   /* success or any other error: still open/broken */
         if (fcntl(keep, F_GETFD) < 0)
             _exit(5);       /* fd below the range must survive */
         _exit(0);

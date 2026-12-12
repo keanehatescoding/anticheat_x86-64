@@ -4321,7 +4321,7 @@ static void ac_vklayer_close_range_enosys(unsigned int first,
             while (off + 19 <= (size_t)n && !batch_full) {
                 unsigned short reclen;
                 const char *name;
-                size_t name_len, k;
+                size_t maxn, name_len, k;
                 unsigned long long v = 0;
 
                 memcpy(&reclen, buf + off + 16, sizeof(reclen));
@@ -4330,9 +4330,16 @@ static void ac_vklayer_close_range_enosys(unsigned int first,
                     ac_vklayer_worker_harden_fail();
                 }
                 name = buf + off + 19;
-                name_len = reclen - 19;
-                while (name_len > 0 && name[name_len - 1] == '\0')
-                    name_len--;
+                /* d_reclen includes alignment padding after the NUL,
+                 * whose bytes are arbitrary (reused buffer): measure
+                 * the name with a bounded strnlen and harden-fail if
+                 * no NUL exists within the record at all. */
+                maxn = (size_t)reclen - 19;
+                name_len = strnlen(name, maxn);
+                if (name_len == maxn) {
+                    close(dir_fd);
+                    ac_vklayer_worker_harden_fail();
+                }
                 if (name_len > 0 && name_len < 16) {
                     int numeric = 1;
 
