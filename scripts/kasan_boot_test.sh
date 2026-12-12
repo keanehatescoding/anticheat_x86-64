@@ -257,6 +257,34 @@ fi
 echo "AC_KASAN_BOOT: scan --hash exited \$?"
 ./anticheat scan --pid \$\$ --check-implicit-layers
 echo "AC_KASAN_BOOT: scan --check-implicit-layers exited \$?"
+
+# #34 split-mode: this VM runs the payload as real root, so the
+# sandboxed worker must really start here.  AC_PRIVSEP=required forbids
+# the monolithic fallback: if the probe cannot succeed, the scan is
+# inconclusive and the marker below fails host-side.  A known probe
+# manifest is installed in a scanned system directory and its exact
+# layer line is required in the scan output, so a guest with no
+# manifests (which would print "none active" without any worker call)
+# cannot pass; the mode is grepped from this same scan's own output,
+# not from a separate status process.
+# The guest root filesystem is read-only (writing the manifest
+# straight into /etc fails EROFS), so mount a throwaway tmpfs on the
+# scanned directory for the duration of this one scan.
+mkdir -p /etc/vulkan/implicit_layer.d
+privsep_mount_ok=1
+mount -t tmpfs tmpfs /etc/vulkan/implicit_layer.d 2>/dev/null || privsep_mount_ok=0
+printf '%s\n' '{"name":"VK_LAYER_AC_KASAN_PROBE","library_path":"/tmp/ac_kasan_probe.so"}' > /etc/vulkan/implicit_layer.d/ac-kasan-probe.json
+privsep_scan_output=\$(AC_VKLAYER_SPLIT=1 AC_PRIVSEP=required ./anticheat scan --pid \$\$ --check-implicit-layers 2>&1)
+privsep_scan_rc=\$?
+rm -f /etc/vulkan/implicit_layer.d/ac-kasan-probe.json
+umount /etc/vulkan/implicit_layer.d 2>/dev/null
+printf '%s\n' "\$privsep_scan_output"
+echo "AC_KASAN_BOOT: split scan --check-implicit-layers exited \$privsep_scan_rc"
+if [ "\$privsep_mount_ok" -eq 1 ] && [ "\$privsep_scan_rc" -eq 0 ] && ! printf '%s' "\$privsep_scan_output" | grep -q "inconclusive" && printf '%s' "\$privsep_scan_output" | grep -q "VK_LAYER_AC_KASAN_PROBE -> /tmp/ac_kasan_probe.so" && printf '%s' "\$privsep_scan_output" | grep -q "Implicit Vulkan-layer check (privsep: split)"; then
+    echo "AC_KASAN_BOOT: privsep worker ok"
+else
+    echo "AC_KASAN_BOOT: privsep worker FAIL"
+fi
 ./anticheat scan --pid \$\$ --check-preload
 echo "AC_KASAN_BOOT: scan --check-preload exited \$?"
 ./anticheat scan --pid \$\$ --check-vklayers
@@ -366,6 +394,19 @@ if grep -q "AC_KASAN_BOOT: starttime MISMATCH" "$CONSOLE_LOG"; then
 fi
 if ! grep -q "AC_KASAN_BOOT: starttime MATCH" "$CONSOLE_LOG"; then
     echo "FAIL: payload completed without AC_KASAN_BOOT: starttime MATCH. See $CONSOLE_LOG." >&2
+    exit 1
+fi
+
+# The in-VM payload runs as real root: split mode must have really
+# started its sandboxed worker (status reports split, scan not
+# inconclusive).  FAIL, or a missing marker, fails the run -- same
+# mandatory-marker discipline as starttime above.
+if grep -q "AC_KASAN_BOOT: privsep worker FAIL" "$CONSOLE_LOG"; then
+    echo "FAIL: split-mode privsep worker did not run in the VM (AC_KASAN_BOOT: privsep worker FAIL). See $CONSOLE_LOG." >&2
+    exit 1
+fi
+if ! grep -q "AC_KASAN_BOOT: privsep worker ok" "$CONSOLE_LOG"; then
+    echo "FAIL: payload completed without AC_KASAN_BOOT: privsep worker ok. See $CONSOLE_LOG." >&2
     exit 1
 fi
 

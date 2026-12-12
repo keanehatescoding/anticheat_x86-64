@@ -67,13 +67,20 @@
 #include <sys/prctl.h>
 #include <sys/file.h>
 #include <sys/ioctl.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <sys/types.h>
 #include <sys/syslog.h>
 #include <sys/un.h>
 #include <sys/wait.h>
+#include <linux/audit.h>
+#include <linux/capability.h>
+#include <linux/filter.h>
 #include <linux/limits.h>
+#include <linux/seccomp.h>
+#include <asm/unistd.h>
 
 #include "ac_open.h"
 #include "anticheat.h"
@@ -96,6 +103,19 @@ static volatile sig_atomic_t g_stop = 0;
  * early, used everywhere -- can call it without moving the networking code
  * up here. */
 static void ac_report(const char *event_type, const char *detail);
+
+/* #34 privsep mode (implementation with the Vulkan JSON worker below).
+ * Forward-declared so cmd_status()/cmd_start()/main() can probe and
+ * report it without moving the worker code up here. */
+#define AC_PRIVSEP_MODE_UNPROBED            0
+#define AC_PRIVSEP_MODE_SPLIT               1
+#define AC_PRIVSEP_MODE_MONOLITHIC          2
+#define AC_PRIVSEP_MODE_UNAVAILABLE         3 /* probe failed: monolithic fallback */
+#define AC_PRIVSEP_MODE_UNAVAILABLE_REQUIRED 4 /* probe failed, fallback forbidden */
+static int ac_privsep_probe(void);
+static int ac_privsep_use_worker(void);
+static const char *ac_privsep_mode_str(void);
+static void ac_privsep_reset_for_test(void);
 
 /* ------------------------------------------------------------------ */
 /* helpers                                                             */
@@ -301,6 +321,18 @@ static int cmd_status(void)
     printf("  events dropped    : %u\n", st.events_dropped);
     printf("  locked            : %u\n", st.locked);
     printf("  syscall hooks     : %u (last check)\n", st.syscall_hook_count);
+    {
+        int privsep_mode = ac_privsep_probe();
+
+        printf("  privsep (vulkan json): %s%s\n",
+               ac_privsep_mode_str(),
+               privsep_mode == AC_PRIVSEP_MODE_UNAVAILABLE ?
+                   " (unavailable; monolithic fallback)" :
+               privsep_mode == AC_PRIVSEP_MODE_UNAVAILABLE_REQUIRED ?
+                   " (unavailable; AC_PRIVSEP=required, per-call failures inconclusive)" :
+               privsep_mode == AC_PRIVSEP_MODE_MONOLITHIC ?
+                   " (off via AC_VKLAYER_SPLIT/AC_PRIVSEP)" : "");
+    }
     ac_close();
     return 0;
 }
@@ -3822,6 +3854,1052 @@ static int ac_resolve_pid_home(int pid, char *home, size_t homesz)
     return 0;
 }
 
+/* ------------------------------------------------------------------ */
+/* First #34 slice: isolated Vulkan manifest JSON worker.              */
+/* ------------------------------------------------------------------ */
+
+#define AC_VKLAYER_WORKER_CMD "__ac_vklayer_json_worker"
+#define AC_VKLAYER_WORKER_VERSION 1U
+#define AC_VKLAYER_WORKER_KIND 0x564b4a31U /* "VKJ1" */
+/* reserved bit 0 (wire_out): the disable_environment key was sanitized
+ * or truncated, so it is display-only and must never feed the parent's
+ * environment lookup -- only this bit is ever valid in `reserved`. */
+#define AC_VKLAYER_FLAG_DISABLE_ENV_UNTRUSTED 0x1U
+/* 65534 is the conventional nobody/nogroup id, SHARED with every other
+ * nobody process -- it is not a unique dedicated identity, and isolation
+ * must not be read as coming from the uid.  It comes from zero
+ * capabilities, no_new_privs, the seccomp filter, empty env/fds, the
+ * 1s self-kill, and (post-exec, see ac_vklayer_worker_main) the
+ * non-dumpable flag that blocks ptrace by same-uid processes. */
+#define AC_VKLAYER_WORKER_UID 65534
+#define AC_VKLAYER_WORKER_GID 65534
+#define AC_VKLAYER_WORKER_TIMEOUT_SEC 1
+#define AC_VKLAYER_WORKER_TIMEOUT_MS (AC_VKLAYER_WORKER_TIMEOUT_SEC * 1000 + 500)
+#define AC_VKLAYER_SPLIT_ENV "AC_VKLAYER_SPLIT"
+#define AC_PRIVSEP_ENV "AC_PRIVSEP"
+#define AC_VKLAYER_MAX_STALE 16
+
+/* One packet in, one fixed packet out.  JSON is never NUL-required; its
+ * explicit length is bounded by AC_MANIFEST_MAX_BYTES. */
+struct ac_vklayer_wire_in {
+    uint32_t version;
+    uint32_t kind;
+    uint32_t len;
+    uint32_t truncated;
+    char json[AC_MANIFEST_MAX_BYTES];
+};
+
+struct ac_vklayer_wire_out {
+    uint32_t version;
+    uint32_t kind;
+    int32_t status;             /* 1 match, 0 no match, -1 worker error */
+    int32_t errno_;             /* serialized schema name: errno */
+    uint32_t truncated;
+    uint32_t disable_environment;
+    uint32_t name_len;
+    uint32_t library_path_len;
+    uint32_t disable_env_len;
+    uint32_t reserved;
+    char name[AC_MANIFEST_STR_LEN];
+    char library_path[AC_MANIFEST_STR_LEN];
+    char disable_env[AC_MANIFEST_STR_LEN];
+};
+
+static pid_t g_vklayer_stale_pids[AC_VKLAYER_MAX_STALE];
+
+/* --- privsep availability probe (amendment to the approved #34 design) ---
+ *
+ * Probed ONCE per process, like ac_openat2_probe(): a real worker round
+ * trip (fork + uid/gid drop + bounding/ambient clear + no_new_privs +
+ * fexecve + seccomp + SEQPACKET reply) must succeed before any manifest
+ * is trusted to the split path.  If the host cannot run the sandbox at
+ * all (no CAP_SETUID/CAP_SETGID/CAP_SETPCAP, no unprivileged uid, ...),
+ * the mode becomes AC_PRIVSEP_MODE_UNAVAILABLE: a loud warning is printed
+ * once and parsing falls back to the legacy monolithic path, so the
+ * implicit-layer check keeps detecting instead of going inconclusive on
+ * every scan.  AC_PRIVSEP=required forbids that fallback: the mode is
+ * UNAVAILABLE_REQUIRED, the worker is still attempted per call, and any
+ * failure is inconclusive (never clean/finding) -- the pre-amendment
+ * behavior, now explicit.
+ *
+ * Precedence: AC_PRIVSEP (auto|required|off|monolithic|...) wins when
+ * set; otherwise AC_VKLAYER_SPLIT's off-values select monolithic and any
+ * other/unset value means auto.  Invalid values keep isolation (auto,
+ * or required if that is what was asked for).  Per-call worker failures
+ * after a successful probe do NOT downgrade the mode: they stay
+ * inconclusive, exactly as designed. */
+static int g_privsep_mode = AC_PRIVSEP_MODE_UNPROBED;
+static int g_privsep_probe_errno;
+
+static int ac_privsep_required(void)
+{
+    const char *v = getenv(AC_PRIVSEP_ENV);
+
+    return v != NULL && strcmp(v, "required") == 0;
+}
+
+static int ac_env_says_off(const char *v)
+{
+    return v != NULL &&
+           (strcmp(v, "0") == 0 || strcmp(v, "off") == 0 ||
+            strcmp(v, "no") == 0 || strcmp(v, "false") == 0 ||
+            strcmp(v, "monolithic") == 0 || strcmp(v, "emergency") == 0);
+}
+
+static int ac_privsep_explicitly_off(void)
+{
+    const char *v = getenv(AC_PRIVSEP_ENV);
+
+    if (v != NULL && *v)
+        return ac_env_says_off(v);
+    return ac_env_says_off(getenv(AC_VKLAYER_SPLIT_ENV));
+}
+
+static const char *ac_privsep_mode_name(int mode)
+{
+    switch (mode) {
+    case AC_PRIVSEP_MODE_SPLIT:    return "split";
+    case AC_PRIVSEP_MODE_MONOLITHIC: return "monolithic";
+    case AC_PRIVSEP_MODE_UNAVAILABLE:
+    case AC_PRIVSEP_MODE_UNAVAILABLE_REQUIRED: return "unavailable";
+    default:                       return "unknown";
+    }
+}
+
+__attribute__((unused))
+static void ac_privsep_reset_for_test(void)
+{
+    g_privsep_mode = AC_PRIVSEP_MODE_UNPROBED;
+    g_privsep_probe_errno = 0;
+}
+
+static size_t ac_vklayer_utf8_seq_len(const unsigned char *s)
+{
+    unsigned char a = s[0];
+
+    if (a < 0x80)
+        return 1;
+    if (a >= 0xC2 && a <= 0xDF) {
+        if (s[1] >= 0x80 && s[1] <= 0xBF)
+            return 2;
+        return 0;
+    }
+    if (a == 0xE0) {
+        if (s[1] >= 0xA0 && s[1] <= 0xBF && s[2] >= 0x80 && s[2] <= 0xBF)
+            return 3;
+        return 0;
+    }
+    if (a >= 0xE1 && a <= 0xEC) {
+        if (s[1] >= 0x80 && s[1] <= 0xBF && s[2] >= 0x80 && s[2] <= 0xBF)
+            return 3;
+        return 0;
+    }
+    if (a == 0xED) {
+        if (s[1] >= 0x80 && s[1] <= 0x9F && s[2] >= 0x80 && s[2] <= 0xBF)
+            return 3;
+        return 0;
+    }
+    if (a == 0xEE || a == 0xEF) {
+        if (s[1] >= 0x80 && s[1] <= 0xBF && s[2] >= 0x80 && s[2] <= 0xBF)
+            return 3;
+        return 0;
+    }
+    if (a == 0xF0) {
+        if (s[1] >= 0x90 && s[1] <= 0xBF && s[2] >= 0x80 && s[2] <= 0xBF &&
+            s[3] >= 0x80 && s[3] <= 0xBF)
+            return 4;
+        return 0;
+    }
+    if (a >= 0xF1 && a <= 0xF3) {
+        if (s[1] >= 0x80 && s[1] <= 0xBF && s[2] >= 0x80 && s[2] <= 0xBF &&
+            s[3] >= 0x80 && s[3] <= 0xBF)
+            return 4;
+        return 0;
+    }
+    if (a == 0xF4) {
+        if (s[1] >= 0x80 && s[1] <= 0x8F && s[2] >= 0x80 && s[2] <= 0xBF &&
+            s[3] >= 0x80 && s[3] <= 0xBF)
+            return 4;
+        return 0;
+    }
+    return 0;
+}
+
+/* s must be NUL-terminated.  Check byte sequence validity, not just the
+ * C-string boundary.  A raw embedded NUL can only have been placed by a
+ * caller; the transport separately checks lengths against strlen(). */
+static int ac_vklayer_utf8_valid(const char *s)
+{
+    const unsigned char *p = (const unsigned char *)s;
+
+    while (*p) {
+        size_t n = ac_vklayer_utf8_seq_len(p);
+
+        if (n == 0)
+            return 0;
+        p += n;
+    }
+    return 1;
+}
+
+/* ac_vklayer_utf8_seq_len() checks bytes without proving they exist.  The
+ * caller only calls it on NUL-terminated strings, but NUL inside a
+ * multi-byte sequence makes ac_vklayer_utf8_seq_len() return 0; safe. */
+
+/* Sanitize one extracted reply field in place and return its length:
+ * every byte that is not part of a valid UTF-8 sequence (including a
+ * multi-byte sequence cut at the buffer end, e.g. 254 ASCII bytes plus
+ * the first byte of a 2-byte character in a 256-byte field) becomes
+ * '?'.  Content must never make a reply inconclusive -- only sandbox
+ * and transport failures may -- so the worker sanitizes instead of
+ * emitting bytes the parent's strict UTF-8 validation would reject.
+ * Safe at the buffer end: the field is NUL-terminated at cap-1 first,
+ * and ac_vklayer_utf8_seq_len() short-circuits on that NUL before
+ * reading past it.
+ *
+ * Sanitization is for DISPLAY only: *changed (when non-NULL) is set
+ * whenever a byte is substituted.  A sanitized (or capped) string must
+ * never be fed to a lookup or allowlist comparison -- e.g. a manifest
+ * key "DISABLE_\xff" sanitizes to "DISABLE_?", and looking that up in
+ * a target's environment would suppress a layer the real loader (which
+ * checks the raw name) leaves active.  Callers that need lookup
+ * identity must check *changed (and truncation at cap-1) and treat
+ * the value as untrusted instead. */
+static uint32_t ac_vklayer_sanitize_field(char *f, size_t cap, int *changed)
+{
+    unsigned char *s = (unsigned char *)f;
+    size_t i = 0;
+
+    if (changed)
+        *changed = 0;
+    f[cap - 1] = '\0';
+    while (s[i]) {
+        size_t n = ac_vklayer_utf8_seq_len(s + i);
+
+        if (n == 0) {
+            s[i++] = '?';
+            if (changed)
+                *changed = 1;
+        } else
+            i += n;
+    }
+    return (uint32_t)i;
+}
+
+static void ac_vklayer_worker_handle(const char *json, size_t json_len,
+                                      int truncated,
+                                      struct ac_vklayer_wire_out *out)
+{
+    memset(out, 0, sizeof(*out));
+    out->version = AC_VKLAYER_WORKER_VERSION;
+    out->kind = AC_VKLAYER_WORKER_KIND;
+    out->truncated = truncated ? 1U : 0U;
+    out->errno_ = 0;
+    out->status = 0;
+
+    if (json_extract_string(json, json_len, "name", out->name,
+                             sizeof(out->name)) &&
+        json_extract_string(json, json_len, "library_path", out->library_path,
+                             sizeof(out->library_path))) {
+        out->disable_environment =
+            json_extract_disable_env(json, json_len, out->disable_env,
+                                      sizeof(out->disable_env)) ? 1U : 0U;
+        {
+            int ignored_changed = 0, disable_changed = 0;
+
+            out->name_len = ac_vklayer_sanitize_field(out->name,
+                                                      sizeof(out->name),
+                                                      &ignored_changed);
+            out->library_path_len =
+                ac_vklayer_sanitize_field(out->library_path,
+                                          sizeof(out->library_path),
+                                          &ignored_changed);
+            out->disable_env_len =
+                ac_vklayer_sanitize_field(out->disable_env,
+                                          sizeof(out->disable_env),
+                                          &disable_changed);
+            /* The disable key feeds the parent's environment lookup, so
+             * it is lookup identity, not just display: if sanitization
+             * substituted a byte, or the key filled the whole field
+             * (cap-1: it may have been truncated -- an exactly-cap-1
+             * key is conservatively treated the same), flag it so the
+             * parent discards it instead of looking up the sanitized
+             * or truncated bytes.  Display fields above keep the '?'
+             * substitution without any such consequence. */
+            if (out->disable_env_len &&
+                (disable_changed ||
+                 out->disable_env_len == sizeof(out->disable_env) - 1))
+                out->reserved |= AC_VKLAYER_FLAG_DISABLE_ENV_UNTRUSTED;
+        }
+        out->status = 1;
+    } else {
+        /* A failed second extraction can leave a partial first field
+         * behind (e.g. "name" extracted, "library_path" missing).  A
+         * no-match reply must carry zeroed fields: the parent's strict
+         * validation requires the first NUL at each declared length
+         * (0 here), and partial bytes would turn a plain no-match into
+         * a spurious inconclusive. */
+        memset(out->name, 0, sizeof(out->name));
+        memset(out->library_path, 0, sizeof(out->library_path));
+        memset(out->disable_env, 0, sizeof(out->disable_env));
+    }
+}
+
+static _Noreturn void ac_vklayer_worker_harden_fail(void)
+{
+    _exit(126);
+}
+
+static int ac_vklayer_cap_last(void)
+{
+    char buf[32];
+    ssize_t n;
+    int cap = CAP_LAST_CAP;
+    int fd;
+    long v;
+
+    memset(buf, 0, sizeof(buf));
+    fd = open("/proc/sys/kernel/cap_last_cap", O_RDONLY | O_CLOEXEC);
+    if (fd < 0)
+        ac_vklayer_worker_harden_fail();
+    n = read(fd, buf, sizeof(buf) - 1);
+    if (n <= 0)
+        ac_vklayer_worker_harden_fail();
+    if (close(fd) < 0)
+        ac_vklayer_worker_harden_fail();
+    v = strtol(buf, NULL, 10);
+    if (v >= 0 && v < 256)
+        cap = (int)v;
+    else
+        ac_vklayer_worker_harden_fail();
+    return cap;
+}
+
+static void ac_vklayer_clear_caps(void)
+{
+    struct __user_cap_header_struct hdr;
+    struct __user_cap_data_struct data[_LINUX_CAPABILITY_U32S_3];
+
+    memset(&hdr, 0, sizeof(hdr));
+    memset(data, 0, sizeof(data));
+    hdr.version = _LINUX_CAPABILITY_VERSION_3;
+    hdr.pid = 0;
+    if (syscall(SYS_capset, &hdr, data) < 0)
+        ac_vklayer_worker_harden_fail();
+}
+
+/* Final core policy may clear CAP_SETUID/CAP_SETGID/CAP_SETPCAP from
+ * *effective* while retaining permitted + bounding solely for spawning.
+ * Re-raise only what inherited permitted already contains.  Nothing is
+ * added to bounding; all of it is removed below. */
+static void ac_vklayer_raise_spawn_caps(void)
+{
+    static const int spawn_caps[] = { CAP_SETUID, CAP_SETGID, CAP_SETPCAP };
+    struct __user_cap_header_struct hdr;
+    struct __user_cap_data_struct data[_LINUX_CAPABILITY_U32S_3];
+    size_t i;
+
+    memset(&hdr, 0, sizeof(hdr));
+    memset(data, 0, sizeof(data));
+    hdr.version = _LINUX_CAPABILITY_VERSION_3;
+    hdr.pid = 0;
+    if (syscall(SYS_capget, &hdr, data) < 0)
+        ac_vklayer_worker_harden_fail();
+    for (i = 0; i < sizeof(spawn_caps) / sizeof(spawn_caps[0]); i++) {
+        int cap = spawn_caps[i];
+        uint32_t bit = 1U << (cap % 32);
+
+        if (data[cap / 32].permitted & bit)
+            data[cap / 32].effective |= bit;
+    }
+    if (syscall(SYS_capset, &hdr, data) < 0)
+        ac_vklayer_worker_harden_fail();
+}
+
+/* close_range(first,last) with a bounded pre-5.9 fallback: kernels
+ * without close_range(2) (ENOSYS) close one fd at a time up to the
+ * RLIMIT_NOFILE soft limit (capped, so an infinite limit stays
+ * bounded).  Any other failure is a hardening failure. */
+static void ac_vklayer_close_range(unsigned int first, unsigned int last)
+{
+    unsigned long long limit = 4096, fd;
+    struct rlimit rl;
+
+    if (first > last)
+        return;
+    if (close_range(first, last, 0) == 0)
+        return;
+    if (errno != ENOSYS)
+        ac_vklayer_worker_harden_fail();
+    if (getrlimit(RLIMIT_NOFILE, &rl) == 0)
+        limit = rl.rlim_cur == RLIM_INFINITY ? 1048576ULL :
+                (unsigned long long)rl.rlim_cur;
+    for (fd = first; fd <= (unsigned long long)last && fd < limit; fd++)
+        (void)close((int)fd);
+}
+
+static void ac_vklayer_close_extra_fds(int keep_a, int keep_b)
+{
+    unsigned int a = (unsigned int)keep_a, b = (unsigned int)keep_b, tmp;
+
+    if (keep_a < 3 || keep_b < 3 || keep_a == keep_b)
+        ac_vklayer_worker_harden_fail();
+    if (a > b) { tmp = a; a = b; b = tmp; }
+    /* everything except the two kept fds: [3,a-1] [a+1,b-1] [b+1,UINT_MAX].
+     * The upper range MUST use unsigned arithmetic: (int)~0U is -1, so a
+     * signed comparison would never close anything above b -- inherited
+     * non-CLOEXEC fds there (the daemon's device/log/lock fds in start
+     * mode) would survive exec and trip the worker's entry gate. */
+    if (a > 3U)
+        ac_vklayer_close_range(3U, a - 1U);
+    if (a + 1U < b)
+        ac_vklayer_close_range(a + 1U, b - 1U);
+    if (b < ~0U)
+        ac_vklayer_close_range(b + 1U, ~0U);
+}
+
+/* Move *fd above 2 when it landed below 3 (a caller started with a
+ * standard descriptor closed, so socketpair()/open() recycled 0/1/2 for
+ * the retained fds).  Closing stdio in the child must never close a
+ * retained fd.  On success *fd holds the (possibly new) descriptor and
+ * 0 is returned.  On failure -1 is returned and *fd is UNCHANGED: the
+ * caller still owns the original descriptor, so its cleanup path can
+ * (and must) close it -- overwriting *fd with -1 before the dup
+ * succeeds would leak it. */
+static int ac_vklayer_move_fd_above_2(int *fd)
+{
+    int moved;
+
+    if (fd == NULL || *fd < 0)
+        return -1;
+    if (*fd >= 3)
+        return 0;
+    moved = fcntl(*fd, F_DUPFD_CLOEXEC, 3);
+    if (moved < 0)
+        return -1;          /* *fd is still owned by the caller */
+    if (close(*fd) < 0) {
+        close(moved);
+        return -1;          /* *fd unchanged (still open, or EBADF gone) */
+    }
+    *fd = moved;
+    return 0;
+}
+
+/* Sandbox + self-death setup happens in the forked child BEFORE exec.
+ * In particular bounding-set removal needs CAP_SETPCAP, which would be
+ * lost if bounding were cleared after setresuid().  Every hardening
+ * failure _exit()s; none is ignored. */
+static _Noreturn void ac_vklayer_exec_worker(int exe_fd, int sock_fd)
+{
+    int cap, last_cap, sig, std_fd;
+    struct rlimit cpu, no_core;
+    struct sigaction default_action;
+    sigset_t empty_signal_set;
+    char fd_arg[32];
+    char *const child_argv[] = {
+        (char *)"anticheat", (char *)AC_VKLAYER_WORKER_CMD, fd_arg, NULL
+    };
+    char *const child_envp[] = { NULL };
+
+    /* Retained fds above 2 FIRST (the caller may have moved them too):
+     * with a stdio slot closed at startup, socketpair()/open() can
+     * recycle 0/1/2, and closing stdio must never close a retained fd. */
+    if (ac_vklayer_move_fd_above_2(&exe_fd) < 0 ||
+        ac_vklayer_move_fd_above_2(&sock_fd) < 0)
+        ac_vklayer_worker_harden_fail();
+
+    /* No inherited environment, stdio, blocked signals, or signal
+     * dispositions: exec resets caught handlers but preserves ignored
+     * ones, so reset every resettable signal to SIG_DFL here -- most
+     * importantly SIGALRM, whose default action is the self-kill.
+     * EBADF on a stdio close just means it was already closed. */
+    for (std_fd = 0; std_fd < 3; std_fd++)
+        if (close(std_fd) < 0 && errno != EBADF)
+            ac_vklayer_worker_harden_fail();
+    if (sigemptyset(&empty_signal_set) < 0 ||
+        sigprocmask(SIG_SETMASK, &empty_signal_set, NULL) < 0)
+        ac_vklayer_worker_harden_fail();
+    memset(&default_action, 0, sizeof(default_action));
+    default_action.sa_handler = SIG_DFL;
+    if (sigemptyset(&default_action.sa_mask) < 0)
+        ac_vklayer_worker_harden_fail();
+    for (sig = 1; sig < NSIG; sig++) {
+        if (sig == SIGKILL || sig == SIGSTOP || sig == 32 || sig == 33)
+            continue;       /* unresettable, or glibc-reserved (SIGCANCEL/
+                            * SIGSETXID): sigaction() EINVALs on these */
+        if (sigaction(sig, &default_action, NULL) < 0)
+            ac_vklayer_worker_harden_fail();
+    }
+    /* The worker protocol is fd 3 exactly: renumber the inherited socket
+     * there now (0/1/2 are already closed), moving exe_fd out of the way
+     * first if it happens to occupy 3.  worker_main() then refuses to
+     * run unless fd 3 is the only open fd and a SEQPACKET socket. */
+    if (exe_fd == 3 && sock_fd != 3) {
+        int moved_exe = fcntl(exe_fd, F_DUPFD_CLOEXEC, 10);
+
+        if (moved_exe < 0 || close(exe_fd) < 0)
+            ac_vklayer_worker_harden_fail();
+        exe_fd = moved_exe;
+    }
+    if (sock_fd != 3) {
+        if (dup2(sock_fd, 3) < 0 || close(sock_fd) < 0)
+            ac_vklayer_worker_harden_fail();
+        sock_fd = 3;
+    }
+    if (fcntl(sock_fd, F_SETFD, 0) < 0)
+        ac_vklayer_worker_harden_fail();
+    if (fcntl(exe_fd, F_SETFD, FD_CLOEXEC) < 0)
+        ac_vklayer_worker_harden_fail();
+    ac_vklayer_close_extra_fds(sock_fd, exe_fd);
+
+    /* Drop supplementary groups + UID/GID, then every capability set.
+     * We do not leave KEEPCAPS set; no_new_privs + empty bounding prevent
+     * a re-exec from regaining anything. */
+    ac_vklayer_raise_spawn_caps();
+    if (prctl(PR_SET_KEEPCAPS, 0, 0, 0, 0) < 0)
+        ac_vklayer_worker_harden_fail();
+    if (prctl(PR_SET_SECUREBITS, 0, 0, 0, 0) < 0)
+        ac_vklayer_worker_harden_fail();
+    last_cap = ac_vklayer_cap_last();
+    for (cap = 0; cap <= last_cap; cap++)
+        if (prctl(PR_CAPBSET_DROP, cap, 0, 0, 0) < 0)
+            ac_vklayer_worker_harden_fail();
+    if (prctl(PR_CAP_AMBIENT, PR_CAP_AMBIENT_CLEAR_ALL, 0, 0, 0) < 0)
+        ac_vklayer_worker_harden_fail();
+    if (syscall(SYS_setgroups, 0, NULL) < 0)
+        ac_vklayer_worker_harden_fail();
+    if (syscall(SYS_setresgid, AC_VKLAYER_WORKER_GID, AC_VKLAYER_WORKER_GID,
+                AC_VKLAYER_WORKER_GID) < 0)
+        ac_vklayer_worker_harden_fail();
+    if (syscall(SYS_setresuid, AC_VKLAYER_WORKER_UID, AC_VKLAYER_WORKER_UID,
+                AC_VKLAYER_WORKER_UID) < 0)
+        ac_vklayer_worker_harden_fail();
+    ac_vklayer_clear_caps();
+    if (prctl(PR_SET_DUMPABLE, 0, 0, 0, 0) < 0)
+        ac_vklayer_worker_harden_fail();
+    if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) < 0)
+        ac_vklayer_worker_harden_fail();
+
+    /* RLIMIT_CPU sends SIGKILL at its hard bound; alarm() independently
+     * arms SIGALRM.  Both alarm state and RLIMIT survive execve.  The
+     * parent closes + reaps, and never needs CAP_KILL. */
+    no_core.rlim_cur = 0;
+    no_core.rlim_max = 0;
+    if (setrlimit(RLIMIT_CORE, &no_core) < 0)
+        ac_vklayer_worker_harden_fail();
+    cpu.rlim_cur = AC_VKLAYER_WORKER_TIMEOUT_SEC;
+    cpu.rlim_max = AC_VKLAYER_WORKER_TIMEOUT_SEC;
+    if (setrlimit(RLIMIT_CPU, &cpu) < 0)
+        ac_vklayer_worker_harden_fail();
+    (void)alarm(AC_VKLAYER_WORKER_TIMEOUT_SEC);
+
+    {
+        int fd_len = snprintf(fd_arg, sizeof(fd_arg), "%d", sock_fd);
+
+        if (fd_len < 0 || (size_t)fd_len >= sizeof(fd_arg))
+            ac_vklayer_worker_harden_fail();
+    }
+    /* Re-exec this daemon; pre-opened exe_fd avoids any filesystem
+     * lookup after privileges are removed.  Only sock_fd survives. */
+    (void)fexecve(exe_fd, child_argv, child_envp);
+    ac_vklayer_worker_harden_fail();
+}
+
+/* Raw BPF, kill-process seccomp; no libseccomp dependency.  Architecture
+ * is checked first, x32 syscall numbers are rejected, and only reviewed
+ * syscalls are allowed.  Filter memory is stack-resident until prctl()
+ * returns; no libc work follows successful installation. */
+static int ac_vklayer_seccomp_install(void)
+{
+#ifndef __x86_64__
+    return -1;
+#else
+    static const int allowed[] = {
+        SYS_read, SYS_write, SYS_recvfrom, SYS_close, SYS_exit, SYS_exit_group,
+        SYS_rt_sigreturn, SYS_brk, SYS_mmap, SYS_munmap, SYS_mprotect,
+        SYS_madvise, SYS_mremap, SYS_futex, SYS_sched_yield,
+    };
+    const size_t allowed_count = sizeof(allowed) / sizeof(allowed[0]);
+    struct sock_filter filter[6 + ((sizeof(allowed) / sizeof(allowed[0])) * 2) + 1];
+    size_t i, j = 0;
+    struct sock_fprog prog;
+
+    filter[j++] = (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS,
+        (uint32_t)offsetof(struct seccomp_data, arch));
+    filter[j++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K,
+        AUDIT_ARCH_X86_64, 1, 0);
+    filter[j++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K,
+        SECCOMP_RET_KILL_PROCESS);
+    filter[j++] = (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS,
+        (uint32_t)offsetof(struct seccomp_data, nr));
+    filter[j++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JSET | BPF_K,
+        (uint32_t)__X32_SYSCALL_BIT, 0, 1);
+    filter[j++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K,
+        SECCOMP_RET_KILL_PROCESS);
+    for (i = 0; i < allowed_count; i++) {
+        filter[j++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K,
+            (uint32_t)allowed[i], 0, 1);
+        filter[j++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K,
+            SECCOMP_RET_ALLOW);
+    }
+    filter[j++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K,
+        SECCOMP_RET_KILL_PROCESS);
+    prog.len = (unsigned short)j;
+    prog.filter = filter;
+    if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) < 0)
+        return -1;
+    if (prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &prog) < 0)
+        return -1;
+    return 0;
+#endif
+}
+
+/* Entry gate for the hidden subcommand: refuse to run unless sock_fd is
+ * exactly 3, 3 is an AF_UNIX SOCK_SEQPACKET socket, and nothing else is
+ * open (the /proc/self/fd listing taken here is the evidence; the
+ * directory's own fd is the one allowed exception).  Runs BEFORE the
+ * seccomp filter, since it needs openat/readdir/getsockopt. */
+static int ac_vklayer_worker_fd_valid(int sock_fd)
+{
+    struct stat st;
+    int domain = -1, type = -1;
+    socklen_t domain_len = sizeof(domain), type_len = sizeof(type);
+    DIR *d;
+    struct dirent *de;
+    int dir_fd, seen_sock = 0;
+
+    if (sock_fd != 3)
+        return 0;
+    if (fstat(sock_fd, &st) < 0 || !S_ISSOCK(st.st_mode))
+        return 0;
+    if (getsockopt(sock_fd, SOL_SOCKET, SO_DOMAIN, &domain, &domain_len) < 0 ||
+        domain != AF_UNIX)
+        return 0;
+    if (getsockopt(sock_fd, SOL_SOCKET, SO_TYPE, &type, &type_len) < 0 ||
+        type != SOCK_SEQPACKET)
+        return 0;
+    d = opendir("/proc/self/fd");
+    if (!d)
+        return 0;
+    dir_fd = dirfd(d);
+    while ((de = readdir(d)) != NULL) {
+        char *end = NULL;
+        long fd;
+
+        if (de->d_name[0] < '0' || de->d_name[0] > '9')
+            continue;
+        fd = strtol(de->d_name, &end, 10);
+        if (!end || *end != '\0' || fd < 0 || fd > INT_MAX) {
+            closedir(d);
+            return 0;
+        }
+        if ((int)fd == dir_fd)
+            continue;
+        if ((int)fd != sock_fd) {
+            closedir(d);
+            return 0;       /* something else is open: refuse */
+        }
+        seen_sock = 1;
+    }
+    closedir(d);
+    return seen_sock;
+}
+
+static int ac_vklayer_worker_main(int sock_fd)
+{
+    struct ac_vklayer_wire_in in;
+    struct ac_vklayer_wire_out out;
+    ssize_t nread, nwritten;
+
+    /* FIRST: execve resets PR_SET_DUMPABLE, so the pre-exec call in the
+     * parent-side child protected nothing.  Re-apply it here, before
+     * the fd gate, seccomp, or any input: a non-dumpable worker cannot
+     * be ptrace'd by same-uid (nobody) processes, and its /proc/<pid>
+     * directory is root-owned as the observable effect. */
+    if (prctl(PR_SET_DUMPABLE, 0, 0, 0, 0) < 0)
+        _exit(126);
+    if (!ac_vklayer_worker_fd_valid(sock_fd))
+        _exit(126);
+    if (ac_vklayer_seccomp_install() < 0)
+        _exit(126);
+
+    memset(&in, 0, sizeof(in));
+    /* MSG_TRUNC reports the true packet length: an oversized packet is
+     * rejected by the exact-length check below, never silently cut. */
+    nread = recv(sock_fd, &in, sizeof(in), MSG_TRUNC);
+    if (nread < (ssize_t)offsetof(struct ac_vklayer_wire_in, json))
+        _exit(1);
+    if (in.version != AC_VKLAYER_WORKER_VERSION ||
+        in.kind != AC_VKLAYER_WORKER_KIND || in.len > AC_MANIFEST_MAX_BYTES ||
+        in.truncated > 1U || in.len > sizeof(in.json))
+        _exit(1);
+    if ((size_t)nread != offsetof(struct ac_vklayer_wire_in, json) + in.len)
+        _exit(1);
+
+    ac_vklayer_worker_handle(in.json, in.len, (int)in.truncated, &out);
+    nwritten = write(sock_fd, &out, sizeof(out));
+    if (nwritten != (ssize_t)sizeof(out))
+        _exit(1);
+    (void)close(sock_fd);   /* close error cannot change a valid reply */
+    _exit(0);
+}
+
+static void ac_vklayer_reap_stale(void)
+{
+    int i;
+
+    for (i = 0; i < AC_VKLAYER_MAX_STALE; i++) {
+        if (g_vklayer_stale_pids[i] > 0) {
+            pid_t r = waitpid(g_vklayer_stale_pids[i], NULL, WNOHANG);
+
+            if (r == g_vklayer_stale_pids[i] || (r < 0 && errno == ECHILD))
+                g_vklayer_stale_pids[i] = 0;
+        }
+    }
+}
+
+/* Is a deferred-reap slot free?  Checked after ac_vklayer_reap_stale()
+ * before every fork: with no slot, a worker that misses its reap
+ * deadline could not be tracked and would be dropped as a permanent
+ * zombie (ac_vklayer_abandon() would have nowhere to put it), so the
+ * caller refuses to fork and the manifest is inconclusive (EAGAIN)
+ * until a later sweep frees a slot. */
+static int ac_vklayer_stale_slot_free(void)
+{
+    int i;
+
+    for (i = 0; i < AC_VKLAYER_MAX_STALE; i++)
+        if (g_vklayer_stale_pids[i] == 0)
+            return 1;
+    return 0;
+}
+
+static void ac_vklayer_abandon(pid_t pid)
+{
+    int i;
+
+    ac_vklayer_reap_stale();
+    for (i = 0; i < AC_VKLAYER_MAX_STALE; i++) {
+        if (g_vklayer_stale_pids[i] == 0) {
+            g_vklayer_stale_pids[i] = pid;
+            return;
+        }
+    }
+}
+
+static int ac_vklayer_waitpid(pid_t pid, int timeout_ms)
+{
+    struct timespec start, now;
+    int elapsed_ms;
+
+    if (clock_gettime(CLOCK_MONOTONIC, &start) < 0)
+        return -1;
+    for (;;) {
+        pid_t r = waitpid(pid, NULL, WNOHANG);
+
+        if (r == pid)
+            return 0;
+        if (r < 0 && errno != EINTR)
+            return -1;
+        if (clock_gettime(CLOCK_MONOTONIC, &now) < 0)
+            return -1;
+        elapsed_ms = (int)((now.tv_sec - start.tv_sec) * 1000L +
+                           (now.tv_nsec - start.tv_nsec) / 1000000L);
+        if (elapsed_ms >= timeout_ms) {
+            errno = ETIMEDOUT;
+            return -1;
+        }
+        /* Sleeping is bounded; EINTR does not extend the deadline. */
+        {
+            struct timespec req = { 0, 10000000L }; /* 10 ms */
+            (void)nanosleep(&req, NULL);
+        }
+    }
+}
+
+/* Validate every received field before constructing output. */
+
+static int ac_vklayer_output_valid(const struct ac_vklayer_wire_out *r,
+                                    int truncated_in)
+{
+    const char *fields[3];
+    uint32_t lens[3];
+    size_t i;
+
+    if (r->version != AC_VKLAYER_WORKER_VERSION ||
+        r->kind != AC_VKLAYER_WORKER_KIND ||
+        (r->reserved & ~AC_VKLAYER_FLAG_DISABLE_ENV_UNTRUSTED) != 0U)
+        return 0;       /* only the untrusted-disable-key bit may be set */
+    if (r->status < -1 || r->status > 1 || r->errno_ < 0)
+        return 0;
+    if (r->truncated != (truncated_in ? 1U : 0U) || r->truncated > 1U ||
+        r->disable_environment > 1U)
+        return 0;
+    if (r->name_len >= sizeof(r->name) || r->library_path_len >= sizeof(r->library_path) ||
+        r->disable_env_len >= sizeof(r->disable_env))
+        return 0;
+
+    fields[0] = r->name;
+    fields[1] = r->library_path;
+    fields[2] = r->disable_env;
+    lens[0] = r->name_len;
+    lens[1] = r->library_path_len;
+    lens[2] = r->disable_env_len;
+    for (i = 0; i < 3; i++) {
+        const void *nul = memchr(fields[i], '\0', lens[i] + 1U);
+
+        if (!nul || (uint32_t)((const char *)nul - fields[i]) != lens[i])
+            return 0;
+        if (!ac_vklayer_utf8_valid(fields[i]))
+            return 0;
+    }
+    if (r->status == 1) {
+        /* Empty name/library_path are content, not transport failure:
+         * the legacy scan listed such a layer (as "(unnamed)"), so the
+         * parent must accept a zero length here -- only errno_ rejects
+         * a match.  Length/terminator/UTF-8 checks already ran above.
+         * The untrusted-disable-key flag is only meaningful on a match
+         * with a non-empty key: flag set with an empty key is a
+         * malformed reply, caught here rather than silently trusted. */
+        if (r->errno_ != 0)
+            return 0;
+        if ((r->reserved & AC_VKLAYER_FLAG_DISABLE_ENV_UNTRUSTED) &&
+            !r->disable_env_len)
+            return 0;
+    } else if (r->status == 0) {
+        if (r->errno_ != 0 || r->name_len || r->library_path_len ||
+            r->disable_env_len || r->disable_environment || r->reserved)
+            return 0;
+    } else if (r->status == -1) {
+        if (r->errno_ == 0 || r->name_len || r->library_path_len ||
+            r->disable_env_len || r->disable_environment || r->reserved)
+            return 0;       /* explicit worker error, fields remain empty */
+    } else {
+        return 0;
+    }
+    return 1;
+}
+
+/* Returns 1 match, 0 no match, -1 worker/transport/parse-format failure.
+ * No caller can turn a worker problem into disabled/clean/finding. */
+static int ac_vklayer_worker_scan(const char *json, size_t json_len,
+                                   int truncated, struct ac_implicit_layer *layer)
+{
+    int socks[2] = { -1, -1 };
+    int exe_fd = -1;
+    pid_t pid = -1;
+    int result = -1;
+    int sent = 0;
+    int received = 0;
+    size_t send_len;
+    struct ac_vklayer_wire_in in;
+    struct ac_vklayer_wire_out out;
+    struct pollfd pfd;
+    int deadline_ms = AC_VKLAYER_WORKER_TIMEOUT_MS;
+    struct timespec start, now;
+
+    ac_vklayer_reap_stale();
+    if (!ac_vklayer_stale_slot_free()) {
+        errno = EAGAIN;     /* inconclusive; a later sweep frees a slot */
+        return -1;
+    }
+    if (json_len > AC_MANIFEST_MAX_BYTES)
+        return -1;
+    if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, socks) < 0)
+        return -1;
+    exe_fd = open("/proc/self/exe", O_RDONLY | O_CLOEXEC);
+    if (exe_fd < 0)
+        goto out;
+    /* Retained fds above 2 before forking (a caller with closed stdio
+     * recycles those slots in socketpair()/open()); the child also
+     * re-checks in ac_vklayer_exec_worker(). */
+    if (ac_vklayer_move_fd_above_2(&socks[1]) < 0 ||
+        ac_vklayer_move_fd_above_2(&exe_fd) < 0)
+        goto out;       /* out: closes every fd still >= 0, incl. any
+                         * descriptor a failed move left untouched */
+
+    memset(&in, 0, sizeof(in));
+    in.version = AC_VKLAYER_WORKER_VERSION;
+    in.kind = AC_VKLAYER_WORKER_KIND;
+    in.len = (uint32_t)json_len;
+    in.truncated = truncated ? 1U : 0U;
+    if (json_len)
+        memcpy(in.json, json, json_len);
+    send_len = offsetof(struct ac_vklayer_wire_in, json) + json_len;
+
+    pid = fork();
+    if (pid < 0)
+        goto out;
+    if (pid == 0) {
+        if (close(socks[0]) < 0)
+            _exit(126);
+        ac_vklayer_exec_worker(exe_fd, socks[1]);
+    }
+    close(socks[1]);
+    socks[1] = -1;
+    close(exe_fd);
+    exe_fd = -1;
+
+    /* Bounded SOCK_SEQPACKET send.  EAGAIN/EINTR/short packets are
+     * inconclusive; no partial JSON is ever parsed. */
+    {
+        ssize_t n = send(socks[0], &in, send_len, MSG_NOSIGNAL | MSG_DONTWAIT);
+
+        if (n == (ssize_t)send_len)
+            sent = 1;
+        else if (n < 0 && errno == EINTR) {
+            ssize_t retry = send(socks[0], &in, send_len, MSG_NOSIGNAL | MSG_DONTWAIT);
+
+            if (retry == (ssize_t)send_len)
+                sent = 1;
+        }
+    }
+    if (!sent)
+        goto out;
+
+    memset(&out, 0, sizeof(out));
+    if (clock_gettime(CLOCK_MONOTONIC, &start) < 0)
+        goto out;
+    pfd.fd = socks[0];
+    pfd.events = POLLIN;
+    pfd.revents = 0;
+    for (;;) {
+        long remaining;
+        int poll_rc;
+
+        if (clock_gettime(CLOCK_MONOTONIC, &now) < 0)
+            goto out;
+        remaining = deadline_ms - (int)((now.tv_sec - start.tv_sec) * 1000L +
+            (now.tv_nsec - start.tv_nsec) / 1000000L);
+        if (remaining <= 0) {
+            errno = ETIMEDOUT;
+            goto out;
+        }
+        poll_rc = poll(&pfd, 1, (int)remaining);
+        if (poll_rc == 0) {
+            errno = ETIMEDOUT;
+            goto out;
+        }
+        if (poll_rc < 0) {
+            if (errno == EINTR)
+                continue;   /* recomputed absolute deadline */
+            goto out;
+        }
+        {
+            ssize_t nread = recv(socks[0], &out, sizeof(out), MSG_TRUNC);
+
+            if (nread == (ssize_t)sizeof(out)) {
+                received = 1;
+                break;
+            }
+            errno = (nread > (ssize_t)sizeof(out)) ? EMSGSIZE : EIO;
+            goto out;
+        }
+    }
+
+    if (!received || !ac_vklayer_output_valid(&out, truncated))
+        goto out;
+    if (out.status == -1) {
+        result = -1;
+    } else if (out.status == 0) {
+        result = 0;
+    } else if (out.status == 1) {
+        memset(layer, 0, sizeof(*layer));
+        memcpy(layer->name, out.name, out.name_len);
+        layer->name[out.name_len] = '\0';
+        memcpy(layer->library_path, out.library_path, out.library_path_len);
+        layer->library_path[out.library_path_len] = '\0';
+        if (out.disable_env_len &&
+            !(out.reserved & AC_VKLAYER_FLAG_DISABLE_ENV_UNTRUSTED)) {
+            memcpy(layer->disable_env, out.disable_env, out.disable_env_len);
+            layer->disable_env[out.disable_env_len] = '\0';
+        }
+        /* Flagged key: sanitized or truncated, so its bytes are not the
+         * manifest's real disable_environment name.  layer->disable_env
+         * stays empty (the memset above), i.e. "not provably disabled":
+         * the layer is listed as active.  This deliberately differs
+         * from the monolithic path, which compares the raw bytes --
+         * conservative in the split direction only, because a miss is
+         * an evasion while a spurious listing is merely noise. */
+        result = 1;
+    }
+
+out:
+    if (socks[0] >= 0)
+        close(socks[0]);
+    if (socks[1] >= 0)
+        close(socks[1]);
+    if (exe_fd >= 0)
+        close(exe_fd);
+    if (pid > 0) {
+        /* Closing the socket also disarms a worker waiting for input.
+         * Bound reaping; recoverable self-killed workers are reaped,
+         * stuck kernel-D workers are tracked rather than blocking scan. */
+        if (ac_vklayer_waitpid(pid, 250) < 0 && errno == ETIMEDOUT)
+            ac_vklayer_abandon(pid);
+    }
+    return result;
+}
+
+/* One-time privsep probe: a real sandboxed round trip with a fixed
+ * known manifest.  See the mode comment at g_privsep_mode.  The result
+ * is cached for the life of the process; per-call failures after a
+ * successful probe stay inconclusive and never downgrade the mode. */
+static int ac_privsep_probe(void)
+{
+    static const char probe_json[] =
+        "{\"name\":\"VK_LAYER_probe\",\"library_path\":\"/tmp/probe.so\"}";
+    struct ac_implicit_layer layer;
+    int rc;
+
+    if (g_privsep_mode != AC_PRIVSEP_MODE_UNPROBED)
+        return g_privsep_mode;
+    if (ac_privsep_explicitly_off()) {
+        g_privsep_mode = AC_PRIVSEP_MODE_MONOLITHIC;
+        return g_privsep_mode;
+    }
+    memset(&layer, 0, sizeof(layer));
+    rc = ac_vklayer_worker_scan(probe_json, sizeof(probe_json) - 1, 0, &layer);
+    if (rc == 1 && strcmp(layer.name, "VK_LAYER_probe") == 0 &&
+        strcmp(layer.library_path, "/tmp/probe.so") == 0) {
+        g_privsep_mode = AC_PRIVSEP_MODE_SPLIT;
+        return g_privsep_mode;
+    }
+    g_privsep_probe_errno = errno;
+    if (ac_privsep_required()) {
+        g_privsep_mode = AC_PRIVSEP_MODE_UNAVAILABLE_REQUIRED;
+        fprintf(stderr,
+                "ERROR: privsep unavailable (%s) but AC_PRIVSEP=required: "
+                "no monolithic fallback; Vulkan JSON worker failures will "
+                "be inconclusive\n",
+                g_privsep_probe_errno ? strerror(g_privsep_probe_errno) :
+                                        "worker probe round trip failed");
+    } else {
+        g_privsep_mode = AC_PRIVSEP_MODE_UNAVAILABLE;
+        fprintf(stderr,
+                "WARNING: privsep unavailable (%s); falling back to "
+                "monolithic Vulkan JSON parsing (detection retained, "
+                "isolation reduced). Set AC_PRIVSEP=required to forbid "
+                "this fallback\n",
+                g_privsep_probe_errno ? strerror(g_privsep_probe_errno) :
+                                        "worker probe round trip failed");
+    }
+    return g_privsep_mode;
+}
+
+static int ac_privsep_use_worker(void)
+{
+    int mode = ac_privsep_probe();
+
+    return mode == AC_PRIVSEP_MODE_SPLIT ||
+           mode == AC_PRIVSEP_MODE_UNAVAILABLE_REQUIRED;
+}
+
+static const char *ac_privsep_mode_str(void)
+{
+    return ac_privsep_mode_name(ac_privsep_probe());
+}
+
 /* Scans one implicit_layer.d directory for *.json manifests, appending
  * successfully-parsed layers into layers[*count] (capped at
  * AC_MAX_IMPLICIT_LAYERS total across all directories -- more than that
@@ -3829,21 +4907,23 @@ static int ac_resolve_pid_home(int pid, char *home, size_t homesz)
  * manifest missing "name" or "library_path" is skipped, not guessed at.
  * A missing directory is the overwhelmingly common case (most machines
  * have none of these paths at all) and is silently skipped, not an
- * error. */
-static void ac_scan_implicit_layer_dir(const char *dir,
+ * error.  Returns -1 only for an isolated-worker inconclusive. */
+static int ac_scan_implicit_layer_dir(const char *dir,
                                         struct ac_implicit_layer *layers,
-                                        unsigned int *count)
+                                        unsigned int *count, int use_worker)
 {
     DIR *d;
     struct dirent *de;
+    int result = 0;
 
     d = opendir(dir);
     if (!d)
-        return;
+        return 0;
     while (*count < AC_MAX_IMPLICIT_LAYERS && (de = readdir(d)) != NULL) {
         char path[PATH_MAX];
         size_t namelen = strlen(de->d_name);
         int fd;
+        int truncated = 0;
         char *buf;
         ssize_t n;
         struct ac_implicit_layer *layer;
@@ -3876,12 +4956,22 @@ static void ac_scan_implicit_layer_dir(const char *dir,
         fd = ac_open_regular(AT_FDCWD, path, O_RDONLY, AC_OPEN_FOLLOW);
         if (fd < 0)
             continue;
-        buf = malloc(AC_MANIFEST_MAX_BYTES);
+        buf = malloc(AC_MANIFEST_MAX_BYTES + 1);
         if (!buf) {
             close(fd);
             continue;
         }
         n = read(fd, buf, AC_MANIFEST_MAX_BYTES - 1);
+        if (n > 0 && n == (ssize_t)(AC_MANIFEST_MAX_BYTES - 1)) {
+            char extra;
+            ssize_t extra_n;
+
+            do {
+                extra_n = read(fd, &extra, 1);
+            } while (extra_n < 0 && errno == EINTR);
+            if (extra_n > 0)
+                truncated = 1;
+        }
         close(fd);
         if (n <= 0) {
             free(buf);
@@ -3891,9 +4981,21 @@ static void ac_scan_implicit_layer_dir(const char *dir,
 
         layer = &layers[*count];
         memset(layer, 0, sizeof(*layer));
-        if (json_extract_string(buf, (size_t)n, "name", layer->name, sizeof(layer->name)) &&
-            json_extract_string(buf, (size_t)n, "library_path", layer->library_path,
-                                 sizeof(layer->library_path))) {
+        if (use_worker && ac_privsep_use_worker()) {
+            int rc = ac_vklayer_worker_scan(buf, (size_t)n, truncated, layer);
+
+            if (rc < 0) {
+                result = -1;
+                free(buf);
+                break;
+            }
+            if (rc > 0)
+                (*count)++;
+        } else if (json_extract_string(buf, (size_t)n, "name", layer->name,
+                                        sizeof(layer->name)) &&
+                   json_extract_string(buf, (size_t)n, "library_path",
+                                        layer->library_path,
+                                        sizeof(layer->library_path))) {
             json_extract_disable_env(buf, (size_t)n, layer->disable_env,
                                       sizeof(layer->disable_env));
             (*count)++;
@@ -3901,6 +5003,7 @@ static void ac_scan_implicit_layer_dir(const char *dir,
         free(buf);
     }
     closedir(d);
+    return result;
 }
 
 /* What one disable_environment lookup proves about a manifest's layer. */
@@ -3948,12 +5051,14 @@ static enum ac_layer_verdict ac_layer_env_verdict(int rc, int err, int found)
  * layers that are actually active for this specific target: present,
  * and not disabled via its own "disable_environment" variable (if the
  * manifest defines one) in the target's own environ. Returns the count
- * found (0 is normal and common), or -1 if the target exited or was
- * replaced mid-scan: inconclusive, so nothing may be reported or dropped
- * on that evidence (see ac_layer_env_verdict()). */
-static int ac_scan_active_implicit_layers(int pid,
-                                           struct ac_implicit_layer *out,
-                                           unsigned int outcap)
+ * found (0 is normal and common), or -1 if target identity, a manifest
+ * worker, or disable-state evaluation could not be verified mid-scan:
+ * inconclusive, so nothing may be reported or dropped on that evidence
+ * (see ac_layer_env_verdict()). */
+static int ac_scan_active_implicit_layers_mode(int pid,
+                                                struct ac_implicit_layer *out,
+                                                unsigned int outcap,
+                                                int use_worker)
 {
     struct ac_implicit_layer found[AC_MAX_IMPLICIT_LAYERS];
     unsigned int nfound = 0, nactive = 0, i;
@@ -3963,16 +5068,19 @@ static int ac_scan_active_implicit_layers(int pid,
         char dir[PATH_MAX + 64];   /* home[] + the longest suffix below, with headroom */
 
         snprintf(dir, sizeof(dir), "%s/.config/vulkan/implicit_layer.d", home);
-        ac_scan_implicit_layer_dir(dir, found, &nfound);
+        if (ac_scan_implicit_layer_dir(dir, found, &nfound, use_worker) < 0)
+            return -1;
         snprintf(dir, sizeof(dir), "%s/.local/share/vulkan/implicit_layer.d", home);
-        ac_scan_implicit_layer_dir(dir, found, &nfound);
+        if (ac_scan_implicit_layer_dir(dir, found, &nfound, use_worker) < 0)
+            return -1;
     } else if (ac_errno_target_gone(errno)) {
         return -1;      /* inconclusive, not "only system layers" */
     }
-    ac_scan_implicit_layer_dir("/etc/vulkan/implicit_layer.d", found, &nfound);
-    ac_scan_implicit_layer_dir("/usr/local/etc/vulkan/implicit_layer.d", found, &nfound);
-    ac_scan_implicit_layer_dir("/usr/share/vulkan/implicit_layer.d", found, &nfound);
-    ac_scan_implicit_layer_dir("/usr/local/share/vulkan/implicit_layer.d", found, &nfound);
+    if (ac_scan_implicit_layer_dir("/etc/vulkan/implicit_layer.d", found, &nfound, use_worker) < 0 ||
+        ac_scan_implicit_layer_dir("/usr/local/etc/vulkan/implicit_layer.d", found, &nfound, use_worker) < 0 ||
+        ac_scan_implicit_layer_dir("/usr/share/vulkan/implicit_layer.d", found, &nfound, use_worker) < 0 ||
+        ac_scan_implicit_layer_dir("/usr/local/share/vulkan/implicit_layer.d", found, &nfound, use_worker) < 0)
+        return -1;
 
     for (i = 0; i < nfound && nactive < outcap; i++) {
         if (found[i].disable_env[0]) {
@@ -3997,26 +5105,45 @@ static int ac_scan_active_implicit_layers(int pid,
     return (int)nactive;
 }
 
+/* Existing callers (including periodic checks) retain monolithic parsing.
+ * Only the explicitly approved first slice opts its own check in. */
+static int ac_scan_active_implicit_layers(int pid,
+                                           struct ac_implicit_layer *out,
+                                           unsigned int outcap)
+{
+    return ac_scan_active_implicit_layers_mode(pid, out, outcap, 0);
+}
+
 /* CLI-facing wrapper for `scan --check-implicit-layers`. Reports every
  * active layer regardless of the allowlist -- unlike the periodic check
  * below, a human explicitly asked to see this. */
 static int check_implicit_layers(int pid)
 {
     struct ac_implicit_layer layers[AC_MAX_IMPLICIT_LAYERS];
-    int n = ac_scan_active_implicit_layers(pid, layers, AC_MAX_IMPLICIT_LAYERS);
+    int n = ac_scan_active_implicit_layers_mode(pid, layers,
+                                                 AC_MAX_IMPLICIT_LAYERS, 1);
     int i, unknown = 0;
 
+    /* The mode is part of this scan's own output (not only status):
+     * a reader of just this output can tell whether manifests were
+     * parsed by the sandboxed worker, monolithically by explicit
+     * operator choice, or monolithically because the sandbox was
+     * unavailable on this host. */
     if (n < 0) {
-        /* Not "none active": the target exited or was replaced mid-scan, so
+        /* Not "none active": target or manifest verification failed, so
          * this says nothing either way. */
-        printf("  Implicit Vulkan-layer check: inconclusive (pid %d exited or "
-               "was replaced during the scan)\n", pid);
+        printf("  Implicit Vulkan-layer check (privsep: %s): inconclusive "
+               "(pid %d target or manifest verification failed during "
+               "scan)\n", ac_privsep_mode_str(), pid);
         return -1;
     }
     if (n == 0) {
-        printf("  Implicit Vulkan-layer check: none active for this process\n");
+        printf("  Implicit Vulkan-layer check (privsep: %s): none active "
+               "for this process\n", ac_privsep_mode_str());
         return 0;
     }
+    printf("  Implicit Vulkan-layer check (privsep: %s):\n",
+           ac_privsep_mode_str());
     for (i = 0; i < n; i++) {
         int known = ac_layer_name_known(layers[i].name);
 
@@ -5541,6 +6668,21 @@ static int cmd_start(int argc, char **argv)
 
     logmsg(LOG_INFO, "anticheat daemon started (foreground=%d)", foreground);
     {
+        int privsep_mode = ac_privsep_probe();
+
+        if (privsep_mode == AC_PRIVSEP_MODE_UNAVAILABLE)
+            logmsg(LOG_WARNING, "privsep: Vulkan JSON worker unavailable; "
+                   "monolithic fallback (detection retained, isolation "
+                   "reduced)");
+        else if (privsep_mode == AC_PRIVSEP_MODE_UNAVAILABLE_REQUIRED)
+            logmsg(LOG_WARNING, "privsep: Vulkan JSON worker unavailable "
+                   "but AC_PRIVSEP=required; worker failures will be "
+                   "inconclusive, no monolithic fallback");
+        else
+            logmsg(LOG_INFO, "privsep: Vulkan JSON worker mode: %s",
+                   ac_privsep_mode_name(privsep_mode));
+    }
+    {
         struct ac_proc_id self;
 
         /* Protect our own pid: a cheat that can ptrace-attach or debug the
@@ -5591,6 +6733,11 @@ static int cmd_start(int argc, char **argv)
             time_t now;
             int got;
 
+            /* Sweep deferred privsep workers every iteration: the
+             * startup probe worker can outlive its reap window and be
+             * recorded stale, and no new worker is forked by the
+             * (monolithic) periodic checks to sweep it later. */
+            ac_vklayer_reap_stale();
             memset(&el, 0, sizeof(el));
             el.block_ms = AC_MONITOR_BLOCK_MS;
             clock_gettime(CLOCK_MONOTONIC, &t0);
@@ -5724,6 +6871,19 @@ int main(int argc, char **argv)
 {
     const char *cmd = argc > 1 ? argv[1] : "help";
 
+    /* Internal re-exec target.  Must run before openat2 probing, root
+     * checks, logs, NSS, baselines, or any other daemon initialization. */
+    if (argc == 3 && strcmp(argv[1], AC_VKLAYER_WORKER_CMD) == 0) {
+        char *end = NULL;
+        long sock_fd;
+
+        errno = 0;
+        sock_fd = strtol(argv[2], &end, 10);
+        if (errno || !end || *end != '\0' || sock_fd < 3 || sock_fd > INT_MAX)
+            _exit(126);
+        return ac_vklayer_worker_main((int)sock_fd);
+    }
+
     /* #96: probe openat2 ONCE at startup, before any threads, so a
      * container seccomp profile returning EPERM (or old kernel ENOSYS)
      * selects the openat()+O_NONBLOCK+fstat/S_ISREG(+O_NOFOLLOW) fallback
@@ -5734,6 +6894,14 @@ int main(int argc, char **argv)
         if (!openat2_ok)
             fprintf(stderr, "ac_openat2_probe: openat2 unavailable; using fallback guards\n");
     }
+
+    /* #34: probe privsep ONCE at startup for the commands that report or
+     * use the Vulkan JSON worker mode (status shows it, scan/start use
+     * it).  A failed probe warns loudly here and selects the monolithic
+     * fallback unless AC_PRIVSEP=required; see ac_privsep_probe(). */
+    if (strcmp(cmd, "status") == 0 || strcmp(cmd, "scan") == 0 ||
+        strcmp(cmd, "start") == 0)
+        (void)ac_privsep_probe();
 
     if (geteuid() != 0 && strcmp(cmd, "help") != 0) {
         /* the kernel device enforces CAP_SYS_ADMIN anyway; pre-check helps */
