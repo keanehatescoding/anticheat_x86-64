@@ -242,6 +242,55 @@ static int send_wire(int sock, const char *json, size_t len, int truncated)
     return n == (ssize_t)send_len ? 0 : -1;
 }
 
+/* Bounded full-packet reply wait for directly-exec'd worker-entry
+ * fixtures, which bypass the launcher's alarm: 0 = full packet in
+ * *out, -1 = timeout or error.  Callers kill+reap the child on -1. */
+static int recv_reply_deadline(int sock, struct ac_vklayer_wire_out *out,
+                               int timeout_ms)
+{
+    struct timespec start, now;
+    struct pollfd pfd;
+
+    if (clock_gettime(CLOCK_MONOTONIC, &start) < 0)
+        return -1;
+    pfd.fd = sock;
+    pfd.events = POLLIN;
+    for (;;) {
+        long remaining;
+        int rc;
+
+        if (clock_gettime(CLOCK_MONOTONIC, &now) < 0)
+            return -1;
+        remaining = timeout_ms -
+            (long)((now.tv_sec - start.tv_sec) * 1000L +
+                   (now.tv_nsec - start.tv_nsec) / 1000000L);
+        if (remaining <= 0) {
+            errno = ETIMEDOUT;
+            return -1;
+        }
+        pfd.revents = 0;
+        rc = poll(&pfd, 1, (int)remaining);
+        if (rc == 0) {
+            errno = ETIMEDOUT;
+            return -1;
+        }
+        if (rc < 0) {
+            if (errno == EINTR)
+                continue;
+            return -1;
+        }
+        if (pfd.revents & POLLIN) {
+            ssize_t n = recv(sock, out, sizeof(*out), MSG_TRUNC);
+
+            return n == (ssize_t)sizeof(*out) ? 0 : -1;
+        }
+        if (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) {
+            errno = EIO;
+            return -1;
+        }
+    }
+}
+
 /* The blocked worker must show the full sandbox posture in
  * /proc/<pid>/status, readable by this (root) parent, then complete
  * one real round trip on the same socket. */
@@ -360,6 +409,8 @@ struct dumpable_probe_result {
     int seccomp_on;
     int drop_ok;
     int cleanup_ok;
+    int controls_ready;
+    int worker_alive;
     int ctrl_env_ok;
     int worker_env_eacces;
     int sample_env_eacces;
@@ -379,17 +430,67 @@ static int probe_drop_worker_uid(void)
     return 0;
 }
 
-static pid_t spawn_dumpable_sleeper(int nondumpable)
+/* Fork a 65534 sleeveper that drops uid itself, sets its dumpability,
+ * and only THEN signals readiness on *ready_fd.  The parent waits on
+ * that signal (bounded) before probing, so a uid check alone can
+ * never race ahead of PR_SET_DUMPABLE. */
+static pid_t spawn_dumpable_sleeper(int nondumpable, int *ready_fd)
 {
-    pid_t pid = fork();
+    int p[2];
+    pid_t pid;
 
+    *ready_fd = -1;
+    if (pipe2(p, O_CLOEXEC) < 0)
+        return -1;
+    pid = fork();
     if (pid == 0) {
+        char byte = 'R';
+
+        close(p[0]);
+        if (probe_drop_worker_uid() < 0)
+            _exit(19);
         if (prctl(PR_SET_DUMPABLE, nondumpable ? 0 : 1, 0, 0, 0) < 0)
             _exit(20);
+        if (write(p[1], &byte, 1) != 1)
+            _exit(21);
+        close(p[1]);
         for (;;)
             pause();
     }
+    close(p[1]);
+    *ready_fd = p[0];
     return pid;
+}
+
+/* Bounded wait (2 s) for a control child's readiness byte. */
+static int probe_wait_ready(int fd)
+{
+    struct pollfd pfd;
+    int tries;
+
+    if (fd < 0)
+        return 0;
+    pfd.fd = fd;
+    pfd.events = POLLIN;
+    for (tries = 0; tries < 20; tries++) {
+        int rc;
+
+        pfd.revents = 0;
+        rc = poll(&pfd, 1, 100);
+        if (rc < 0 && errno == EINTR)
+            continue;
+        if (rc <= 0)
+            continue;
+        if (pfd.revents & POLLIN) {
+            char byte = 0;
+            ssize_t n = read(fd, &byte, 1);
+
+            return n == 1 && byte == 'R';
+        }
+        if (pfd.revents & (POLLHUP | POLLERR))
+            return 0;
+    }
+    return 0;
 }
 
 static int probe_environ(pid_t pid, int *err_out)
@@ -470,7 +571,7 @@ static void test_non_dumpable_ancestor(void)
     int sv[2] = { -1, -1 };
     int exe_fd = -1;
     struct dumpable_probe_result result;
-    pid_t mid;
+    pid_t mid, reaped_mid = -1;
     int wstatus = 0;
 
     memset(&result, 0, sizeof(result));
@@ -514,16 +615,42 @@ static void test_non_dumpable_ancestor(void)
         close(exe_fd);
         if (wpid > 0)
             r.seccomp_on = probe_worker_seccomp(wpid);
+        /* Controls first (they drop uid themselves and signal after
+         * PR_SET_DUMPABLE), so the worker probe below happens promptly
+         * after this helper drops: the worker's 1 s self-kill alarm is
+         * running, and the peer socket (kept open by the outer parent)
+         * only holds it in recv() until then. */
+        {
+            int ctrl_ready = -1, sample_ready = -1;
+            int ctrl_signalled, sample_signalled;
+
+            ctrl = spawn_dumpable_sleeper(0, &ctrl_ready);
+            sample = spawn_dumpable_sleeper(1, &sample_ready);
+            ctrl_signalled = probe_wait_ready(ctrl_ready);
+            sample_signalled = probe_wait_ready(sample_ready);
+            if (ctrl_ready >= 0)
+                close(ctrl_ready);
+            if (sample_ready >= 0)
+                close(sample_ready);
+            r.controls_ready = ctrl_signalled && sample_signalled &&
+                               (ctrl <= 0 || probe_wait_uid(ctrl)) &&
+                               (sample <= 0 || probe_wait_uid(sample));
+        }
         r.drop_ok = probe_drop_worker_uid() == 0;
         if (r.drop_ok) {
             int err = 0;
 
-            ctrl = spawn_dumpable_sleeper(0);
-            sample = spawn_dumpable_sleeper(1);
-            if (ctrl > 0)
-                probe_wait_uid(ctrl);
-            if (sample > 0)
-                probe_wait_uid(sample);
+            if (wpid > 0) {
+                int st = 0;
+                pid_t wr = waitpid(wpid, &st, WNOHANG);
+
+                r.worker_alive = (wr == 0 && kill(wpid, 0) == 0);
+                if (r.worker_alive) {
+                    r.worker_owner = probe_proc_owner(wpid);
+                    r.worker_env_eacces =
+                        !probe_environ(wpid, &err) && err == EACCES;
+                }
+            }
             if (ctrl > 0) {
                 r.ctrl_owner = probe_proc_owner(ctrl);
                 r.ctrl_env_ok = probe_environ(ctrl, &err);
@@ -532,11 +659,6 @@ static void test_non_dumpable_ancestor(void)
                 r.sample_owner = probe_proc_owner(sample);
                 r.sample_env_eacces =
                     !probe_environ(sample, &err) && err == EACCES;
-            }
-            if (wpid > 0) {
-                r.worker_owner = probe_proc_owner(wpid);
-                r.worker_env_eacces =
-                    !probe_environ(wpid, &err) && err == EACCES;
             }
         }
         if (ctrl > 0) {
@@ -569,12 +691,17 @@ static void test_non_dumpable_ancestor(void)
         _exit(0);
     }
     close(pipefd[1]);
-    close(sv[0]);
+    /* Keep sv[0] (the worker's peer) OPEN in this outer parent until
+     * the helper has finished probing and been reaped: closing the
+     * last copy makes the worker see EOF and exit, and the probe
+     * would then inspect a dead process (a vacuous pass).  Closed
+     * below on every path out of this function. */
     close(sv[1]);
     close(exe_fd);
     CHECK(mid > 0, "fork same-uid ancestor probe helper");
     if (mid <= 0) {
         close(pipefd[0]);
+        close(sv[0]);
         return;
     }
     {
@@ -593,21 +720,22 @@ static void test_non_dumpable_ancestor(void)
         }
         close(pipefd[0]);
     }
-    {
-        pid_t reaped;
-
-        while ((reaped = waitpid(mid, &wstatus, 0)) < 0 && errno == EINTR)
-            ;
-        CHECK(reaped == mid && WIFEXITED(wstatus) &&
-              WEXITSTATUS(wstatus) == 0,
-              "ancestor probe helper reaped");
-        if (reaped != mid)
-            return;
-    }
+    while ((reaped_mid = waitpid(mid, &wstatus, 0)) < 0 && errno == EINTR)
+        ;
+    CHECK(reaped_mid == mid && WIFEXITED(wstatus) &&
+          WEXITSTATUS(wstatus) == 0,
+          "ancestor probe helper reaped");
+    close(sv[0]);   /* peer held open through the probe; now released */
+    if (reaped_mid != mid)
+        return;
     CHECK(result.seccomp_on,
           "ancestor-spawned worker installed its seccomp filter");
     CHECK(result.drop_ok,
           "ancestor helper dropped to the unprivileged worker uid");
+    CHECK(result.controls_ready,
+          "both controls signalled readiness after PR_SET_DUMPABLE");
+    CHECK(result.worker_alive,
+          "worker still alive (peer socket held open) when probed");
     CHECK(result.ctrl_env_ok,
           "control: same-uid ancestor opens dumpable 65534 control "
           "environ (probe can succeed, denial below is not vacuous)");
@@ -766,7 +894,19 @@ static void test_worker_entry_refusal(void)
         CHECK(send_wire(sv[0], valid_json, sizeof(valid_json) - 1, 0) == 0,
               "control worker: parent sends one packet");
         memset(&out, 0, sizeof(out));
-        nread = recv(sv[0], &out, sizeof(out), MSG_TRUNC);
+        /* This fixture execs the entry point directly, bypassing the
+         * launcher alarm, so the reply wait needs its own deadline:
+         * on timeout close, kill and reap BEFORE reporting, so a
+         * stalled worker can never hang the test. */
+        if (recv_reply_deadline(sv[0], &out, 3000) < 0) {
+            close(sv[0]);
+            kill(pid, SIGKILL);
+            reap_bounded(pid, 3000, &wstatus, NULL);
+            CHECK(0, "control worker reply within deadline "
+                     "(timed out; child killed and reaped)");
+            return;
+        }
+        nread = (ssize_t)sizeof(out);
         CHECK(nread == (ssize_t)sizeof(out) &&
               ac_vklayer_output_valid(&out, 0) && out.status == 1,
               "control worker (only fd 3) completes a valid round trip");
@@ -797,22 +937,12 @@ static void test_hung_worker(void)
     close(sock);
 }
 
-/* Monolithic result for one manifest, through the same extractors the
+/* Monolithic result for one manifest, through the same helper the
  * legacy in-process branch uses. */
 static int monolithic_layer(const char *json, size_t len,
                             struct ac_implicit_layer *layer)
 {
-    memset(layer, 0, sizeof(*layer));
-    if (json_extract_string(json, len, "name", layer->name,
-                            sizeof(layer->name)) &&
-        json_extract_string(json, len, "library_path",
-                            layer->library_path,
-                            sizeof(layer->library_path))) {
-        json_extract_disable_env(json, len, layer->disable_env,
-                                 sizeof(layer->disable_env));
-        return 1;
-    }
-    return 0;
+    return ac_layer_from_manifest_monolithic(json, len, layer);
 }
 
 static void check_round_trip(const char *json, size_t len, int truncated,
@@ -958,39 +1088,18 @@ static void test_round_trips(void)
     }
 }
 
-/* --- sanitized disable key must never feed the environ lookup ---
+/* --- sanitized/truncated/cut disable key must never feed the lookup ---
  *
- * End to end through ac_scan_active_implicit_layers_mode(..., 1): a
- * probe manifest is installed in the target's home implicit_layer.d
- * (the directory the scan resolves from the target's uid), the target
- * is a real sleep(1) process exec'd with a crafted environment, and
- * the scan must list or suppress the probe layer by name.  The
- * invalid-byte case puts DISABLE_?=1 in the target environ -- the
- * name the sanitized key would become -- and the 300-byte case puts
- * the key's truncated 255-byte prefix there: with the bug both layers
- * vanished; fixed, both stay listed.  The ordinary ASCII control
- * proves the lookup still suppresses when the key is genuine. */
-static int write_probe_file(const char *path, const char *data, size_t len)
-{
-    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
-    size_t off = 0;
-
-    if (fd < 0)
-        return -1;
-    while (off < len) {
-        ssize_t n = write(fd, data + off, len - off);
-
-        if (n < 0 && errno == EINTR)
-            continue;
-        if (n <= 0) {
-            close(fd);
-            return -1;
-        }
-        off += (size_t)n;
-    }
-    return close(fd);
-}
-
+ * No fixture files anywhere: each case builds its found[] entry
+ * through the REAL worker exchange (ac_vklayer_worker_scan) or the
+ * shared monolithic helper, then drives the factored
+ * ac_filter_active_layers() against a real sleep(1) child exec'd
+ * with a crafted environment.  The invalid-byte case puts
+ * DISABLE_?=1 in the environ, the 300-byte case its 255-byte prefix,
+ * and the cut case (manifest capped at 64 KiB mid-key) the short
+ * prefix itself: with the bugs those layers vanished; fixed, they
+ * stay listed on BOTH paths.  Ordinary ASCII controls on both paths
+ * prove a genuine complete key still suppresses. */
 static int pid_environ_contains(pid_t pid, const char *needle, size_t nlen)
 {
     char path[64];
@@ -1015,33 +1124,22 @@ static int pid_environ_contains(pid_t pid, const char *needle, size_t nlen)
     return total >= nlen && memmem(buf, total, needle, nlen) != NULL;
 }
 
-static int scan_lists_named_layer(pid_t pid, const char *name)
-{
-    struct ac_implicit_layer layers[AC_MAX_IMPLICIT_LAYERS];
-    int n = ac_scan_active_implicit_layers_mode(pid, layers,
-                                                AC_MAX_IMPLICIT_LAYERS, 1);
-    int i;
-
-    if (n < 0)
-        return -1;
-    for (i = 0; i < n; i++)
-        if (strcmp(layers[i].name, name) == 0)
-            return 1;
-    return 0;
-}
-
-static void disable_lookup_case(const char *manifest, size_t manifest_len,
+/* One case: synthetic found[] from `found_layer`, real target child
+ * with `envp`, filter must list (expect_listed=1) or suppress (0). */
+static void disable_lookup_case(const struct ac_implicit_layer *found_layer,
                                 char *const envp[], const char *env_needle,
                                 size_t needle_len, const char *layer_name,
                                 int expect_listed, const char *what)
 {
     char *const target_argv[] = { (char *)"sleep", (char *)"10", NULL };
-    char home[PATH_MAX], dir[PATH_MAX + 64], path[PATH_MAX + 96];
-    char p1[PATH_MAX + 32], p2[PATH_MAX + 48];
+    struct ac_implicit_layer found[1];
+    struct ac_implicit_layer out[1];
     char msg[320];
     pid_t target;
     int ready = 0, reaped_child = 0, listed = -2, wstatus = 0, tries;
+    int n = -2;
 
+    found[0] = *found_layer;
     target = fork();
     if (target == 0) {
         execve("/bin/sleep", target_argv, envp);
@@ -1050,27 +1148,6 @@ static void disable_lookup_case(const char *manifest, size_t manifest_len,
     CHECK(target > 0, "fork disable-lookup target (sleep with crafted environ)");
     if (target <= 0)
         return;
-    if (ac_resolve_pid_home(target, home, sizeof(home)) != 0) {
-        snprintf(msg, sizeof(msg), "%s: resolve target home", what);
-        CHECK(0, msg);
-        kill(target, SIGTERM);
-        reap_bounded(target, 3000, &wstatus, NULL);
-        return;
-    }
-    snprintf(p1, sizeof(p1), "%s/.config", home);
-    snprintf(p2, sizeof(p2), "%s/.config/vulkan", home);
-    snprintf(dir, sizeof(dir), "%s/.config/vulkan/implicit_layer.d", home);
-    snprintf(path, sizeof(path), "%s/ac-privsep-probe.json", dir);
-    if ((mkdir(p1, 0755) < 0 && errno != EEXIST) ||
-        (mkdir(p2, 0755) < 0 && errno != EEXIST) ||
-        (mkdir(dir, 0755) < 0 && errno != EEXIST) ||
-        write_probe_file(path, manifest, manifest_len) < 0) {
-        snprintf(msg, sizeof(msg), "%s: install probe manifest", what);
-        CHECK(0, msg);
-        kill(target, SIGTERM);
-        reap_bounded(target, 3000, &wstatus, NULL);
-        return;
-    }
     for (tries = 0; tries < 200 && !ready && !reaped_child; tries++) {
         struct timespec req = { 0, 5000000L };
         int st = 0;
@@ -1086,18 +1163,20 @@ static void disable_lookup_case(const char *manifest, size_t manifest_len,
     snprintf(msg, sizeof(msg), "%s: target environ carries the crafted entry",
              what);
     CHECK(ready, msg);
-    if (ready)
-        listed = scan_lists_named_layer(target, layer_name);
-    unlink(path);
-    rmdir(dir);
-    rmdir(p2);
-    rmdir(p1);
+    if (ready) {
+        n = ac_filter_active_layers(target, found, 1, out, 1);
+
+        if (n == 1 && strcmp(out[0].name, layer_name) == 0)
+            listed = 1;
+        else if (n == 0)
+            listed = 0;
+    }
     if (!reaped_child) {
         kill(target, SIGTERM);
         CHECK(reap_bounded(target, 3000, &wstatus, NULL) == 0,
-              "disable-lookup target reaped after scan");
+              "disable-lookup target reaped after filter");
     }
-    snprintf(msg, sizeof(msg), "%s (scan listed=%d, expected=%d)", what,
+    snprintf(msg, sizeof(msg), "%s (filter listed=%d, expected=%d)", what,
              listed, expect_listed);
     CHECK(listed == expect_listed, msg);
 }
@@ -1112,17 +1191,28 @@ static void test_disable_env_lookup(void)
         "{\"name\":\"VK_LAYER_ACPRIVSEP_ASCII\","
         "\"library_path\":\"/tmp/x.so\","
         "\"disable_environment\":{\"DISABLE_PROBE_ASCII\":\"1\"}}";
+    static char cut_manifest[AC_MANIFEST_MAX_BYTES + 1];
+    static const char cut_suffix[] =
+        "\"disable_environment\":{\"DISABLE_CUTPREFIX";
     char *const env_invalid[] = { (char *)"DISABLE_?=1", NULL };
     char *const env_ascii[] = { (char *)"DISABLE_PROBE_ASCII=1", NULL };
+    char *const env_cut[] = { (char *)"DISABLE_CUTPREFIX=1", NULL };
     char long_manifest[640];
     char long_needle[256];
     char *long_env;
-    int long_len;
+    int long_len, n;
+    struct ac_implicit_layer layer;
 
-    disable_lookup_case(invalid_manifest, sizeof(invalid_manifest) - 1,
-                        env_invalid, "DISABLE_?", strlen("DISABLE_?"),
+    /* Worker-produced found[] entries (real sandboxed exchange). */
+    memset(&layer, 0, sizeof(layer));
+    CHECK(ac_vklayer_worker_scan(invalid_manifest,
+                                 sizeof(invalid_manifest) - 1, 0,
+                                 &layer) == 1,
+          "worker scan invalid-byte disable manifest for lookup case");
+    disable_lookup_case(&layer, env_invalid, "DISABLE_?",
+                        strlen("DISABLE_?"),
                         "VK_LAYER_ACPRIVSEP_INVALID", 1,
-                        "invalid-byte disable key, DISABLE_?=1 in environ");
+                        "worker invalid-byte key, DISABLE_?=1 in environ");
 
     long_len = snprintf(long_manifest, sizeof(long_manifest),
                         "{\"name\":\"VK_LAYER_ACPRIVSEP_LONG\","
@@ -1138,22 +1228,74 @@ static void test_disable_env_lookup(void)
     long_env = malloc(258);
     CHECK(long_env != NULL, "allocate 255-byte-prefix environ entry");
     if (long_env) {
-        char *const env_long_live[] = { long_env, NULL };
+        char *const env_long[] = { long_env, NULL };
 
         memcpy(long_env, long_needle, 255);
         memcpy(long_env + 255, "=1", 3);
-        disable_lookup_case(long_manifest, (size_t)long_len, env_long_live,
-                            long_needle, 255, "VK_LAYER_ACPRIVSEP_LONG", 1,
-                            "300-byte disable key, 255-byte prefix in environ");
+        memset(&layer, 0, sizeof(layer));
+        CHECK(ac_vklayer_worker_scan(long_manifest, (size_t)long_len, 0,
+                                     &layer) == 1,
+              "worker scan 300-byte disable manifest for lookup case");
+        disable_lookup_case(&layer, env_long, long_needle, 255,
+                            "VK_LAYER_ACPRIVSEP_LONG", 1,
+                            "worker 300-byte key, 255-byte prefix in environ");
         free(long_env);
     }
 
-    disable_lookup_case(ascii_manifest, sizeof(ascii_manifest) - 1,
-                        env_ascii, "DISABLE_PROBE_ASCII",
+    /* Manifest capped at exactly 64 KiB inside the disable key: the
+     * extracted prefix is short valid ASCII with no closing quote. */
+    n = snprintf(cut_manifest, sizeof(cut_manifest),
+                 "{\"name\":\"VK_LAYER_ACPRIVSEP_CUT\","
+                 "\"library_path\":\"/tmp/x.so\",");
+    memset(cut_manifest + n, ' ',
+           AC_MANIFEST_MAX_BYTES - (size_t)n - (sizeof(cut_suffix) - 1));
+    memcpy(cut_manifest + AC_MANIFEST_MAX_BYTES - (sizeof(cut_suffix) - 1),
+           cut_suffix, sizeof(cut_suffix) - 1);
+    cut_manifest[AC_MANIFEST_MAX_BYTES] = '\0';
+
+    memset(&layer, 0, sizeof(layer));
+    CHECK(ac_vklayer_worker_scan(cut_manifest, AC_MANIFEST_MAX_BYTES, 1,
+                                 &layer) == 1 &&
+          layer.disable_env[0] == '\0',
+          "worker scan cut-mid-key manifest discards the prefix");
+    disable_lookup_case(&layer, env_cut, "DISABLE_CUTPREFIX",
+                        strlen("DISABLE_CUTPREFIX"),
+                        "VK_LAYER_ACPRIVSEP_CUT", 1,
+                        "worker cut key, prefix var in environ");
+
+    CHECK(ac_layer_from_manifest_monolithic(cut_manifest,
+                                            AC_MANIFEST_MAX_BYTES,
+                                            &layer) == 1 &&
+          layer.disable_env[0] == '\0',
+          "monolithic cut-mid-key manifest discards the prefix");
+    disable_lookup_case(&layer, env_cut, "DISABLE_CUTPREFIX",
+                        strlen("DISABLE_CUTPREFIX"),
+                        "VK_LAYER_ACPRIVSEP_CUT", 1,
+                        "monolithic cut key, prefix var in environ");
+
+    /* Ordinary complete ASCII key still suppresses, on both paths. */
+    memset(&layer, 0, sizeof(layer));
+    CHECK(ac_vklayer_worker_scan(ascii_manifest,
+                                 sizeof(ascii_manifest) - 1, 0,
+                                 &layer) == 1 &&
+          strcmp(layer.disable_env, "DISABLE_PROBE_ASCII") == 0,
+          "worker scan ordinary disable manifest for lookup case");
+    disable_lookup_case(&layer, env_ascii, "DISABLE_PROBE_ASCII",
                         strlen("DISABLE_PROBE_ASCII"),
                         "VK_LAYER_ACPRIVSEP_ASCII", 0,
-                        "ordinary ASCII disable key in environ");
+                        "worker ordinary ASCII key in environ");
+
+    CHECK(ac_layer_from_manifest_monolithic(ascii_manifest,
+                                            sizeof(ascii_manifest) - 1,
+                                            &layer) == 1 &&
+          strcmp(layer.disable_env, "DISABLE_PROBE_ASCII") == 0,
+          "monolithic ordinary disable manifest for lookup case");
+    disable_lookup_case(&layer, env_ascii, "DISABLE_PROBE_ASCII",
+                        strlen("DISABLE_PROBE_ASCII"),
+                        "VK_LAYER_ACPRIVSEP_ASCII", 0,
+                        "monolithic ordinary ASCII key in environ");
 }
+
 
 /* A non-CLOEXEC fd leaked above the exe fd in the parent (dup2'd to
  * 20 here) must be closed by the child's close_range sweep: the

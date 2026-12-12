@@ -3748,15 +3748,27 @@ static int json_extract_string(const char *json, size_t json_len,
 /* Same idea as json_extract_string(), but "disable_environment"'s JSON
  * value is an object whose single key is the variable name -- e.g.
  * "disable_environment": { "DISABLE_MANGOHUD": "1" } -- so this needs
- * the first key inside that object, not a plain string value. */
-static int json_extract_disable_env(const char *json, size_t json_len,
-                                     char *out, size_t outsz)
+ * the first key inside that object, not a plain string value.
+ *
+ * When saw_closing_quote is non-NULL it is set to 1 only if the key's
+ * closing quote was seen before the input ended.  That distinction
+ * matters when the manifest read was capped at AC_MANIFEST_MAX_BYTES
+ * mid-key: the extractor then returns a short ASCII prefix that is
+ * neither sanitized nor field-filling, so the caller's other
+ * untrusted-key checks do not fire -- but the real loader reads the
+ * whole file and sees a different, full key, so the prefix must never
+ * be used for an environment lookup. */
+static int json_extract_disable_env_ex(const char *json, size_t json_len,
+                                       char *out, size_t outsz,
+                                       int *saw_closing_quote)
 {
     static const char needle[] = "\"disable_environment\"";
     const char *hit, *end = json + json_len;
     const char *q;
     size_t oi;
 
+    if (saw_closing_quote)
+        *saw_closing_quote = 0;
     hit = memmem(json, json_len, needle, sizeof(needle) - 1);
     if (!hit)
         return 0;
@@ -3784,7 +3796,45 @@ static int json_extract_disable_env(const char *json, size_t json_len,
             out[oi++] = *q;
         q++;
     }
+    if (saw_closing_quote)
+        *saw_closing_quote = (q < end && *q == '"') ? 1 : 0;
     out[oi < outsz ? oi : outsz - 1] = '\0';
+    return 1;
+}
+
+__attribute__((unused))
+static int json_extract_disable_env(const char *json, size_t json_len,
+                                     char *out, size_t outsz)
+{
+    return json_extract_disable_env_ex(json, json_len, out, outsz, NULL);
+}
+
+/* Monolithic layer extraction from one manifest buffer, shared by the
+ * directory scan and the tests.  Both paths agree on the
+ * untrusted-key rule: a disable key whose closing quote was never
+ * seen (manifest capped mid-key) is discarded here just as the
+ * worker-flagged reply is discarded parent-side, so the layer stays
+ * listed as active instead of being suppressed by a lookup of the
+ * truncated prefix.  A complete key is kept even if the manifest
+ * was cut later in the file. */
+static int ac_layer_from_manifest_monolithic(const char *json,
+                                             size_t json_len,
+                                             struct ac_implicit_layer *layer)
+{
+    int saw_closing_quote = 0;
+
+    memset(layer, 0, sizeof(*layer));
+    if (!json_extract_string(json, json_len, "name", layer->name,
+                             sizeof(layer->name)) ||
+        !json_extract_string(json, json_len, "library_path",
+                             layer->library_path,
+                             sizeof(layer->library_path)))
+        return 0;
+    if (json_extract_disable_env_ex(json, json_len, layer->disable_env,
+                                    sizeof(layer->disable_env),
+                                    &saw_closing_quote) &&
+        !saw_closing_quote)
+        layer->disable_env[0] = '\0';   /* unterminated: never look up */
     return 1;
 }
 
@@ -3950,8 +4000,11 @@ static int ac_privsep_explicitly_off(void)
 {
     const char *v = getenv(AC_PRIVSEP_ENV);
 
-    if (v != NULL && *v)
-        return ac_env_says_off(v);
+    if (v != NULL)
+        return ac_env_says_off(v);   /* "" is set-but-unrecognized: like
+                                      * any invalid value it keeps
+                                      * isolation (auto) and must not let
+                                      * AC_VKLAYER_SPLIT=0 bypass the probe */
     return ac_env_says_off(getenv(AC_VKLAYER_SPLIT_ENV));
 }
 
@@ -4101,9 +4154,23 @@ static void ac_vklayer_worker_handle(const char *json, size_t json_len,
                              sizeof(out->name)) &&
         json_extract_string(json, json_len, "library_path", out->library_path,
                              sizeof(out->library_path))) {
-        out->disable_environment =
-            json_extract_disable_env(json, json_len, out->disable_env,
-                                      sizeof(out->disable_env)) ? 1U : 0U;
+        {
+            int saw_closing_quote = 0;
+
+            out->disable_environment =
+                json_extract_disable_env_ex(json, json_len, out->disable_env,
+                                            sizeof(out->disable_env),
+                                            &saw_closing_quote) ? 1U : 0U;
+            /* Unterminated key (input capped mid-key): the prefix is
+             * valid ASCII and far from the field cap, so only the
+             * missing closing quote reveals it is not the loader's
+             * real key.  Flag it like the sanitized/truncated cases
+             * below (non-empty keys only: an empty prefix needs no
+             * flag, the parent looks up nothing for it anyway). */
+            if (out->disable_environment && !saw_closing_quote &&
+                out->disable_env[0] != '\0')
+                out->reserved |= AC_VKLAYER_FLAG_DISABLE_ENV_UNTRUSTED;
+        }
         {
             int ignored_changed = 0, disable_changed = 0;
 
@@ -4216,26 +4283,99 @@ static void ac_vklayer_raise_spawn_caps(void)
         ac_vklayer_worker_harden_fail();
 }
 
-/* close_range(first,last) with a bounded pre-5.9 fallback: kernels
- * without close_range(2) (ENOSYS) close one fd at a time up to the
- * RLIMIT_NOFILE soft limit (capped, so an infinite limit stays
- * bounded).  Any other failure is a hardening failure. */
+/* ENOSYS fallback for close_range(): enumerate the actually-open
+ * descriptors via a raw getdents64 on /proc/self/fd (stack buffer, no
+ * opendir/malloc -- this runs in the forked child before exec, where
+ * libc allocation state inherited from a parent is not safe to touch)
+ * and close those in [first,last].  The RLIMIT_NOFILE soft limit does
+ * NOT bound this: descriptors already open above a lowered soft limit
+ * would survive a limit-bounded loop and trip the worker entry gate.
+ * Closing happens after the directory is closed, in batches, with a
+ * fresh enumeration per batch, so mutating the fd table mid-scan
+ * cannot disturb the iteration.  Any failure to enumerate is a
+ * hardening failure -- never a silent partial close. */
+static void ac_vklayer_close_range_enosys(unsigned int first,
+                                          unsigned int last)
+{
+    for (;;) {
+        char buf[1024];
+        int batch[512];
+        int count = 0, batch_full = 0, dir_fd, i;
+        ssize_t n;
+
+        dir_fd = open("/proc/self/fd", O_RDONLY | O_CLOEXEC | O_DIRECTORY);
+        if (dir_fd < 0)
+            ac_vklayer_worker_harden_fail();
+        for (;;) {
+            size_t off = 0;
+
+            n = syscall(SYS_getdents64, dir_fd, buf, sizeof(buf));
+            if (n < 0 && errno == EINTR)
+                continue;
+            if (n < 0) {
+                close(dir_fd);
+                ac_vklayer_worker_harden_fail();
+            }
+            if (n == 0)
+                break;
+            while (off + 19 <= (size_t)n && !batch_full) {
+                unsigned short reclen;
+                const char *name;
+                size_t name_len, k;
+                unsigned long long v = 0;
+
+                memcpy(&reclen, buf + off + 16, sizeof(reclen));
+                if (reclen < 19 || off + reclen > (size_t)n) {
+                    close(dir_fd);
+                    ac_vklayer_worker_harden_fail();
+                }
+                name = buf + off + 19;
+                name_len = reclen - 19;
+                while (name_len > 0 && name[name_len - 1] == '\0')
+                    name_len--;
+                if (name_len > 0 && name_len < 16) {
+                    int numeric = 1;
+
+                    for (k = 0; k < name_len; k++) {
+                        if (name[k] < '0' || name[k] > '9') {
+                            numeric = 0;
+                            break;
+                        }
+                        v = v * 10 + (unsigned long long)(name[k] - '0');
+                    }
+                    if (numeric && v >= first && v <= last &&
+                        v != (unsigned int)dir_fd) {
+                        if (count >= (int)(sizeof(batch) / sizeof(batch[0])))
+                            batch_full = 1;
+                        else
+                            batch[count++] = (int)v;
+                    }
+                }
+                off += reclen;
+            }
+            if (batch_full)
+                break;
+        }
+        close(dir_fd);
+        for (i = 0; i < count; i++)
+            (void)close(batch[i]);
+        if (!batch_full)
+            return;
+    }
+}
+
+/* close_range(first,last): any failure other than ENOSYS (pre-5.9
+ * kernels) is a hardening failure; ENOSYS uses the enumerating
+ * fallback above. */
 static void ac_vklayer_close_range(unsigned int first, unsigned int last)
 {
-    unsigned long long limit = 4096, fd;
-    struct rlimit rl;
-
     if (first > last)
         return;
     if (close_range(first, last, 0) == 0)
         return;
     if (errno != ENOSYS)
         ac_vklayer_worker_harden_fail();
-    if (getrlimit(RLIMIT_NOFILE, &rl) == 0)
-        limit = rl.rlim_cur == RLIM_INFINITY ? 1048576ULL :
-                (unsigned long long)rl.rlim_cur;
-    for (fd = first; fd <= (unsigned long long)last && fd < limit; fd++)
-        (void)close((int)fd);
+    ac_vklayer_close_range_enosys(first, last);
 }
 
 static void ac_vklayer_close_extra_fds(int keep_a, int keep_b)
@@ -4991,13 +5131,8 @@ static int ac_scan_implicit_layer_dir(const char *dir,
             }
             if (rc > 0)
                 (*count)++;
-        } else if (json_extract_string(buf, (size_t)n, "name", layer->name,
-                                        sizeof(layer->name)) &&
-                   json_extract_string(buf, (size_t)n, "library_path",
-                                        layer->library_path,
-                                        sizeof(layer->library_path))) {
-            json_extract_disable_env(buf, (size_t)n, layer->disable_env,
-                                      sizeof(layer->disable_env));
+        } else if (ac_layer_from_manifest_monolithic(buf, (size_t)n,
+                                                     layer)) {
             (*count)++;
         }
         free(buf);
@@ -5047,40 +5182,20 @@ static enum ac_layer_verdict ac_layer_env_verdict(int rc, int err, int found)
     return AC_LAYER_ACTIVE;
 }
 
-/* Enumerates every standard implicit_layer.d directory and returns the
- * layers that are actually active for this specific target: present,
- * and not disabled via its own "disable_environment" variable (if the
- * manifest defines one) in the target's own environ. Returns the count
- * found (0 is normal and common), or -1 if target identity, a manifest
- * worker, or disable-state evaluation could not be verified mid-scan:
- * inconclusive, so nothing may be reported or dropped on that evidence
- * (see ac_layer_env_verdict()). */
-static int ac_scan_active_implicit_layers_mode(int pid,
-                                                struct ac_implicit_layer *out,
-                                                unsigned int outcap,
-                                                int use_worker)
+/* Filter already-extracted layers by the target's own environment:
+ * a layer whose disable_environment variable is set in pid's environ
+ * is dropped, an inconclusive environ read (-1) concludes nothing.
+ * Factored out of the directory scan so tests can drive it with a
+ * synthetic found[] (produced through the real worker exchange)
+ * against a real child environment, without writing fixture files
+ * into real scanned directories. */
+static int ac_filter_active_layers(int pid,
+                                   const struct ac_implicit_layer *found,
+                                   unsigned int nfound,
+                                   struct ac_implicit_layer *out,
+                                   unsigned int outcap)
 {
-    struct ac_implicit_layer found[AC_MAX_IMPLICIT_LAYERS];
-    unsigned int nfound = 0, nactive = 0, i;
-    char home[PATH_MAX];
-
-    if (ac_resolve_pid_home(pid, home, sizeof(home)) == 0) {
-        char dir[PATH_MAX + 64];   /* home[] + the longest suffix below, with headroom */
-
-        snprintf(dir, sizeof(dir), "%s/.config/vulkan/implicit_layer.d", home);
-        if (ac_scan_implicit_layer_dir(dir, found, &nfound, use_worker) < 0)
-            return -1;
-        snprintf(dir, sizeof(dir), "%s/.local/share/vulkan/implicit_layer.d", home);
-        if (ac_scan_implicit_layer_dir(dir, found, &nfound, use_worker) < 0)
-            return -1;
-    } else if (ac_errno_target_gone(errno)) {
-        return -1;      /* inconclusive, not "only system layers" */
-    }
-    if (ac_scan_implicit_layer_dir("/etc/vulkan/implicit_layer.d", found, &nfound, use_worker) < 0 ||
-        ac_scan_implicit_layer_dir("/usr/local/etc/vulkan/implicit_layer.d", found, &nfound, use_worker) < 0 ||
-        ac_scan_implicit_layer_dir("/usr/share/vulkan/implicit_layer.d", found, &nfound, use_worker) < 0 ||
-        ac_scan_implicit_layer_dir("/usr/local/share/vulkan/implicit_layer.d", found, &nfound, use_worker) < 0)
-        return -1;
+    unsigned int nactive = 0, i;
 
     for (i = 0; i < nfound && nactive < outcap; i++) {
         if (found[i].disable_env[0]) {
@@ -5103,6 +5218,44 @@ static int ac_scan_active_implicit_layers_mode(int pid,
         out[nactive++] = found[i];
     }
     return (int)nactive;
+}
+
+/* Enumerates every standard implicit_layer.d directory and returns the
+ * layers that are actually active for this specific target: present,
+ * and not disabled via its own "disable_environment" variable (if the
+ * manifest defines one) in the target's own environ. Returns the count
+ * found (0 is normal and common), or -1 if target identity, a manifest
+ * worker, or disable-state evaluation could not be verified mid-scan:
+ * inconclusive, so nothing may be reported or dropped on that evidence
+ * (see ac_layer_env_verdict()). */
+static int ac_scan_active_implicit_layers_mode(int pid,
+                                                struct ac_implicit_layer *out,
+                                                unsigned int outcap,
+                                                int use_worker)
+{
+    struct ac_implicit_layer found[AC_MAX_IMPLICIT_LAYERS];
+    unsigned int nfound = 0;
+    char home[PATH_MAX];
+
+    if (ac_resolve_pid_home(pid, home, sizeof(home)) == 0) {
+        char dir[PATH_MAX + 64];   /* home[] + the longest suffix below, with headroom */
+
+        snprintf(dir, sizeof(dir), "%s/.config/vulkan/implicit_layer.d", home);
+        if (ac_scan_implicit_layer_dir(dir, found, &nfound, use_worker) < 0)
+            return -1;
+        snprintf(dir, sizeof(dir), "%s/.local/share/vulkan/implicit_layer.d", home);
+        if (ac_scan_implicit_layer_dir(dir, found, &nfound, use_worker) < 0)
+            return -1;
+    } else if (ac_errno_target_gone(errno)) {
+        return -1;      /* inconclusive, not "only system layers" */
+    }
+    if (ac_scan_implicit_layer_dir("/etc/vulkan/implicit_layer.d", found, &nfound, use_worker) < 0 ||
+        ac_scan_implicit_layer_dir("/usr/local/etc/vulkan/implicit_layer.d", found, &nfound, use_worker) < 0 ||
+        ac_scan_implicit_layer_dir("/usr/share/vulkan/implicit_layer.d", found, &nfound, use_worker) < 0 ||
+        ac_scan_implicit_layer_dir("/usr/local/share/vulkan/implicit_layer.d", found, &nfound, use_worker) < 0)
+        return -1;
+
+    return ac_filter_active_layers(pid, found, nfound, out, outcap);
 }
 
 /* Existing callers (including periodic checks) retain monolithic parsing.

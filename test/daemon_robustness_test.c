@@ -250,6 +250,74 @@ static void test_vklayer_worker(void)
             out.reserved = AC_VKLAYER_FLAG_DISABLE_ENV_UNTRUSTED;
             CHECK(!ac_vklayer_output_valid(&out, 0),
                   "untrusted flag with an empty disable key rejected");
+
+            /* Cut mid-key by the 64 KiB read limit: short ASCII
+             * prefix, no closing quote, far below the field cap --
+             * only the missing closing quote reveals it.  Both the
+             * worker (flag) and monolithic (discard) paths must treat
+             * it as untrusted; a complete key in a manifest cut later
+             * keeps its lookup. */
+            {
+                static char cut_json[AC_MANIFEST_MAX_BYTES + 1];
+                static const char cut_suffix[] =
+                    "\"disable_environment\":{\"DISABLE_CUTPREFIX";
+                static const char cut_after[] =
+                    "\"disable_environment\":{\"DISABLE_COMPLETE\":\"1\"}}";
+                static char cut_after_json[AC_MANIFEST_MAX_BYTES + 1];
+                struct ac_implicit_layer layer;
+                int n;
+
+                n = snprintf(cut_json, sizeof(cut_json),
+                             "{\"name\":\"VK_LAYER_cut\","
+                             "\"library_path\":\"/tmp/x.so\",");
+                memset(cut_json + n, ' ',
+                       AC_MANIFEST_MAX_BYTES - (size_t)n -
+                       (sizeof(cut_suffix) - 1));
+                memcpy(cut_json + AC_MANIFEST_MAX_BYTES -
+                       (sizeof(cut_suffix) - 1),
+                       cut_suffix, sizeof(cut_suffix) - 1);
+                cut_json[AC_MANIFEST_MAX_BYTES] = '\0';
+
+                ac_vklayer_worker_handle(cut_json,
+                                         AC_MANIFEST_MAX_BYTES, 1, &out);
+                CHECK(out.status == 1 &&
+                      strcmp(out.disable_env, "DISABLE_CUTPREFIX") == 0 &&
+                      out.disable_env_len < 255 &&
+                      (out.reserved &
+                       AC_VKLAYER_FLAG_DISABLE_ENV_UNTRUSTED) &&
+                      ac_vklayer_output_valid(&out, 1),
+                      "cut mid-key disable prefix flagged untrusted (worker)");
+
+                CHECK(ac_layer_from_manifest_monolithic(
+                          cut_json, AC_MANIFEST_MAX_BYTES, &layer) == 1 &&
+                      layer.disable_env[0] == '\0' &&
+                      strcmp(layer.name, "VK_LAYER_cut") == 0,
+                      "cut mid-key disable prefix discarded (monolithic)");
+
+                n = snprintf(cut_after_json, sizeof(cut_after_json),
+                             "{\"name\":\"VK_LAYER_cut2\","
+                             "\"library_path\":\"/tmp/x.so\",");
+                memset(cut_after_json + n, ' ',
+                       AC_MANIFEST_MAX_BYTES - (size_t)n -
+                       (sizeof(cut_after) - 1));
+                memcpy(cut_after_json + AC_MANIFEST_MAX_BYTES -
+                       (sizeof(cut_after) - 1),
+                       cut_after, sizeof(cut_after) - 1);
+                cut_after_json[AC_MANIFEST_MAX_BYTES] = '\0';
+
+                ac_vklayer_worker_handle(cut_after_json,
+                                         AC_MANIFEST_MAX_BYTES, 1, &out);
+                CHECK(out.status == 1 && !out.reserved &&
+                      strcmp(out.disable_env, "DISABLE_COMPLETE") == 0 &&
+                      ac_vklayer_output_valid(&out, 1),
+                      "complete key before a later cut stays trusted (worker)");
+
+                CHECK(ac_layer_from_manifest_monolithic(
+                          cut_after_json, AC_MANIFEST_MAX_BYTES,
+                          &layer) == 1 &&
+                      strcmp(layer.disable_env, "DISABLE_COMPLETE") == 0,
+                      "complete key before a later cut stays trusted (monolithic)");
+            }
         }
     }
 
@@ -278,10 +346,12 @@ static void test_vklayer_worker(void)
           "untrusted flag on a match with a key accepted");
     out.reserved = 2;   /* any reserved bit beyond bit 0 */
     CHECK(!ac_vklayer_output_valid(&out, 0), "malformed worker reply rejected");
-    out.reserved = 0;
-    out.status = 0;
-    out.name_len = out.library_path_len = out.disable_env_len = 0;
-    out.disable_environment = 0;
+    /* Start from a genuinely valid no-match reply (zeroed fields with
+     * proper terminators, built by the worker itself) and set ONLY
+     * the flag: if the flag check regressed, this would pass. */
+    ac_vklayer_worker_handle("{\"name\":\"x\"}", 12, 0, &out);
+    CHECK(out.status == 0 && ac_vklayer_output_valid(&out, 0),
+          "valid no-match reply accepted before flag mutation");
     out.reserved = AC_VKLAYER_FLAG_DISABLE_ENV_UNTRUSTED;
     CHECK(!ac_vklayer_output_valid(&out, 0),
           "untrusted flag on a no-match reply rejected");
@@ -362,6 +432,48 @@ static void test_move_fd_above_2(void)
         CHECK(reaped == pid && WIFEXITED(status) &&
               WEXITSTATUS(status) == 0,
               "move_fd_above_2: failure leaves *fd owned, success moves");
+    }
+}
+
+/* ENOSYS close_range fallback: the soft RLIMIT_NOFILE does not bound
+ * descriptors already open, so enumeration must find and close an fd
+ * above a lowered soft limit while leaving fds outside the range. */
+static void test_close_range_enosys_fallback(void)
+{
+    pid_t pid = fork();
+    int status = 0;
+
+    if (pid == 0) {
+        struct rlimit rl;
+        int keep, leaked;
+
+        keep = open("/dev/null", O_RDONLY | O_CLOEXEC);       /* low fd */
+        leaked = fcntl(keep, F_DUPFD_CLOEXEC, 20);            /* fd >= 20 */
+        if (keep < 0 || leaked < 20)
+            _exit(2);
+        if (getrlimit(RLIMIT_NOFILE, &rl) < 0)
+            _exit(3);
+        rl.rlim_cur = 16;   /* leaked fd is now above the soft limit */
+        if (setrlimit(RLIMIT_NOFILE, &rl) < 0)
+            _exit(3);
+        ac_vklayer_close_range_enosys(10, 4000000000U);
+        if (fcntl(leaked, F_GETFD) >= 0 && errno != EBADF)
+            _exit(4);       /* still open above the soft limit: the bug */
+        if (fcntl(keep, F_GETFD) < 0)
+            _exit(5);       /* fd below the range must survive */
+        _exit(0);
+    }
+    CHECK(pid > 0, "fork close-range ENOSYS fallback test child");
+    if (pid <= 0)
+        return;
+    {
+        pid_t reaped;
+
+        while ((reaped = waitpid(pid, &status, 0)) < 0 && errno == EINTR)
+            ;
+        CHECK(reaped == pid && WIFEXITED(status) &&
+              WEXITSTATUS(status) == 0,
+              "ENOSYS fallback closes fds above the soft RLIMIT_NOFILE");
     }
 }
 
@@ -485,6 +597,18 @@ static void test_privsep_mode(void)
           !ac_privsep_use_worker(),
           "AC_PRIVSEP=off -> monolithic, worker unused");
 
+    /* AC_PRIVSEP="" is set-but-unrecognized: it must follow the
+     * invalid-value path (keep isolation, probe) and NOT let a
+     * secondary AC_VKLAYER_SPLIT=0 select monolithic. */
+    setenv(AC_PRIVSEP_ENV, "", 1);
+    setenv(AC_VKLAYER_SPLIT_ENV, "0", 1);
+    ac_privsep_reset_for_test();
+    mode = ac_privsep_probe();
+    CHECK(mode != AC_PRIVSEP_MODE_MONOLITHIC &&
+          (mode == AC_PRIVSEP_MODE_SPLIT ||
+           mode == AC_PRIVSEP_MODE_UNAVAILABLE),
+          "AC_PRIVSEP='' + AC_VKLAYER_SPLIT=0 does not bypass the probe");
+
     if (had_privsep)
         setenv(AC_PRIVSEP_ENV, saved_privsep, 1);
     else
@@ -603,6 +727,7 @@ int main(int argc, char **argv)
     test_resolve_pid_home();
     test_vklayer_worker();
     test_move_fd_above_2();
+    test_close_range_enosys_fallback();
     test_vklayer_seccomp();
     test_privsep_mode();
     test_vklayer_reap_slots();

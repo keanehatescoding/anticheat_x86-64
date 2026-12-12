@@ -268,19 +268,40 @@ echo "AC_KASAN_BOOT: scan --check-implicit-layers exited \$?"
 # cannot pass; the mode is grepped from this same scan's own output,
 # not from a separate status process.
 # The guest root filesystem is read-only (writing the manifest
-# straight into /etc fails EROFS), so mount a throwaway tmpfs on the
-# scanned directory for the duration of this one scan.
-mkdir -p /etc/vulkan/implicit_layer.d
-privsep_mount_ok=1
-mount -t tmpfs tmpfs /etc/vulkan/implicit_layer.d 2>/dev/null || privsep_mount_ok=0
-printf '%s\n' '{"name":"VK_LAYER_AC_KASAN_PROBE","library_path":"/tmp/ac_kasan_probe.so"}' > /etc/vulkan/implicit_layer.d/ac-kasan-probe.json
-privsep_scan_output=\$(AC_VKLAYER_SPLIT=1 AC_PRIVSEP=required ./anticheat scan --pid \$\$ --check-implicit-layers 2>&1)
-privsep_scan_rc=\$?
-rm -f /etc/vulkan/implicit_layer.d/ac-kasan-probe.json
-umount /etc/vulkan/implicit_layer.d 2>/dev/null
+# straight into /etc fails EROFS), so mount a throwaway tmpfs on a
+# directory that always exists in the guest (/usr/local/share, which
+# the scanner reads) and create the scanned subdirectory inside it.
+# Every fixture step's status is checked: a setup failure prints the
+# distinct fixture marker below so the host reports a fixture
+# problem, not a worker failure.
+privsep_fixture_ok=1
+privsep_mount_ok=0
+privsep_scan_output=
+privsep_scan_rc=1
+if mount -t tmpfs tmpfs /usr/local/share 2>/dev/null; then
+    privsep_mount_ok=1
+else
+    privsep_fixture_ok=0
+fi
+if [ "\$privsep_mount_ok" -eq 1 ] && ! mkdir -p /usr/local/share/vulkan/implicit_layer.d 2>/dev/null; then
+    privsep_fixture_ok=0
+fi
+if [ "\$privsep_fixture_ok" -eq 1 ] && ! printf '%s\n' '{"name":"VK_LAYER_AC_KASAN_PROBE","library_path":"/tmp/ac_kasan_probe.so"}' > /usr/local/share/vulkan/implicit_layer.d/ac-kasan-probe.json; then
+    privsep_fixture_ok=0
+fi
+if [ "\$privsep_fixture_ok" -eq 1 ]; then
+    privsep_scan_output=\$(AC_VKLAYER_SPLIT=1 AC_PRIVSEP=required ./anticheat scan --pid \$\$ --check-implicit-layers 2>&1)
+    privsep_scan_rc=\$?
+    rm -f /usr/local/share/vulkan/implicit_layer.d/ac-kasan-probe.json
+fi
+if [ "\$privsep_mount_ok" -eq 1 ]; then
+    umount /usr/local/share 2>/dev/null
+fi
 printf '%s\n' "\$privsep_scan_output"
 echo "AC_KASAN_BOOT: split scan --check-implicit-layers exited \$privsep_scan_rc"
-if [ "\$privsep_mount_ok" -eq 1 ] && [ "\$privsep_scan_rc" -eq 0 ] && ! printf '%s' "\$privsep_scan_output" | grep -q "inconclusive" && printf '%s' "\$privsep_scan_output" | grep -q "VK_LAYER_AC_KASAN_PROBE -> /tmp/ac_kasan_probe.so" && printf '%s' "\$privsep_scan_output" | grep -q "Implicit Vulkan-layer check (privsep: split)"; then
+if [ "\$privsep_fixture_ok" -ne 1 ]; then
+    echo "AC_KASAN_BOOT: privsep fixture setup FAIL"
+elif [ "\$privsep_scan_rc" -eq 0 ] && ! printf '%s' "\$privsep_scan_output" | grep -q "inconclusive" && printf '%s' "\$privsep_scan_output" | grep -q "VK_LAYER_AC_KASAN_PROBE -> /tmp/ac_kasan_probe.so" && printf '%s' "\$privsep_scan_output" | grep -q "Implicit Vulkan-layer check (privsep: split)"; then
     echo "AC_KASAN_BOOT: privsep worker ok"
 else
     echo "AC_KASAN_BOOT: privsep worker FAIL"
@@ -401,6 +422,10 @@ fi
 # started its sandboxed worker (status reports split, scan not
 # inconclusive).  FAIL, or a missing marker, fails the run -- same
 # mandatory-marker discipline as starttime above.
+if grep -q "AC_KASAN_BOOT: privsep fixture setup FAIL" "$CONSOLE_LOG"; then
+    echo "FAIL: KASAN privsep fixture setup failed in the VM (tmpfs/mkdir/manifest), not a worker failure. See $CONSOLE_LOG." >&2
+    exit 1
+fi
 if grep -q "AC_KASAN_BOOT: privsep worker FAIL" "$CONSOLE_LOG"; then
     echo "FAIL: split-mode privsep worker did not run in the VM (AC_KASAN_BOOT: privsep worker FAIL). See $CONSOLE_LOG." >&2
     exit 1
