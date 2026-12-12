@@ -17,8 +17,25 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
-      - name: Build with warnings-as-errors, run the full mock suite
+      # The mock suite runs MONOLITHIC (AC_VKLAYER_SPLIT=0), stated
+      # explicitly: the mock fakes root through geteuid() only, so the
+      # #34 privsep sandbox (real setuid bounding-set clearing) cannot
+      # start in this unprivileged step.  The split path is exercised
+      # for real, as root, in the separate privsep step below.
+      - name: Build with warnings-as-errors, run the full mock suite (monolithic, AC_VKLAYER_SPLIT=0)
+        env:
+          AC_VKLAYER_SPLIT: "0"
         run: make ci
+
+      # #34 privsep: real-privilege proof of the Vulkan JSON worker --
+      # blocked-worker /proc status (uid/caps/NoNewPrivs/seccomp),
+      # SIGSYS + x32 canaries, hung-worker self-kill + reap, and
+      # worker-vs-monolithic round-trip equivalence.  Separate step
+      # from the mock suite above, which cannot run the sandbox.
+      - name: Privsep Vulkan JSON worker (real privileges, sudo)
+        run: |
+          make CFLAGS="-O2 -Wall -Wextra -Werror" test/vklayer_privsep_test
+          sudo ./test/vklayer_privsep_test
 
       - name: Build the privilege-drop test helper (compile check only)
         run: make CFLAGS="-O2 -Wall -Wextra -Werror" priv-drop-test

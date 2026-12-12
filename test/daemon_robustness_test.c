@@ -121,6 +121,195 @@ static void test_resolve_pid_home(void)
     }
 }
 
+static void test_vklayer_worker(void)
+{
+    static const char valid_json[] =
+        "{\"name\":\"VK_LAYER_mock\",\"library_path\":\"/tmp/fake.so\","
+        "\"disable_environment\":{\"DISABLE_MOCK\":\"1\"}}";
+    struct ac_vklayer_wire_out out;
+
+    memset(&out, 0, sizeof(out));
+    ac_vklayer_worker_handle(valid_json, sizeof(valid_json) - 1, 1, &out);
+    CHECK(out.version == AC_VKLAYER_WORKER_VERSION &&
+          out.kind == AC_VKLAYER_WORKER_KIND, "worker version + kind");
+    CHECK(out.status == 1 && out.errno_ == 0, "worker status + errno");
+    CHECK(strcmp(out.name, "VK_LAYER_mock") == 0, "worker name");
+    CHECK(strcmp(out.library_path, "/tmp/fake.so") == 0, "worker library_path");
+    CHECK(out.disable_environment == 1 &&
+          strcmp(out.disable_env, "DISABLE_MOCK") == 0,
+          "worker disable_environment + disable_env");
+    CHECK(out.truncated == 1, "worker truncated");
+    CHECK(out.name_len == strlen(out.name) &&
+          out.library_path_len == strlen(out.library_path) &&
+          out.disable_env_len == strlen(out.disable_env), "worker lengths");
+
+    memset(&out, 0, sizeof(out));
+    ac_vklayer_worker_handle("{\"name\":\"x\"}", 12, 0, &out);
+    CHECK(out.status == 0 && !out.name_len && !out.library_path_len &&
+          !out.disable_env_len && !out.disable_environment,
+          "incomplete manifest is a valid no-match, not inconclusive");
+    /* The partial "name" extraction above must not leak into the
+     * reply: a no-match field is zeroed, so strict parent validation
+     * accepts it (first NUL at length 0). */
+    CHECK(out.name[0] == '\0' && out.library_path[0] == '\0' &&
+          ac_vklayer_output_valid(&out, 0),
+          "no-match reply fields are zeroed and pass validation");
+
+    CHECK(ac_vklayer_utf8_valid("ASCII") && ac_vklayer_utf8_valid("\xC3\xA9") &&
+          ac_vklayer_utf8_valid("\xF0\x9F\x98\x80"), "valid UTF-8 accepted");
+    CHECK(!ac_vklayer_utf8_valid("\xC3\x28") &&
+          !ac_vklayer_utf8_valid("\xED\xA0\x80") &&
+          !ac_vklayer_utf8_valid("\xF4\x90\x80\x80"), "invalid UTF-8 rejected");
+
+    /* Preserve output validation independently of worker construction. */
+    ac_vklayer_worker_handle(valid_json, sizeof(valid_json) - 1, 0, &out);
+    out.status = 1;
+    out.errno_ = 0;
+    out.truncated = 0;
+    out.reserved = 0;
+    CHECK(ac_vklayer_output_valid(&out, 0), "valid worker reply accepted");
+    out.errno_ = EPERM;
+    CHECK(!ac_vklayer_output_valid(&out, 0),
+          "match reply carrying an errno rejected");
+    out.errno_ = 0;
+    out.name_len = sizeof(out.name);   /* out-of-range length */
+    CHECK(!ac_vklayer_output_valid(&out, 0), "oversized worker length rejected");
+    out.name_len = (uint32_t)strlen(out.name);
+    out.reserved = 1;
+    CHECK(!ac_vklayer_output_valid(&out, 0), "malformed worker reply rejected");
+
+    memset(&out, 0, sizeof(out));
+    out.version = AC_VKLAYER_WORKER_VERSION;
+    out.kind = AC_VKLAYER_WORKER_KIND;
+    out.status = -1;
+    out.errno_ = EPERM;   /* C member name; serialized schema name is errno */
+    out.truncated = 0;
+    CHECK(ac_vklayer_output_valid(&out, 0), "explicit errno + status=-1 accepted");
+    out.errno_ = 0;
+    CHECK(!ac_vklayer_output_valid(&out, 0), "error reply requires errno");
+}
+
+#ifdef __x86_64__
+static void run_forbidden_child(int syscall_nr)
+{
+    pid_t pid = fork();
+    int status = 0;
+
+    if (pid == 0) {
+        if (ac_vklayer_seccomp_install() < 0)
+            _exit(125);
+        (void)syscall(syscall_nr, 0, 0, 0, 0, 0, 0);
+        _exit(126);   /* forbidden call returned instead of killing */
+    }
+    CHECK(pid > 0, "forbidden-call test fork");
+    if (pid <= 0)
+        return;
+    while (waitpid(pid, &status, 0) < 0 && errno == EINTR)
+        ;
+    CHECK(WIFSIGNALED(status) && WTERMSIG(status) == SIGSYS,
+          "forbidden call kills process, not merely returns EPERM");
+}
+
+static void test_vklayer_seccomp(void)
+{
+    pid_t pid;
+    int status = 0;
+
+    /* Allowed path: filter installation itself must not trigger kill. */
+    pid = fork();
+    if (pid == 0) {
+        if (ac_vklayer_seccomp_install() < 0)
+            _exit(125);
+        _exit(0);
+    }
+    CHECK(pid > 0, "allowed-call test fork");
+    if (pid > 0) {
+        while (waitpid(pid, &status, 0) < 0 && errno == EINTR)
+            ;
+        CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0,
+              "seccomp allows inherited runtime + exit");
+    }
+
+    run_forbidden_child(SYS_openat);
+    run_forbidden_child(SYS_openat | __X32_SYSCALL_BIT); /* x32 rejected */
+    run_forbidden_child(SYS_kill);
+    run_forbidden_child(SYS_socket);
+}
+#else
+static void test_vklayer_seccomp(void) { }
+#endif
+
+/* #34 privsep probe: mode selection only (the real sandboxed round
+ * trip is test/vklayer_privsep_test.c, which must run as root).  The
+ * probe outcome itself is environment-dependent -- split when run with
+ * real privileges, unavailable+fallback when not -- so these checks
+ * assert the *mapping* from environment to mode/use_worker, in
+ * whichever branch this host takes. */
+static void test_privsep_mode(void)
+{
+    char saved_privsep[128] = "", saved_split[128] = "";
+    int had_privsep = getenv(AC_PRIVSEP_ENV) != NULL;
+    int had_split = getenv(AC_VKLAYER_SPLIT_ENV) != NULL;
+    int mode;
+
+    if (had_privsep)
+        snprintf(saved_privsep, sizeof(saved_privsep), "%s", getenv(AC_PRIVSEP_ENV));
+    if (had_split)
+        snprintf(saved_split, sizeof(saved_split), "%s", getenv(AC_VKLAYER_SPLIT_ENV));
+
+    /* Default (auto): split iff the real probe round trip works. */
+    unsetenv(AC_PRIVSEP_ENV);
+    unsetenv(AC_VKLAYER_SPLIT_ENV);
+    ac_privsep_reset_for_test();
+    mode = ac_privsep_probe();
+    CHECK(mode == AC_PRIVSEP_MODE_SPLIT ||
+          mode == AC_PRIVSEP_MODE_UNAVAILABLE,
+          "privsep auto probe -> split or unavailable-fallback");
+    CHECK(ac_privsep_use_worker() == (mode == AC_PRIVSEP_MODE_SPLIT),
+          "privsep auto: worker used iff probe succeeded");
+    CHECK(strcmp(ac_privsep_mode_str(),
+                 mode == AC_PRIVSEP_MODE_SPLIT ? "split" : "unavailable") == 0,
+          "privsep auto: mode_str matches probed mode");
+
+    /* Explicit off: monolithic, no probe round trip. */
+    setenv(AC_VKLAYER_SPLIT_ENV, "0", 1);
+    ac_privsep_reset_for_test();
+    CHECK(ac_privsep_probe() == AC_PRIVSEP_MODE_MONOLITHIC &&
+          !ac_privsep_use_worker() &&
+          strcmp(ac_privsep_mode_str(), "monolithic") == 0,
+          "AC_VKLAYER_SPLIT=0 -> monolithic, worker unused");
+
+    /* AC_PRIVSEP wins over AC_VKLAYER_SPLIT, and required forbids the
+     * fallback: the worker is attempted (and failure is inconclusive)
+     * even when the probe cannot succeed on this host. */
+    setenv(AC_PRIVSEP_ENV, "required", 1);
+    ac_privsep_reset_for_test();
+    mode = ac_privsep_probe();
+    CHECK(mode == AC_PRIVSEP_MODE_SPLIT ||
+          mode == AC_PRIVSEP_MODE_UNAVAILABLE_REQUIRED,
+          "AC_PRIVSEP=required -> split or unavailable-required");
+    CHECK(ac_privsep_use_worker(),
+          "AC_PRIVSEP=required: worker attempted either way (no fallback)");
+
+    /* AC_PRIVSEP=off selects monolithic on its own. */
+    setenv(AC_PRIVSEP_ENV, "off", 1);
+    unsetenv(AC_VKLAYER_SPLIT_ENV);
+    ac_privsep_reset_for_test();
+    CHECK(ac_privsep_probe() == AC_PRIVSEP_MODE_MONOLITHIC &&
+          !ac_privsep_use_worker(),
+          "AC_PRIVSEP=off -> monolithic, worker unused");
+
+    if (had_privsep)
+        setenv(AC_PRIVSEP_ENV, saved_privsep, 1);
+    else
+        unsetenv(AC_PRIVSEP_ENV);
+    if (had_split)
+        setenv(AC_VKLAYER_SPLIT_ENV, saved_split, 1);
+    else
+        unsetenv(AC_VKLAYER_SPLIT_ENV);
+    ac_privsep_reset_for_test();
+}
+
 static void test_layer_env_verdict(void)
 {
     struct {
@@ -150,15 +339,33 @@ static void test_layer_env_verdict(void)
  * reap, and environ parsing -- repeated names, value truncation, an empty
  * environ, and an environ past the read buffer. Exits 1 if any check
  * failed. */
-int main(void)
+int main(int argc, char **argv)
 {
     char ts[32];
+
+    /* Worker re-exec target: ac_vklayer_worker_scan()/the privsep probe
+     * fexecve /proc/self/exe -- this binary when tests call them -- so
+     * dispatch the hidden worker subcommand before anything else, or
+     * the re-exec would recursively run the whole test suite. */
+    if (argc == 3 && strcmp(argv[1], AC_VKLAYER_WORKER_CMD) == 0) {
+        char *end = NULL;
+        long sock_fd;
+
+        errno = 0;
+        sock_fd = strtol(argv[2], &end, 10);
+        if (errno || !end || *end != '\0' || sock_fd < 3 || sock_fd > INT_MAX)
+            _exit(126);
+        return ac_vklayer_worker_main((int)sock_fd);
+    }
 
     /* main() of the daemon is renamed away here, so its startup probe
      * never ran: probe before any converted procfs open can be reached. */
     ac_openat2_probe();
 
     test_resolve_pid_home();
+    test_vklayer_worker();
+    test_vklayer_seccomp();
+    test_privsep_mode();
     test_layer_env_verdict();
 
     /* --- format_event_time: ordinary timestamps render as a clock --- */
