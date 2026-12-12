@@ -12,13 +12,7 @@ jobs:
   # --- userspace: daemon + mock, no kernel module and no root needed ---
   userspace:
     name: userspace build + mock suite
-    # The #34 worker seccomp allowlist is empirical, so the userspace
-    # job (mock suite + sudo privsep test) runs on both supported LTS
-    # glibc generations rather than only the latest runner image.
-    strategy:
-      matrix:
-        os: [ubuntu-24.04, ubuntu-22.04]
-    runs-on: ${{ matrix.os }}
+    runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -27,21 +21,11 @@ jobs:
       # explicitly: the mock fakes root through geteuid() only, so the
       # #34 privsep sandbox (real setuid bounding-set clearing) cannot
       # start in this unprivileged step.  The split path is exercised
-      # for real, as root, in the separate privsep step below.
+      # for real, as root, in the separate privsep job below.
       - name: Build with warnings-as-errors, run the full mock suite (monolithic, AC_VKLAYER_SPLIT=0)
         env:
           AC_VKLAYER_SPLIT: "0"
         run: make ci
-
-      # #34 privsep: real-privilege proof of the Vulkan JSON worker --
-      # blocked-worker /proc status (uid/caps/NoNewPrivs/seccomp),
-      # SIGSYS + x32 canaries, hung-worker self-kill + reap, and
-      # worker-vs-monolithic round-trip equivalence.  Separate step
-      # from the mock suite above, which cannot run the sandbox.
-      - name: Privsep Vulkan JSON worker (real privileges, sudo)
-        run: |
-          make CFLAGS="-O2 -Wall -Wextra -Werror" test/vklayer_privsep_test
-          sudo ./test/vklayer_privsep_test
 
       - name: Build the privilege-drop test helper (compile check only)
         run: make CFLAGS="-O2 -Wall -Wextra -Werror" priv-drop-test
@@ -159,6 +143,31 @@ jobs:
       # See keanehatescoding/anticheat-arm64#46.
       - name: AUR sha256sums placeholder guard
         run: ./scripts/check-aur-checksum.sh
+
+  # --- #34 privsep: real-privilege proof of the Vulkan JSON worker ---
+  # Blocked-worker /proc status (uid/caps/NoNewPrivs/seccomp), SIGSYS +
+  # x32 canaries, hung-worker self-kill + reap, and worker-vs-monolithic
+  # round-trip equivalence, run as root via sudo.  Separate job from
+  # the mock suite above, which fakes root via geteuid() only and
+  # cannot start the sandbox.  The worker seccomp allowlist is
+  # empirical, so this job alone matrixes ubuntu-22.04 + ubuntu-24.04
+  # (the rest of the userspace job stays on ubuntu-latest: e.g. the
+  # server DB/-wal permission check behaves differently on 22.04's
+  # older sqlite and is unrelated to the worker).
+  privsep:
+    name: privsep Vulkan worker (${{ matrix.os }})
+    strategy:
+      matrix:
+        os: [ubuntu-24.04, ubuntu-22.04]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - name: Privsep Vulkan JSON worker (real privileges, sudo)
+        run: |
+          make CFLAGS="-O2 -Wall -Wextra -Werror" test/vklayer_privsep_test
+          sudo ./test/vklayer_privsep_test
 
   # --- kernel module: compile smoke test against a pinned modern tree ---
   # The module targets kernels >= 6.12 (uses sized_strscpy, the _noprof
