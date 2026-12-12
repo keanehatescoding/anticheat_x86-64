@@ -155,6 +155,49 @@ static void test_vklayer_worker(void)
           ac_vklayer_output_valid(&out, 0),
           "no-match reply fields are zeroed and pass validation");
 
+    /* Content can never make the reply inconclusive: invalid bytes
+     * are sanitized to '?' by the worker, empty fields stay a match,
+     * and a multi-byte character cut at the field limit becomes '?'
+     * at the boundary -- the parent's strict validation accepts all
+     * three (the legacy scan listed these layers). */
+    {
+        static const char invalid_json[] =
+            "{\"name\":\"VK\xff\",\"library_path\":\"/tmp/x.so\"}";
+        static const char empty_name_json[] =
+            "{\"name\":\"\",\"library_path\":\"/x.so\"}";
+        char boundary_json[600];
+        int boundary_len;
+
+        ac_vklayer_worker_handle(invalid_json, sizeof(invalid_json) - 1,
+                                 0, &out);
+        CHECK(out.status == 1 && strcmp(out.name, "VK?") == 0 &&
+              ac_vklayer_output_valid(&out, 0),
+              "invalid UTF-8 byte in name sanitized to '?', still a match");
+
+        ac_vklayer_worker_handle(empty_name_json,
+                                 sizeof(empty_name_json) - 1, 0, &out);
+        CHECK(out.status == 1 && out.name_len == 0 &&
+              strcmp(out.library_path, "/x.so") == 0 &&
+              ac_vklayer_output_valid(&out, 0),
+              "empty name is a valid match, never inconclusive");
+
+        boundary_len = snprintf(boundary_json, sizeof(boundary_json),
+                                "{\"name\":\"n\",\"library_path\":\"");
+        memset(boundary_json + boundary_len, 'a', 254);
+        boundary_len += 254;
+        boundary_json[boundary_len++] = (char)0xC3;  /* first byte of é */
+        boundary_json[boundary_len++] = (char)0xA9;  /* second byte */
+        boundary_json[boundary_len++] = '"';
+        boundary_json[boundary_len++] = '}';
+        boundary_json[boundary_len] = '\0';
+        ac_vklayer_worker_handle(boundary_json, (size_t)boundary_len,
+                                 0, &out);
+        CHECK(out.status == 1 && out.library_path_len == 255 &&
+              out.library_path[254] == '?' &&
+              ac_vklayer_output_valid(&out, 0),
+              "UTF-8 cut at the field limit sanitized at the boundary");
+    }
+
     CHECK(ac_vklayer_utf8_valid("ASCII") && ac_vklayer_utf8_valid("\xC3\xA9") &&
           ac_vklayer_utf8_valid("\xF0\x9F\x98\x80"), "valid UTF-8 accepted");
     CHECK(!ac_vklayer_utf8_valid("\xC3\x28") &&
@@ -204,8 +247,15 @@ static void run_forbidden_child(int syscall_nr)
     CHECK(pid > 0, "forbidden-call test fork");
     if (pid <= 0)
         return;
-    while (waitpid(pid, &status, 0) < 0 && errno == EINTR)
-        ;
+    {
+        pid_t reaped;
+
+        while ((reaped = waitpid(pid, &status, 0)) < 0 && errno == EINTR)
+            ;
+        CHECK(reaped == pid, "forbidden-call child actually reaped");
+        if (reaped != pid)
+            return;
+    }
     CHECK(WIFSIGNALED(status) && WTERMSIG(status) == SIGSYS,
           "forbidden call kills process, not merely returns EPERM");
 }
@@ -224,10 +274,13 @@ static void test_vklayer_seccomp(void)
     }
     CHECK(pid > 0, "allowed-call test fork");
     if (pid > 0) {
-        while (waitpid(pid, &status, 0) < 0 && errno == EINTR)
+        pid_t reaped;
+
+        while ((reaped = waitpid(pid, &status, 0)) < 0 && errno == EINTR)
             ;
-        CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0,
-              "seccomp allows inherited runtime + exit");
+        CHECK(reaped == pid &&
+              WIFEXITED(status) && WEXITSTATUS(status) == 0,
+              "seccomp allows inherited runtime + exit (child reaped)");
     }
 
     run_forbidden_child(SYS_openat);
@@ -310,6 +363,58 @@ static void test_privsep_mode(void)
     ac_privsep_reset_for_test();
 }
 
+/* #34: with every deferred-reap slot occupied by a live (stopped)
+ * child, the worker must refuse to fork -- EAGAIN, inconclusive --
+ * rather than risk an untrackable zombie; after the stuck children
+ * die and a sweep runs, launches are allowed again. */
+static void test_vklayer_reap_slots(void)
+{
+    static const char valid_json[] =
+        "{\"name\":\"VK_LAYER_mock\",\"library_path\":\"/tmp/fake.so\"}";
+    pid_t stuck[AC_VKLAYER_MAX_STALE];
+    struct ac_implicit_layer layer;
+    int i, all_forked = 1;
+
+    for (i = 0; i < AC_VKLAYER_MAX_STALE; i++) {
+        stuck[i] = fork();
+        if (stuck[i] == 0) {
+            raise(SIGSTOP);
+            for (;;)
+                pause();
+            _exit(0);
+        }
+        if (stuck[i] < 0)
+            all_forked = 0;
+        else
+            g_vklayer_stale_pids[i] = stuck[i];
+    }
+    CHECK(all_forked, "fork sixteen stopped children for the full reap table");
+    if (!all_forked) {
+        for (i = 0; i < AC_VKLAYER_MAX_STALE; i++) {
+            if (stuck[i] > 0) {
+                kill(stuck[i], SIGKILL);
+                waitpid(stuck[i], NULL, 0);
+            }
+            g_vklayer_stale_pids[i] = 0;
+        }
+        return;
+    }
+    CHECK(!ac_vklayer_stale_slot_free(),
+          "sixteen live children fill the deferred-reap table");
+    memset(&layer, 0, sizeof(layer));
+    errno = 0;
+    CHECK(ac_vklayer_worker_scan(valid_json, sizeof(valid_json) - 1, 0,
+                                 &layer) < 0 && errno == EAGAIN,
+          "full reap table refuses to fork with EAGAIN (inconclusive)");
+    for (i = 0; i < AC_VKLAYER_MAX_STALE; i++) {
+        kill(stuck[i], SIGKILL);
+        waitpid(stuck[i], NULL, 0);
+    }
+    ac_vklayer_reap_stale();
+    CHECK(ac_vklayer_stale_slot_free(),
+          "reap slots free again after the stuck children die");
+}
+
 static void test_layer_env_verdict(void)
 {
     struct {
@@ -366,6 +471,7 @@ int main(int argc, char **argv)
     test_vklayer_worker();
     test_vklayer_seccomp();
     test_privsep_mode();
+    test_vklayer_reap_slots();
     test_layer_env_verdict();
 
     /* --- format_event_time: ordinary timestamps render as a clock --- */

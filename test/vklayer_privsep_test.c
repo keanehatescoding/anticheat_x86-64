@@ -31,6 +31,9 @@
 #include "../src/anticheat_daemon.c"
 #undef main
 
+#include <grp.h>
+#include <sys/ptrace.h>
+
 static int failures;
 
 #define CHECK(cond, msg) do { \
@@ -243,25 +246,46 @@ static void test_blocked_worker_status(void)
         "{\"name\":\"VK_LAYER_mock\",\"library_path\":\"/tmp/fake.so\","
         "\"disable_environment\":{\"DISABLE_MOCK\":\"1\"}}";
     char status[8192];
-    unsigned long long v = 1;
+    char self_status[8192];
+    unsigned long long v = 1, baseline_filters = 0;
+    int have_baseline = 0;
     int sock = -1, seccomp_on = 0, tries, status_rc = 0;
-    pid_t pid = spawn_blocked_worker(&sock);
+    pid_t pid;
     struct ac_vklayer_wire_out out;
     ssize_t nread;
     int wstatus = 0;
 
+    /* Parent baseline for Seccomp_filters: under an inherited filter
+     * (CI containers) the worker reports Seccomp: 2 before it ever
+     * installs its own, so "own filter installed" means strictly more
+     * filters than the parent started with.  Falls back to Seccomp: 2
+     * when the field is absent on either side. */
+    if (read_proc_status(getpid(), self_status, sizeof(self_status)) == 0 &&
+        status_value(self_status, "Seccomp_filters", 10,
+                     &baseline_filters) == 0)
+        have_baseline = 1;
+
+    pid = spawn_blocked_worker(&sock);
     CHECK(pid > 0, "spawn blocked worker (fork + sandbox + fexecve)");
     if (pid <= 0)
         return;
-    /* Poll until the worker has installed its filter (Seccomp: 2) and
-     * is blocked in recv(); it stays there until we send. */
+    /* Poll until the worker has installed its own filter and is
+     * blocked in recv(); it stays there until we send. */
     for (tries = 0; tries < 1000 && !seccomp_on; tries++) {
         struct timespec req = { 0, 5000000L };
 
-        if (read_proc_status(pid, status, sizeof(status)) == 0 &&
-            status_value(status, "Seccomp", 10, &v) == 0 && v == 2)
-            seccomp_on = 1;
-        else
+        if (read_proc_status(pid, status, sizeof(status)) == 0) {
+            unsigned long long filters = 0;
+
+            if (have_baseline &&
+                status_value(status, "Seccomp_filters", 10, &filters) == 0) {
+                if (filters > baseline_filters)
+                    seccomp_on = 1;
+            } else if (status_value(status, "Seccomp", 10, &v) == 0 && v == 2) {
+                seccomp_on = 1;
+            }
+        }
+        if (!seccomp_on)
             nanosleep(&req, NULL);
     }
     CHECK(seccomp_on, "blocked worker installs seccomp filter (Seccomp: 2)");
@@ -284,6 +308,47 @@ static void test_blocked_worker_status(void)
     CHECK(status_rc == 0 && v == 0, "blocked worker CapBnd: 0");
     status_rc |= status_value(status, "NoNewPrivs", 10, &v);
     CHECK(status_rc == 0 && v == 1, "blocked worker NoNewPrivs: 1");
+    {
+        /* Non-dumpable after exec, proven directly: a same-uid (65534,
+         * capability-less) helper must not be able to ptrace-attach the
+         * blocked worker.  (/proc/<pid> directory ownership is not
+         * asserted: newer kernels report the cred uid there regardless
+         * of dumpable, older ones root -- the ptrace denial is the
+         * invariant security property.) */
+        pid_t helper = fork();
+
+        if (helper == 0) {
+            long r;
+
+            if (setgroups(0, NULL) < 0 ||
+                setresgid(AC_VKLAYER_WORKER_GID, AC_VKLAYER_WORKER_GID,
+                          AC_VKLAYER_WORKER_GID) < 0 ||
+                setresuid(AC_VKLAYER_WORKER_UID, AC_VKLAYER_WORKER_UID,
+                          AC_VKLAYER_WORKER_UID) < 0)
+                _exit(2);
+            errno = 0;
+            r = ptrace(PTRACE_ATTACH, pid, NULL, NULL);
+            if (r < 0 && errno == EPERM)
+                _exit(0);       /* denied, as non-dumpable requires */
+            if (r == 0) {       /* attach succeeded: dumpable leaked */
+                ptrace(PTRACE_DETACH, pid, NULL, NULL);
+                _exit(1);
+            }
+            _exit(2);
+        }
+        CHECK(helper > 0, "fork same-uid ptrace helper");
+        if (helper > 0) {
+            pid_t reaped;
+
+            while ((reaped = waitpid(helper, &wstatus, 0)) < 0 &&
+                   errno == EINTR)
+                ;
+            CHECK(reaped == helper && WIFEXITED(wstatus) &&
+                  WEXITSTATUS(wstatus) == 0,
+                  "same-uid process ptrace-denied on blocked worker "
+                  "(non-dumpable after exec)");
+        }
+    }
     CHECK(proc_fd_only(pid, 3),
           "blocked worker has exactly one open fd: 3 (the SEQPACKET socket)");
 
@@ -325,15 +390,28 @@ static void test_forbidden_exec(long syscall_nr, const char *what)
     CHECK(pid > 0, "fork forbidden-syscall canary");
     if (pid <= 0)
         return;
-    while (waitpid(pid, &wstatus, 0) < 0 && errno == EINTR)
-        ;
+    {
+        pid_t reaped;
+
+        while ((reaped = waitpid(pid, &wstatus, 0)) < 0 && errno == EINTR)
+            ;
+        CHECK(reaped == pid, "forbidden-syscall child actually reaped");
+        if (reaped != pid)
+            return;
+    }
     CHECK(WIFSIGNALED(wstatus) && WTERMSIG(wstatus) == SIGSYS, what);
 }
 
 /* The hidden worker subcommand must refuse to run (exit 126) unless
- * fd 3 is a SOCK_SEQPACKET socket and nothing else is open. */
+ * fd 3 is a SOCK_SEQPACKET socket and nothing else is open.  The
+ * extra-fd case is ISOLATED: stdio and every unrelated fd are closed,
+ * exactly one extra non-CLOEXEC fd above 3 remains, so a gate that
+ * rejected open stdio but ignored fds above 3 would still be caught.
+ * The control case closes that fd and must complete a round trip. */
 static void test_worker_entry_refusal(void)
 {
+    static const char valid_json[] =
+        "{\"name\":\"VK_LAYER_mock\",\"library_path\":\"/tmp/fake.so\"}";
     char *const argv_copy[] = {
         (char *)"vklayer_privsep_test", (char *)AC_VKLAYER_WORKER_CMD,
         (char *)"3", NULL
@@ -354,32 +432,84 @@ static void test_worker_entry_refusal(void)
     }
     CHECK(pid > 0, "fork worker-entry refusal (regular file) test");
     if (pid > 0) {
-        while (waitpid(pid, &wstatus, 0) < 0 && errno == EINTR)
+        pid_t reaped;
+
+        while ((reaped = waitpid(pid, &wstatus, 0)) < 0 && errno == EINTR)
             ;
-        CHECK(WIFEXITED(wstatus) && WEXITSTATUS(wstatus) == 126,
+        CHECK(reaped == pid && WIFEXITED(wstatus) &&
+              WEXITSTATUS(wstatus) == 126,
               "worker refuses fd 3 that is not a SEQPACKET socket");
     }
 
-    /* fd 3 is a socket, but another fd is also open. */
+    /* Isolated: fd 3 is the valid socket, stdio closed, exactly one
+     * extra non-CLOEXEC fd above 3 open. */
     pid = fork();
     if (pid == 0) {
         int sv[2];
-        int extra;
+        int extra, fd;
 
         if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sv) < 0)
             _exit(127);
-        extra = open("/dev/null", O_RDONLY);
+        extra = open("/dev/null", O_RDONLY);  /* deliberately no CLOEXEC */
         if (extra < 0 || dup2(sv[1], 3) < 0)
             _exit(127);
+        for (fd = 0; fd < 4096; fd++)
+            if (fd != 3 && fd != extra)
+                close(fd);
         execve("/proc/self/exe", argv_copy, envp_copy);
         _exit(127);
     }
-    CHECK(pid > 0, "fork worker-entry refusal (extra fd) test");
+    CHECK(pid > 0, "fork worker-entry refusal (isolated extra fd) test");
     if (pid > 0) {
-        while (waitpid(pid, &wstatus, 0) < 0 && errno == EINTR)
+        pid_t reaped;
+
+        while ((reaped = waitpid(pid, &wstatus, 0)) < 0 && errno == EINTR)
             ;
-        CHECK(WIFEXITED(wstatus) && WEXITSTATUS(wstatus) == 126,
-              "worker refuses to run with another fd open besides 3");
+        CHECK(reaped == pid && WIFEXITED(wstatus) &&
+              WEXITSTATUS(wstatus) == 126,
+              "worker refuses one extra fd above 3 (stdio closed)");
+    }
+
+    /* Control: same isolation but the extra fd is closed, so fd 3 is
+     * the only open fd -- the worker must run and answer. */
+    {
+        int sv[2];
+        struct ac_vklayer_wire_out out;
+        ssize_t nread;
+
+        if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sv) < 0) {
+            CHECK(0, "control socketpair");
+            return;
+        }
+        pid = fork();
+        if (pid == 0) {
+            int fd;
+
+            if (dup2(sv[1], 3) < 0)
+                _exit(127);
+            for (fd = 0; fd < 4096; fd++)
+                if (fd != 3)
+                    close(fd);
+            execve("/proc/self/exe", argv_copy, envp_copy);
+            _exit(127);
+        }
+        close(sv[1]);
+        CHECK(pid > 0, "fork worker-entry control (only fd 3 open) test");
+        if (pid <= 0) {
+            close(sv[0]);
+            return;
+        }
+        CHECK(send_wire(sv[0], valid_json, sizeof(valid_json) - 1, 0) == 0,
+              "control worker: parent sends one packet");
+        memset(&out, 0, sizeof(out));
+        nread = recv(sv[0], &out, sizeof(out), MSG_TRUNC);
+        CHECK(nread == (ssize_t)sizeof(out) &&
+              ac_vklayer_output_valid(&out, 0) && out.status == 1,
+              "control worker (only fd 3) completes a valid round trip");
+        close(sv[0]);
+        CHECK(reap_bounded(pid, 3000, &wstatus, NULL) == 0 &&
+              WIFEXITED(wstatus) && WEXITSTATUS(wstatus) == 0,
+              "control worker exits 0 and is reaped");
     }
 }
 
@@ -468,6 +598,47 @@ static void test_round_trips(void)
     check_round_trip(quoted, sizeof(quoted) - 1, 0,
                      "manifest with escaped quotes");
 
+    /* Content evasion cases: each must be LISTED (rc 1), never
+     * inconclusive -- at most the sanitized bytes differ from the
+     * monolithic raw bytes. */
+    {
+        static const char invalid_name[] =
+            "{\"name\":\"VK\xffLAYER\",\"library_path\":\"/tmp/x.so\"}";
+        static const char empty_name[] =
+            "{\"name\":\"\",\"library_path\":\"/x.so\"}";
+        char boundary[600];
+        int boundary_len, rc;
+
+        memset(&layer, 0, sizeof(layer));
+        rc = ac_vklayer_worker_scan(invalid_name, sizeof(invalid_name) - 1,
+                                    0, &layer);
+        CHECK(rc == 1 && strcmp(layer.name, "VK?LAYER") == 0,
+              "invalid-byte name listed, sanitized to '?' (not inconclusive)");
+
+        memset(&layer, 0, sizeof(layer));
+        rc = ac_vklayer_worker_scan(empty_name, sizeof(empty_name) - 1,
+                                    0, &layer);
+        CHECK(rc == 1 && layer.name[0] == '\0' &&
+              strcmp(layer.library_path, "/x.so") == 0,
+              "empty name listed as a match (not inconclusive)");
+
+        boundary_len = snprintf(boundary, sizeof(boundary),
+                                "{\"name\":\"n\",\"library_path\":\"");
+        memset(boundary + boundary_len, 'a', 254);
+        boundary_len += 254;
+        boundary[boundary_len++] = (char)0xC3;  /* first byte of é */
+        boundary[boundary_len++] = (char)0xA9;  /* second byte */
+        boundary[boundary_len++] = '"';
+        boundary[boundary_len++] = '}';
+        boundary[boundary_len] = '\0';
+        memset(&layer, 0, sizeof(layer));
+        rc = ac_vklayer_worker_scan(boundary, (size_t)boundary_len, 0,
+                                    &layer);
+        CHECK(rc == 1 && strlen(layer.library_path) == 255 &&
+              layer.library_path[254] == '?',
+              "254-byte path + é listed, cut sequence sanitized");
+    }
+
     big = malloc(big_len);
     CHECK(big != NULL, "allocate exactly-64 KiB manifest");
     if (big) {
@@ -481,6 +652,67 @@ static void test_round_trips(void)
         CHECK(ac_vklayer_worker_scan(big, big_len + 1, 0, &layer) == -1,
               "over-limit manifest rejected by the worker guard");
         free(big);
+    }
+}
+
+/* A non-CLOEXEC fd leaked above the exe fd in the parent (dup2'd to
+ * 20 here) must be closed by the child's close_range sweep: the
+ * round trip still completes and the post-exec gate sees only fd 3. */
+static void test_leaked_fd_round_trip(void)
+{
+    static const char valid_json[] =
+        "{\"name\":\"VK_LAYER_mock\",\"library_path\":\"/tmp/fake.so\"}";
+    struct ac_implicit_layer layer;
+    int tmp, leaked;
+
+    tmp = open("/dev/null", O_RDONLY);        /* no O_CLOEXEC */
+    leaked = tmp >= 0 ? fcntl(tmp, F_DUPFD, 20) : -1;
+    if (tmp >= 0)
+        close(tmp);
+    CHECK(leaked >= 20, "leak a non-CLOEXEC fd at/above 20 in the parent");
+    if (leaked < 0)
+        return;
+    memset(&layer, 0, sizeof(layer));
+    CHECK(ac_vklayer_worker_scan(valid_json, sizeof(valid_json) - 1, 0,
+                                 &layer) == 1 &&
+          strcmp(layer.name, "VK_LAYER_mock") == 0,
+          "round trip completes despite the leaked fd above the exe fd");
+    close(leaked);
+}
+
+/* With stdio closed before the scan, socketpair()/open() recycle
+ * slots 0/1/2 for the retained fds: the move-above-2 step plus
+ * EBADF-tolerant stdio closes must still produce a working worker. */
+static void test_closed_stdio_round_trip(void)
+{
+    static const char valid_json[] =
+        "{\"name\":\"VK_LAYER_mock\",\"library_path\":\"/tmp/fake.so\"}";
+    pid_t pid = fork();
+    int wstatus = 0;
+
+    if (pid == 0) {
+        struct ac_implicit_layer layer;
+        int rc;
+
+        close(0);
+        close(1);
+        close(2);
+        memset(&layer, 0, sizeof(layer));
+        rc = ac_vklayer_worker_scan(valid_json, sizeof(valid_json) - 1, 0,
+                                    &layer);
+        _exit(rc == 1 ? 0 : 1);
+    }
+    CHECK(pid > 0, "fork closed-stdio round-trip child");
+    if (pid <= 0)
+        return;
+    {
+        pid_t reaped;
+
+        while ((reaped = waitpid(pid, &wstatus, 0)) < 0 && errno == EINTR)
+            ;
+        CHECK(reaped == pid && WIFEXITED(wstatus) &&
+              WEXITSTATUS(wstatus) == 0,
+              "round trip completes with stdio closed at scan time");
     }
 }
 
@@ -557,6 +789,8 @@ int main(int argc, char **argv)
     test_worker_entry_refusal();
     test_hung_worker();
     test_round_trips();
+    test_leaked_fd_round_trip();
+    test_closed_stdio_round_trip();
     test_timing();
 
     if (failures) {

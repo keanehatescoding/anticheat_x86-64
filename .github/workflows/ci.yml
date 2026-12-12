@@ -12,7 +12,13 @@ jobs:
   # --- userspace: daemon + mock, no kernel module and no root needed ---
   userspace:
     name: userspace build + mock suite
-    runs-on: ubuntu-latest
+    # The #34 worker seccomp allowlist is empirical, so the userspace
+    # job (mock suite + sudo privsep test) runs on both supported LTS
+    # glibc generations rather than only the latest runner image.
+    strategy:
+      matrix:
+        os: [ubuntu-24.04, ubuntu-22.04]
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7

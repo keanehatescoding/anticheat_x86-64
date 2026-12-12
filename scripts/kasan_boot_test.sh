@@ -261,15 +261,21 @@ echo "AC_KASAN_BOOT: scan --check-implicit-layers exited \$?"
 # #34 split-mode: this VM runs the payload as real root, so the
 # sandboxed worker must really start here.  AC_PRIVSEP=required forbids
 # the monolithic fallback: if the probe cannot succeed, the scan is
-# inconclusive and the marker below fails host-side.  status must
-# report the probed split mode.
+# inconclusive and the marker below fails host-side.  A known probe
+# manifest is installed in a scanned system directory and its exact
+# layer line is required in the scan output, so a guest with no
+# manifests (which would print "none active" without any worker call)
+# cannot pass; the mode is grepped from this same scan's own output,
+# not from a separate status process.
+mkdir -p /etc/vulkan/implicit_layer.d
+printf '%s\n' '{"name":"VK_LAYER_AC_KASAN_PROBE","library_path":"/tmp/ac_kasan_probe.so"}' > /etc/vulkan/implicit_layer.d/ac-kasan-probe.json
 privsep_scan_output=\$(AC_VKLAYER_SPLIT=1 AC_PRIVSEP=required ./anticheat scan --pid \$\$ --check-implicit-layers 2>&1)
 privsep_scan_rc=\$?
+rm -f /etc/vulkan/implicit_layer.d/ac-kasan-probe.json
+rmdir --ignore-failures /etc/vulkan/implicit_layer.d /etc/vulkan 2>/dev/null
 printf '%s\n' "\$privsep_scan_output"
 echo "AC_KASAN_BOOT: split scan --check-implicit-layers exited \$privsep_scan_rc"
-privsep_status_output=\$(AC_VKLAYER_SPLIT=1 AC_PRIVSEP=required ./anticheat status 2>&1)
-printf '%s\n' "\$privsep_status_output"
-if [ "\$privsep_scan_rc" -eq 0 ] && ! printf '%s' "\$privsep_scan_output" | grep -q "inconclusive" && printf '%s' "\$privsep_status_output" | grep -q "privsep (vulkan json): split"; then
+if [ "\$privsep_scan_rc" -eq 0 ] && ! printf '%s' "\$privsep_scan_output" | grep -q "inconclusive" && printf '%s' "\$privsep_scan_output" | grep -q "VK_LAYER_AC_KASAN_PROBE -> /tmp/ac_kasan_probe.so" && printf '%s' "\$privsep_scan_output" | grep -q "Implicit Vulkan-layer check (privsep: split)"; then
     echo "AC_KASAN_BOOT: privsep worker ok"
 else
     echo "AC_KASAN_BOOT: privsep worker FAIL"
