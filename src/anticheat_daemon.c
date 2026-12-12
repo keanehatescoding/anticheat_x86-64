@@ -3861,6 +3861,10 @@ static int ac_resolve_pid_home(int pid, char *home, size_t homesz)
 #define AC_VKLAYER_WORKER_CMD "__ac_vklayer_json_worker"
 #define AC_VKLAYER_WORKER_VERSION 1U
 #define AC_VKLAYER_WORKER_KIND 0x564b4a31U /* "VKJ1" */
+/* reserved bit 0 (wire_out): the disable_environment key was sanitized
+ * or truncated, so it is display-only and must never feed the parent's
+ * environment lookup -- only this bit is ever valid in `reserved`. */
+#define AC_VKLAYER_FLAG_DISABLE_ENV_UNTRUSTED 0x1U
 /* 65534 is the conventional nobody/nogroup id, SHARED with every other
  * nobody process -- it is not a unique dedicated identity, and isolation
  * must not be read as coming from the uid.  It comes from zero
@@ -4051,19 +4055,32 @@ static int ac_vklayer_utf8_valid(const char *s)
  * emitting bytes the parent's strict UTF-8 validation would reject.
  * Safe at the buffer end: the field is NUL-terminated at cap-1 first,
  * and ac_vklayer_utf8_seq_len() short-circuits on that NUL before
- * reading past it. */
-static uint32_t ac_vklayer_sanitize_field(char *f, size_t cap)
+ * reading past it.
+ *
+ * Sanitization is for DISPLAY only: *changed (when non-NULL) is set
+ * whenever a byte is substituted.  A sanitized (or capped) string must
+ * never be fed to a lookup or allowlist comparison -- e.g. a manifest
+ * key "DISABLE_\xff" sanitizes to "DISABLE_?", and looking that up in
+ * a target's environment would suppress a layer the real loader (which
+ * checks the raw name) leaves active.  Callers that need lookup
+ * identity must check *changed (and truncation at cap-1) and treat
+ * the value as untrusted instead. */
+static uint32_t ac_vklayer_sanitize_field(char *f, size_t cap, int *changed)
 {
     unsigned char *s = (unsigned char *)f;
     size_t i = 0;
 
+    if (changed)
+        *changed = 0;
     f[cap - 1] = '\0';
     while (s[i]) {
         size_t n = ac_vklayer_utf8_seq_len(s + i);
 
-        if (n == 0)
+        if (n == 0) {
             s[i++] = '?';
-        else
+            if (changed)
+                *changed = 1;
+        } else
             i += n;
     }
     return (uint32_t)i;
@@ -4087,12 +4104,33 @@ static void ac_vklayer_worker_handle(const char *json, size_t json_len,
         out->disable_environment =
             json_extract_disable_env(json, json_len, out->disable_env,
                                       sizeof(out->disable_env)) ? 1U : 0U;
-        out->name_len = ac_vklayer_sanitize_field(out->name,
-                                                  sizeof(out->name));
-        out->library_path_len = ac_vklayer_sanitize_field(out->library_path,
-                                                          sizeof(out->library_path));
-        out->disable_env_len = ac_vklayer_sanitize_field(out->disable_env,
-                                                         sizeof(out->disable_env));
+        {
+            int ignored_changed = 0, disable_changed = 0;
+
+            out->name_len = ac_vklayer_sanitize_field(out->name,
+                                                      sizeof(out->name),
+                                                      &ignored_changed);
+            out->library_path_len =
+                ac_vklayer_sanitize_field(out->library_path,
+                                          sizeof(out->library_path),
+                                          &ignored_changed);
+            out->disable_env_len =
+                ac_vklayer_sanitize_field(out->disable_env,
+                                          sizeof(out->disable_env),
+                                          &disable_changed);
+            /* The disable key feeds the parent's environment lookup, so
+             * it is lookup identity, not just display: if sanitization
+             * substituted a byte, or the key filled the whole field
+             * (cap-1: it may have been truncated -- an exactly-cap-1
+             * key is conservatively treated the same), flag it so the
+             * parent discards it instead of looking up the sanitized
+             * or truncated bytes.  Display fields above keep the '?'
+             * substitution without any such consequence. */
+            if (out->disable_env_len &&
+                (disable_changed ||
+                 out->disable_env_len == sizeof(out->disable_env) - 1))
+                out->reserved |= AC_VKLAYER_FLAG_DISABLE_ENV_UNTRUSTED;
+        }
         out->status = 1;
     } else {
         /* A failed second extraction can leave a partial first field
@@ -4220,26 +4258,31 @@ static void ac_vklayer_close_extra_fds(int keep_a, int keep_b)
         ac_vklayer_close_range(b + 1U, ~0U);
 }
 
-/* Move an fd above 2 when it landed below 3 (a caller started with a
+/* Move *fd above 2 when it landed below 3 (a caller started with a
  * standard descriptor closed, so socketpair()/open() recycled 0/1/2 for
  * the retained fds).  Closing stdio in the child must never close a
- * retained fd.  Returns the (possibly new) fd, or -1. */
-static int ac_vklayer_move_fd_above_2(int fd)
+ * retained fd.  On success *fd holds the (possibly new) descriptor and
+ * 0 is returned.  On failure -1 is returned and *fd is UNCHANGED: the
+ * caller still owns the original descriptor, so its cleanup path can
+ * (and must) close it -- overwriting *fd with -1 before the dup
+ * succeeds would leak it. */
+static int ac_vklayer_move_fd_above_2(int *fd)
 {
-    int nfd;
+    int moved;
 
-    if (fd < 0)
+    if (fd == NULL || *fd < 0)
         return -1;
-    if (fd >= 3)
-        return fd;
-    nfd = fcntl(fd, F_DUPFD_CLOEXEC, 3);
-    if (nfd < 0)
-        return -1;
-    if (close(fd) < 0) {
-        close(nfd);
-        return -1;
+    if (*fd >= 3)
+        return 0;
+    moved = fcntl(*fd, F_DUPFD_CLOEXEC, 3);
+    if (moved < 0)
+        return -1;          /* *fd is still owned by the caller */
+    if (close(*fd) < 0) {
+        close(moved);
+        return -1;          /* *fd unchanged (still open, or EBADF gone) */
     }
-    return nfd;
+    *fd = moved;
+    return 0;
 }
 
 /* Sandbox + self-death setup happens in the forked child BEFORE exec.
@@ -4261,9 +4304,8 @@ static _Noreturn void ac_vklayer_exec_worker(int exe_fd, int sock_fd)
     /* Retained fds above 2 FIRST (the caller may have moved them too):
      * with a stdio slot closed at startup, socketpair()/open() can
      * recycle 0/1/2, and closing stdio must never close a retained fd. */
-    exe_fd = ac_vklayer_move_fd_above_2(exe_fd);
-    sock_fd = ac_vklayer_move_fd_above_2(sock_fd);
-    if (exe_fd < 0 || sock_fd < 0)
+    if (ac_vklayer_move_fd_above_2(&exe_fd) < 0 ||
+        ac_vklayer_move_fd_above_2(&sock_fd) < 0)
         ac_vklayer_worker_harden_fail();
 
     /* No inherited environment, stdio, blocked signals, or signal
@@ -4585,8 +4627,9 @@ static int ac_vklayer_output_valid(const struct ac_vklayer_wire_out *r,
     size_t i;
 
     if (r->version != AC_VKLAYER_WORKER_VERSION ||
-        r->kind != AC_VKLAYER_WORKER_KIND || r->reserved != 0U)
-        return 0;
+        r->kind != AC_VKLAYER_WORKER_KIND ||
+        (r->reserved & ~AC_VKLAYER_FLAG_DISABLE_ENV_UNTRUSTED) != 0U)
+        return 0;       /* only the untrusted-disable-key bit may be set */
     if (r->status < -1 || r->status > 1 || r->errno_ < 0)
         return 0;
     if (r->truncated != (truncated_in ? 1U : 0U) || r->truncated > 1U ||
@@ -4614,16 +4657,22 @@ static int ac_vklayer_output_valid(const struct ac_vklayer_wire_out *r,
         /* Empty name/library_path are content, not transport failure:
          * the legacy scan listed such a layer (as "(unnamed)"), so the
          * parent must accept a zero length here -- only errno_ rejects
-         * a match.  Length/terminator/UTF-8 checks already ran above. */
+         * a match.  Length/terminator/UTF-8 checks already ran above.
+         * The untrusted-disable-key flag is only meaningful on a match
+         * with a non-empty key: flag set with an empty key is a
+         * malformed reply, caught here rather than silently trusted. */
         if (r->errno_ != 0)
+            return 0;
+        if ((r->reserved & AC_VKLAYER_FLAG_DISABLE_ENV_UNTRUSTED) &&
+            !r->disable_env_len)
             return 0;
     } else if (r->status == 0) {
         if (r->errno_ != 0 || r->name_len || r->library_path_len ||
-            r->disable_env_len || r->disable_environment)
+            r->disable_env_len || r->disable_environment || r->reserved)
             return 0;
     } else if (r->status == -1) {
         if (r->errno_ == 0 || r->name_len || r->library_path_len ||
-            r->disable_env_len || r->disable_environment)
+            r->disable_env_len || r->disable_environment || r->reserved)
             return 0;       /* explicit worker error, fields remain empty */
     } else {
         return 0;
@@ -4664,10 +4713,10 @@ static int ac_vklayer_worker_scan(const char *json, size_t json_len,
     /* Retained fds above 2 before forking (a caller with closed stdio
      * recycles those slots in socketpair()/open()); the child also
      * re-checks in ac_vklayer_exec_worker(). */
-    socks[1] = ac_vklayer_move_fd_above_2(socks[1]);
-    exe_fd = ac_vklayer_move_fd_above_2(exe_fd);
-    if (socks[1] < 0 || exe_fd < 0)
-        goto out;
+    if (ac_vklayer_move_fd_above_2(&socks[1]) < 0 ||
+        ac_vklayer_move_fd_above_2(&exe_fd) < 0)
+        goto out;       /* out: closes every fd still >= 0, incl. any
+                         * descriptor a failed move left untouched */
 
     memset(&in, 0, sizeof(in));
     in.version = AC_VKLAYER_WORKER_VERSION;
@@ -4760,10 +4809,18 @@ static int ac_vklayer_worker_scan(const char *json, size_t json_len,
         layer->name[out.name_len] = '\0';
         memcpy(layer->library_path, out.library_path, out.library_path_len);
         layer->library_path[out.library_path_len] = '\0';
-        if (out.disable_env_len) {
+        if (out.disable_env_len &&
+            !(out.reserved & AC_VKLAYER_FLAG_DISABLE_ENV_UNTRUSTED)) {
             memcpy(layer->disable_env, out.disable_env, out.disable_env_len);
             layer->disable_env[out.disable_env_len] = '\0';
         }
+        /* Flagged key: sanitized or truncated, so its bytes are not the
+         * manifest's real disable_environment name.  layer->disable_env
+         * stays empty (the memset above), i.e. "not provably disabled":
+         * the layer is listed as active.  This deliberately differs
+         * from the monolithic path, which compares the raw bytes --
+         * conservative in the split direction only, because a miss is
+         * an evasion while a spurious listing is merely noise. */
         result = 1;
     }
 

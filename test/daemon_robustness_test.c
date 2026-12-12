@@ -142,6 +142,8 @@ static void test_vklayer_worker(void)
     CHECK(out.name_len == strlen(out.name) &&
           out.library_path_len == strlen(out.library_path) &&
           out.disable_env_len == strlen(out.disable_env), "worker lengths");
+    CHECK(!out.reserved,
+          "ordinary ASCII disable key is trusted (no untrusted flag)");
 
     memset(&out, 0, sizeof(out));
     ac_vklayer_worker_handle("{\"name\":\"x\"}", 12, 0, &out);
@@ -196,6 +198,59 @@ static void test_vklayer_worker(void)
               out.library_path[254] == '?' &&
               ac_vklayer_output_valid(&out, 0),
               "UTF-8 cut at the field limit sanitized at the boundary");
+
+        /* The disable key is lookup identity, not display text: a
+         * sanitized or truncated key must be flagged untrusted so the
+         * parent never looks it up (DISABLE_\xff -> DISABLE_? would
+         * otherwise suppress a layer the real loader leaves active),
+         * while the reply itself stays a valid listed match. */
+        {
+            static const char invalid_disable_json[] =
+                "{\"name\":\"VK_LAYER_x\",\"library_path\":\"/tmp/x.so\","
+                "\"disable_environment\":{\"DISABLE_\xff\":\"1\"}}";
+            static const char empty_disable_json[] =
+                "{\"name\":\"VK_LAYER_x\",\"library_path\":\"/tmp/x.so\","
+                "\"disable_environment\":{\"\":\"1\"}}";
+            char long_disable_json[512];
+            int long_len;
+
+            ac_vklayer_worker_handle(invalid_disable_json,
+                                     sizeof(invalid_disable_json) - 1,
+                                     0, &out);
+            CHECK(out.status == 1 &&
+                  strcmp(out.disable_env, "DISABLE_?") == 0 &&
+                  (out.reserved &
+                   AC_VKLAYER_FLAG_DISABLE_ENV_UNTRUSTED) &&
+                  ac_vklayer_output_valid(&out, 0),
+                  "invalid-byte disable key flagged untrusted, still a match");
+
+            long_len = snprintf(long_disable_json,
+                                sizeof(long_disable_json),
+                                "{\"name\":\"n\",\"library_path\":\"/tmp/x.so\","
+                                "\"disable_environment\":{\"");
+            memset(long_disable_json + long_len, 'A', 300);
+            long_len += 300;
+            long_len += snprintf(long_disable_json + long_len,
+                                 sizeof(long_disable_json) - (size_t)long_len,
+                                 "\":\"1\"}}");
+            ac_vklayer_worker_handle(long_disable_json, (size_t)long_len,
+                                     0, &out);
+            CHECK(out.status == 1 && out.disable_env_len == 255 &&
+                  (out.reserved &
+                   AC_VKLAYER_FLAG_DISABLE_ENV_UNTRUSTED) &&
+                  ac_vklayer_output_valid(&out, 0),
+                  "300-byte disable key truncated at cap-1 flagged untrusted");
+
+            ac_vklayer_worker_handle(empty_disable_json,
+                                     sizeof(empty_disable_json) - 1,
+                                     0, &out);
+            CHECK(out.status == 1 && !out.disable_env_len && !out.reserved &&
+                  ac_vklayer_output_valid(&out, 0),
+                  "empty disable key carries no untrusted flag");
+            out.reserved = AC_VKLAYER_FLAG_DISABLE_ENV_UNTRUSTED;
+            CHECK(!ac_vklayer_output_valid(&out, 0),
+                  "untrusted flag with an empty disable key rejected");
+        }
     }
 
     CHECK(ac_vklayer_utf8_valid("ASCII") && ac_vklayer_utf8_valid("\xC3\xA9") &&
@@ -218,8 +273,18 @@ static void test_vklayer_worker(void)
     out.name_len = sizeof(out.name);   /* out-of-range length */
     CHECK(!ac_vklayer_output_valid(&out, 0), "oversized worker length rejected");
     out.name_len = (uint32_t)strlen(out.name);
-    out.reserved = 1;
+    out.reserved = AC_VKLAYER_FLAG_DISABLE_ENV_UNTRUSTED;
+    CHECK(ac_vklayer_output_valid(&out, 0),
+          "untrusted flag on a match with a key accepted");
+    out.reserved = 2;   /* any reserved bit beyond bit 0 */
     CHECK(!ac_vklayer_output_valid(&out, 0), "malformed worker reply rejected");
+    out.reserved = 0;
+    out.status = 0;
+    out.name_len = out.library_path_len = out.disable_env_len = 0;
+    out.disable_environment = 0;
+    out.reserved = AC_VKLAYER_FLAG_DISABLE_ENV_UNTRUSTED;
+    CHECK(!ac_vklayer_output_valid(&out, 0),
+          "untrusted flag on a no-match reply rejected");
 
     memset(&out, 0, sizeof(out));
     out.version = AC_VKLAYER_WORKER_VERSION;
@@ -230,6 +295,74 @@ static void test_vklayer_worker(void)
     CHECK(ac_vklayer_output_valid(&out, 0), "explicit errno + status=-1 accepted");
     out.errno_ = 0;
     CHECK(!ac_vklayer_output_valid(&out, 0), "error reply requires errno");
+}
+
+/* ac_vklayer_move_fd_above_2(): on dup failure (tight RLIMIT_NOFILE)
+ * the caller's descriptor must survive untouched so cleanup can close
+ * it; on success the old descriptor is closed and *fd is updated.
+ * Runs in a forked child because it closes stdio and lowers limits. */
+static void test_move_fd_above_2(void)
+{
+    pid_t pid = fork();
+    int status = 0;
+
+    if (pid == 0) {
+        struct rlimit rl;
+        int fd, fd2, filler;
+
+        close(0);
+        close(1);
+        close(2);
+        fd = open("/dev/null", O_RDONLY | O_CLOEXEC);
+        if (fd < 0 || fd >= 3)
+            _exit(2);
+        if (ac_vklayer_move_fd_above_2(&fd) < 0 || fd < 3)
+            _exit(3);   /* success: moved above 2 */
+        if (fcntl(fd, F_GETFD) < 0)
+            _exit(4);   /* ...and still open */
+        close(fd);
+        /* Failure: limit allows fds 0..3, fd 3 is occupied, so moving
+         * a recycled stdio fd must fail EMFILE with *fd unchanged. */
+        fd = open("/dev/null", O_RDONLY | O_CLOEXEC);
+        if (fd < 0 || fd >= 3)
+            _exit(5);
+        fd2 = fd;
+        if (getrlimit(RLIMIT_NOFILE, &rl) < 0)
+            _exit(6);
+        rl.rlim_cur = 4;
+        if (setrlimit(RLIMIT_NOFILE, &rl) < 0)
+            _exit(6);
+        filler = open("/dev/null", O_RDONLY | O_CLOEXEC);
+        if (filler < 0)
+            _exit(7);
+        while (filler < 3) {    /* occupy every slot up to the limit */
+            int nf = open("/dev/null", O_RDONLY | O_CLOEXEC);
+
+            if (nf < 0)
+                _exit(7);
+            filler = nf;
+        }
+        if (ac_vklayer_move_fd_above_2(&fd) >= 0)
+            _exit(8);   /* must fail: no fd >= 3 available */
+        if (fd != fd2)
+            _exit(9);   /* *fd overwritten on failure: owner leaked it */
+        if (fcntl(fd, F_GETFD) < 0)
+            _exit(10);  /* original descriptor still open */
+        close(fd);      /* the cleanup the caller now gets to run */
+        _exit(0);
+    }
+    CHECK(pid > 0, "fork move-fd-above-2 test child");
+    if (pid <= 0)
+        return;
+    {
+        pid_t reaped;
+
+        while ((reaped = waitpid(pid, &status, 0)) < 0 && errno == EINTR)
+            ;
+        CHECK(reaped == pid && WIFEXITED(status) &&
+              WEXITSTATUS(status) == 0,
+              "move_fd_above_2: failure leaves *fd owned, success moves");
+    }
 }
 
 #ifdef __x86_64__
@@ -469,6 +602,7 @@ int main(int argc, char **argv)
 
     test_resolve_pid_home();
     test_vklayer_worker();
+    test_move_fd_above_2();
     test_vklayer_seccomp();
     test_privsep_mode();
     test_vklayer_reap_slots();
