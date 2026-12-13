@@ -75,13 +75,24 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
     ac_parse_environ_buf(buf, size, vars, nvars);
 
     /* Exercise the warning formatter's truncation/occurrence notes on
-     * whatever state the parse produced. */
+     * whatever state the parse produced, mirroring both production
+     * call sites: the VK-layer site passes incomplete=0 with
+     * AC_VK_WARN_TAIL, the LD-inject site passes a real incomplete
+     * flag with AC_LD_WARN_TAIL. pid/comm are synthetic (no target
+     * process exists here; both are %.*s-bounded inside the formatter
+     * and the output is discarded), which is the only necessarily
+     * non-production part -- q, incomplete, and tail are production
+     * values, so the reserve/cut arithmetic takes the same branches
+     * a live warning would. */
     {
         char line[AC_LOG_LINE_MAX];
 
-        for (i = 0; i < nvars; i++)
+        for (i = 0; i < nvars; i++) {
             ac_fmt_environ_warning(line, sizeof(line), 1, "fuzz",
-                                   &vars[i], 0, "");
+                                   &vars[i], 0, AC_VK_WARN_TAIL);
+            ac_fmt_environ_warning(line, sizeof(line), 1, "fuzz",
+                                   &vars[i], 1, AC_LD_WARN_TAIL);
+        }
     }
 
     free(buf);

@@ -945,8 +945,9 @@ make fuzz-manifest fuzz-environ fuzz-elf fuzz-elf-seed
 ```
 
 CI runs each harness for about 20 seconds per push (~1 minute total);
-`.github/workflows/fuzz.yml` runs each for 10 minutes nightly. See
-`test/fuzz/README.md` for seed corpora, budgets, and crash triage.
+`.github/workflows/fuzz.yml` runs each for 10 minutes nightly with the
+corpus persisted across runs via cache. See `test/fuzz/README.md` for
+seed corpora, budgets, and crash triage.
 
 ### KASAN + lockdep boot testing
 

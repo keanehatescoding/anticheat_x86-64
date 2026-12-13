@@ -175,8 +175,19 @@ jobs:
   # core. These harnesses (test/fuzz/) fuzz them with no privileges at
   # all; a sanitizer abort fails this job and uploads the crashing
   # input as an artifact. ~20 s per harness (about a minute total)
-  # here; .github/workflows/fuzz.yml runs each for 10 minutes nightly.
-  # Kept out of `make ci` (which stays gcc-only): libFuzzer needs clang.
+  # here; .github/workflows/fuzz.yml runs each for 10 minutes nightly
+  # with the corpus persisted across runs (per-push starts from the
+  # committed seeds). Kept out of `make ci` (which stays gcc-only):
+  # libFuzzer needs clang.
+  #
+  # This job ("parser fuzz harnesses (libFuzzer, ASan/UBSan)") is
+  # intentionally NOT a required status check: the protect-master
+  # ruleset requires only CodeRabbit, claude-review, "userspace build
+  # + mock suite", and "kernel module build (linux-6.12 headers)" --
+  # the other jobs that run here (privsep, KASAN seed, this one) are
+  # non-required signals. Do not add this job to the ruleset: a
+  # 20-second fuzz run is nondeterministic by nature, and a finding is
+  # triaged as a bug report (test/fuzz/README.md), not a merge gate.
   parser-fuzz:
     name: parser fuzz harnesses (libFuzzer, ASan/UBSan)
     runs-on: ubuntu-latest

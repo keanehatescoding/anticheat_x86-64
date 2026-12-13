@@ -10,7 +10,7 @@ isolation is meant to contain.
 
 | Harness | Parser under test | Production cap mirrored |
 |---|---|---|
-| `fuzz_manifest.c` | `json_extract_string()`, `json_extract_disable_env_ex()`, `ac_layer_from_manifest_monolithic()`, `ac_vklayer_worker_handle()` (incl. UTF-8 sanitization) | 64 KiB (`AC_MANIFEST_MAX_BYTES`) |
+| `fuzz_manifest.c` | `json_extract_string()`, `json_extract_disable_env_ex()`, `ac_layer_from_manifest_monolithic()`, `ac_vklayer_worker_handle()` (incl. UTF-8 sanitization) — plus property assertions: every honest worker reply passes the parent's strict validator (`ac_vklayer_output_valid`), worker and monolithic agree on match vs no-match, and the untrusted-disable-key flag is set exactly for substituted/unterminated/field-filling keys | 64 KiB (`AC_MANIFEST_MAX_BYTES`) |
 | `fuzz_environ.c` | `ac_parse_environ_buf()` (+ `ac_fmt_environ_warning()` notes) | 256 KiB (`AC_ENVIRON_BUF`) |
 | `fuzz_elf.c` | `elf_find_symbol_offset()`, `elf_vaddr_to_file_off()` | 1 MiB input; parser-internal caps apply as in prod |
 
@@ -52,11 +52,24 @@ there; thousands of generated units do not).
 ## CI budgets
 
 - Per-push (`.github/workflows/ci.yml`, `parser-fuzz` job): 20 s per
-  harness, about a minute of fuzzing total plus build time. A
-  sanitizer abort fails the job.
+  harness, about a minute of fuzzing total plus build time, starting
+  from the committed seeds. A sanitizer abort fails the job. This job
+  (`parser fuzz harnesses (libFuzzer, ASan/UBSan)`) is intentionally
+  **not** a required status check — the `protect-master` ruleset
+  requires only CodeRabbit, claude-review, `userspace build + mock
+  suite`, and `kernel module build (linux-6.12 headers)`; do not add
+  the fuzz job to the ruleset. A 20-second fuzz run is nondeterministic
+  by nature, and a finding is triaged as a bug report (below), not a
+  merge gate.
 - Nightly (`.github/workflows/fuzz.yml`): 600 s per harness, or a
-  `workflow_dispatch` input of your choosing. Crashing inputs are
-  uploaded as the `parser-fuzz-crashes` artifact on failure.
+  `workflow_dispatch` input of your choosing. Coverage accumulates
+  across runs: the evolved corpus (seeded from the committed corpora,
+  then layered with the cache) is persisted via `actions/cache`
+  (keyed by date + run id, restored from the most recent entry via
+  `restore-keys`) and uploaded as the `parser-fuzz-corpus` artifact
+  on success, so each night starts from everything previous nights
+  discovered. Crashing inputs are uploaded as the
+  `parser-fuzz-crashes` artifact on failure.
 
 ## Triaging a crash
 
@@ -65,9 +78,17 @@ there; thousands of generated units do not).
 2. Minimize: add `-minimize_crash=1 -runs=100000` and keep the
    minimized output.
 3. File an issue with the minimized input attached and the sanitizer
-   report. If it is a real parser bug, fix the parser, then commit the
+   report (or the violated property, for a `fuzz_manifest` assertion
+   abort). If it is a real parser bug, fix the parser, then commit the
    minimized input as a regression seed under the matching `corpus/`
    directory in the same PR.
+4. Promoting inputs: a minimized crash/regression input belongs in the
+   committed `corpus/<harness>/` seeds (descriptive filename, committed
+   with its fix so it runs as a regression test forever). Do not commit
+   the nightly evolved corpus wholesale — the cache and the nightly
+   `parser-fuzz-corpus` artifact carry it; promote individual units
+   only deliberately, e.g. a minimized reproducer or a unit covering a
+   path the seeds miss.
 4. A crash that only reproduces under a mis-set-up harness (e.g.
    environ input without the terminating NUL production guarantees)
    is a harness bug — fix the harness, not the parser.
