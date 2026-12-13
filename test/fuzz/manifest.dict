@@ -1,0 +1,15 @@
+# libFuzzer dictionary for fuzz_manifest: the structural tokens of a
+# Vulkan implicit-layer manifest. Mutating the JSON skeleton with
+# these whole reaches far deeper than byte-salad mutations.
+kw1="\"name\""
+kw2="\"library_path\""
+kw3="\"disable_environment\""
+kw4="\"layer\""
+kw5="\"file_format_version\""
+kw6="\"VK_LAYER_\""
+kw7="\"api_version\""
+kw8="{\""
+kw9="\": \""
+kw10="\\"
+kw11="\"1.0.0\""
+kw12="\"GLOBAL\""
