@@ -5542,12 +5542,19 @@ static int ac_vklayer_batch_recv(int sock, void *buf, size_t len,
                 continue;
             return -1;
         }
-        if (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) {
-            errno = EIO;
-            return -1;
-        }
-        if (!(pfd.revents & POLLIN))
+        /* A worker that has sent its final reply closes the socket
+         * and exits, so the last batch reply legitimately arrives
+         * with POLLIN|POLLHUP together.  Drain the queued packet
+         * first (exactly as the single-shot exchange does); only a
+         * hangup/error with nothing readable is a failure.  A recv
+         * that returns 0 (EOF, no packet) falls through to EIO. */
+        if (!(pfd.revents & POLLIN)) {
+            if (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) {
+                errno = EIO;
+                return -1;
+            }
             continue;
+        }
         n = recv(sock, buf, len, MSG_TRUNC | MSG_DONTWAIT);
         if (n == (ssize_t)len)
             return 0;
