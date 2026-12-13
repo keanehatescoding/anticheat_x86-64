@@ -293,6 +293,47 @@ vklayer-privsep-test: test/vklayer_privsep_test
 test/vklayer_privsep_test: test/vklayer_privsep_test.c src/anticheat_daemon.c src/sha256.c src/sha256.h src/anticheat.h src/ac_open.c src/ac_open.h
 	$(CC) $(CFLAGS) -o $@ test/vklayer_privsep_test.c src/sha256.c src/ac_open.c -ldl $(LDFLAGS)
 
+# Parser fuzz harnesses (#34 follow-up): libFuzzer + ASan + UBSan over the
+# three parsers that consume attacker-influenced bytes inside the
+# privileged core -- Vulkan manifest JSON extraction (monolithic and
+# worker paths), environ parsing, and ELF symbol lookup. A memory bug
+# here is a privileged-process compromise, which is exactly what #34's
+# worker isolation is meant to contain, so finding such bugs early also
+# informs which parser gets a worker next. Needs clang (libFuzzer and
+# -fsanitize=fuzzer are clang-only); NOT in `make ci`, which stays
+# gcc-only and unprivileged. CI runs each harness for ~20 s (about a
+# minute total, .github/workflows/ci.yml); the nightly fuzz.yml runs
+# each for much longer. See test/fuzz/README.md.
+FUZZ_CC ?= clang
+FUZZ_CFLAGS := -g -O1 -fsanitize=fuzzer,address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer
+
+fuzz-manifest: test/fuzz_manifest
+
+fuzz-environ: test/fuzz_environ
+
+fuzz-elf: test/fuzz_elf
+
+test/fuzz_manifest: test/fuzz/fuzz_manifest.c src/anticheat_daemon.c src/sha256.c src/sha256.h src/anticheat.h src/ac_open.c src/ac_open.h
+	@command -v $(FUZZ_CC) >/dev/null || { echo "fuzz targets need clang (libFuzzer): install clang or pass FUZZ_CC=<path>"; exit 1; }
+	$(FUZZ_CC) $(FUZZ_CFLAGS) -o $@ $< src/sha256.c src/ac_open.c -ldl
+
+test/fuzz_environ: test/fuzz/fuzz_environ.c src/anticheat_daemon.c src/sha256.c src/sha256.h src/anticheat.h src/ac_open.c src/ac_open.h
+	@command -v $(FUZZ_CC) >/dev/null || { echo "fuzz targets need clang (libFuzzer): install clang or pass FUZZ_CC=<path>"; exit 1; }
+	$(FUZZ_CC) $(FUZZ_CFLAGS) -o $@ $< src/sha256.c src/ac_open.c -ldl
+
+test/fuzz_elf: test/fuzz/fuzz_elf.c src/anticheat_daemon.c src/sha256.c src/sha256.h src/anticheat.h src/ac_open.c src/ac_open.h
+	@command -v $(FUZZ_CC) >/dev/null || { echo "fuzz targets need clang (libFuzzer): install clang or pass FUZZ_CC=<path>"; exit 1; }
+	$(FUZZ_CC) $(FUZZ_CFLAGS) -o $@ $< src/sha256.c src/ac_open.c -ldl
+
+# ELF seed corpus: a freshly compiled tiny shared library (valid ELF64
+# with the symbol names fuzz_elf looks up), generated into the build
+# tree so no binary blob is committed. libFuzzer mutates from there.
+fuzz-elf-seed: test/fuzz/corpus-build/elf/seed.so
+
+test/fuzz/corpus-build/elf/seed.so: test/fuzz/elf_seed.c
+	@mkdir -p $(dir $@)
+	$(CC) -O2 -fPIC -shared -o $@ $<
+
 # pagination/cap smoke test (Phase 5.4): mock returns n_vmas=5000, n_mods=1100,
 # n_events=70 when AC_MOCK_PAGINATION=1; pagination_test proves begin/get/end
 # truncation and AC_GET_EVENTS_MAX_BLOCK_MS clamping.
@@ -326,8 +367,8 @@ ci:
 
 clean:
 	@if [ -d $(KDIR) ]; then $(MAKE) -C $(KDIR) M=$(PWD) clean; fi
-	rm -f anticheat test/ac_open_regular_test test/ac_open_proc_regular_real test/libmock_anticheat.so test/priv_drop_test test/render_hook_test test/mount_ns_probe test/anon_exec_test test/thread_exit_migration_test test/thread_spawn_after_protect_test test/clone_vm_exec_test test/process_vm_test test/pagination_test test/ioctl_fuzz test/baseline_test test/ac_report_status_test test/ac_report_url_test test/daemon_robustness_test test/libwaitpid_eintr_fault.so test/vklayer_privsep_test
-	rm -rf test/lld
+	rm -f anticheat test/ac_open_regular_test test/ac_open_proc_regular_real test/libmock_anticheat.so test/priv_drop_test test/render_hook_test test/mount_ns_probe test/anon_exec_test test/thread_exit_migration_test test/thread_spawn_after_protect_test test/clone_vm_exec_test test/process_vm_test test/pagination_test test/ioctl_fuzz test/baseline_test test/ac_report_status_test test/ac_report_url_test test/daemon_robustness_test test/libwaitpid_eintr_fault.so test/vklayer_privsep_test test/fuzz_manifest test/fuzz_environ test/fuzz_elf
+	rm -rf test/lld test/fuzz/corpus-build
 
 install: all
 	install -D -m 0755 anticheat /usr/local/sbin/anticheat
@@ -356,4 +397,4 @@ install-deck: all
 uninstall-deck:
 	rm -rf $(DECK_PREFIX)
 
-.PHONY: all module daemon mock ac-open-regular-test real-test test-mock priv-drop-test render-hook-test lld-render-lib mount-ns-test thread-exit-migration-test thread-spawn-after-protect-test clone-vm-exec-test process-vm-test pagination-test ioctl-fuzz baseline-test ac-report-status-test ac-report-url-test daemon-robustness-test vklayer-privsep-test ci clean install uninstall install-deck uninstall-deck
+.PHONY: all module daemon mock ac-open-regular-test real-test test-mock priv-drop-test render-hook-test lld-render-lib mount-ns-test thread-exit-migration-test thread-spawn-after-protect-test clone-vm-exec-test process-vm-test pagination-test ioctl-fuzz baseline-test ac-report-status-test ac-report-url-test daemon-robustness-test vklayer-privsep-test fuzz-manifest fuzz-environ fuzz-elf fuzz-elf-seed ci clean install uninstall install-deck uninstall-deck

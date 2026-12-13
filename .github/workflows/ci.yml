@@ -169,6 +169,56 @@ jobs:
           make CFLAGS="-O2 -Wall -Wextra -Werror" test/vklayer_privsep_test
           sudo ./test/vklayer_privsep_test
 
+  # --- #34 follow-up: parser fuzz harnesses (libFuzzer + ASan/UBSan) ---
+  # The manifest JSON extractor, the ELF symbol parser, and the environ
+  # parser all consume attacker-influenced bytes inside the privileged
+  # core. These harnesses (test/fuzz/) fuzz them with no privileges at
+  # all; a sanitizer abort fails this job and uploads the crashing
+  # input as an artifact. ~20 s per harness (about a minute total)
+  # here; .github/workflows/fuzz.yml runs each for 10 minutes nightly.
+  # Kept out of `make ci` (which stays gcc-only): libFuzzer needs clang.
+  parser-fuzz:
+    name: parser fuzz harnesses (libFuzzer, ASan/UBSan)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      ASAN_OPTIONS: detect_leaks=1
+      UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - name: Build the parser fuzz harnesses and the ELF seed
+        run: make fuzz-manifest fuzz-environ fuzz-elf fuzz-elf-seed
+
+      - name: Fuzz manifest JSON extractors (20 s)
+        run: |
+          mkdir -p "$RUNNER_TEMP/fuzz-crashes"
+          ./test/fuzz_manifest test/fuzz/corpus/manifest \
+            -dict=test/fuzz/manifest.dict -max_total_time=20 \
+            -max_len=65536 -rss_limit_mb=1024 \
+            -artifact_prefix="$RUNNER_TEMP/fuzz-crashes/manifest-"
+
+      - name: Fuzz environ parser (20 s)
+        run: |
+          ./test/fuzz_environ test/fuzz/corpus/environ \
+            -dict=test/fuzz/environ.dict -max_total_time=20 \
+            -max_len=262144 -rss_limit_mb=1024 \
+            -artifact_prefix="$RUNNER_TEMP/fuzz-crashes/environ-"
+
+      - name: Fuzz ELF symbol parser (20 s)
+        run: |
+          ./test/fuzz_elf test/fuzz/corpus-build/elf \
+            -max_total_time=20 -max_len=1048576 -rss_limit_mb=1024 \
+            -artifact_prefix="$RUNNER_TEMP/fuzz-crashes/elf-"
+
+      - name: Upload crashing inputs on failure
+        if: ${{ failure() || cancelled() }}
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        with:
+          name: parser-fuzz-crashes
+          path: ${{ runner.temp }}/fuzz-crashes/
+          if-no-files-found: ignore
+
   # --- kernel module: compile smoke test against a pinned modern tree ---
   # The module targets kernels >= 6.12 (uses sized_strscpy, the _noprof
   # allocators, for_class_mod_mem_type, maple-tree VMA iteration).  CI

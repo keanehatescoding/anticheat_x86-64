@@ -39,3 +39,9 @@ server/stress-failure-artifacts/
 # new test binaries (#96)
 test/ac_open_regular_test
 test/ac_open_proc_regular_real
+
+# parser fuzz harnesses + generated ELF seed corpus (#34 follow-up)
+test/fuzz_manifest
+test/fuzz_environ
+test/fuzz_elf
+test/fuzz/corpus-build/

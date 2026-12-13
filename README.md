@@ -930,6 +930,24 @@ different things:**
   `IOCTL_FUZZ_SAFE_POINTERS_ONLY` — is also automated nightly under KASAN
   and lockdep instrumentation; see "KASAN + lockdep boot testing" below.
 
+### parser fuzzing
+
+Separate from the ioctl harness above, `test/fuzz/` holds libFuzzer
+harnesses (ASan + UBSan, no privileges needed) for the three parsers
+that consume attacker-influenced bytes in the privileged daemon core:
+the Vulkan manifest JSON extractors (both the monolithic and the #34
+worker paths), the environ parser, and the ELF symbol parser. Needs
+clang:
+
+```sh
+make fuzz-manifest fuzz-environ fuzz-elf fuzz-elf-seed
+./test/fuzz_manifest test/fuzz/corpus/manifest -dict=test/fuzz/manifest.dict -max_total_time=60 -max_len=65536
+```
+
+CI runs each harness for about 20 seconds per push (~1 minute total);
+`.github/workflows/fuzz.yml` runs each for 10 minutes nightly. See
+`test/fuzz/README.md` for seed corpora, budgets, and crash triage.
+
 ### KASAN + lockdep boot testing
 
 `.github/workflows/kasan-boot.yml` runs `scripts/kasan_boot_test.sh`
