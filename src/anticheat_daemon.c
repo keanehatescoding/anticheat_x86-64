@@ -4173,7 +4173,14 @@ static int ac_privsep_policy_step(struct ac_privsep_policy_state *pol,
  * process, so the daemon publishes mode + count to a small file on
  * every change and status reads it back.  No kernel state involved.
  * The path is a variable only so tests (which include this file) can
- * point it at a temporary file. */
+ * point it at a temporary file.
+ *
+ * Settled hardening (#144): the file lives in a directory owned by
+ * the publishing euid (root, for the daemon: /run/anticheat must be
+ * root-owned, never a symlink), is created mode 0644 regardless of
+ * umask, and is installed by rename from a same-directory temporary.
+ * status reads it with O_NOFOLLOW (below), so a planted symlink can
+ * neither redirect the daemon's write nor status's read. */
 static const char *g_privsep_state_path = "/run/anticheat/privsep.state";
 
 static int ac_privsep_state_publish(const char *mode_name,
@@ -4188,9 +4195,25 @@ static int ac_privsep_state_publish(const char *mode_name,
     snprintf(dir_path, sizeof(dir_path), "%s", g_privsep_state_path);
     slash = strrchr(dir_path, '/');
     if (slash && slash != dir_path) {
+        struct stat st;
+
         *slash = '\0';
         if (mkdir(dir_path, 0755) < 0 && errno != EEXIST)
             return -1;
+        if (lstat(dir_path, &st) < 0)
+            return -1;
+        if (S_ISLNK(st.st_mode)) {
+            errno = ELOOP;
+            return -1;
+        }
+        if (!S_ISDIR(st.st_mode)) {
+            errno = ENOTDIR;
+            return -1;
+        }
+        if (st.st_uid != geteuid()) {
+            errno = EPERM;
+            return -1;
+        }
     }
     if (snprintf(tmp_path, sizeof(tmp_path), "%s.tmp%ld",
                  g_privsep_state_path, (long)pid) >=
@@ -4198,9 +4221,17 @@ static int ac_privsep_state_publish(const char *mode_name,
         errno = ENAMETOOLONG;
         return -1;
     }
-    fd = open(tmp_path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    fd = open(tmp_path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC |
+              O_NOFOLLOW, 0644);
     if (fd < 0)
         return -1;
+    if (fchmod(fd, 0644) < 0) {
+        saved = errno;
+        close(fd);
+        unlink(tmp_path);
+        errno = saved;
+        return -1;
+    }
     {
         char buf[256];
         int len = snprintf(buf, sizeof(buf),
@@ -4241,17 +4272,30 @@ static int ac_privsep_state_publish(const char *mode_name,
 }
 
 /* Parse the published state file.  Returns 0 on success (any output
- * may be NULL), -1 when the file is absent or malformed. */
+ * may be NULL), -1 when the file is absent or malformed.  Opened
+ * O_NOFOLLOW and required to be a regular file: a symlinked state
+ * path is refused, never followed (settled #144 hardening). */
 static int ac_privsep_state_read(char *mode_buf, size_t mode_bufsz,
                                  int *consecutive_out, int *fallback_out,
                                  pid_t *pid_out)
 {
-    FILE *f = fopen(g_privsep_state_path, "r");
+    struct stat st;
+    FILE *f;
     char line[256];
     int seen_mode = 0;
+    int fd = open(g_privsep_state_path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
 
-    if (!f)
+    if (fd < 0)
         return -1;
+    if (fstat(fd, &st) < 0 || !S_ISREG(st.st_mode)) {
+        close(fd);
+        return -1;
+    }
+    f = fdopen(fd, "r");
+    if (!f) {
+        close(fd);
+        return -1;
+    }
     while (fgets(line, sizeof(line), f)) {
         if (strncmp(line, "mode=", 5) == 0) {
             size_t n = strlen(line + 5);
@@ -6458,6 +6502,10 @@ static void ac_periodic_implicit_pass(const struct ac_prot_list *pl)
                "skipped (manifest enumeration: %s)", strerror(errno));
         goto out;
     }
+    /* Flood findings are ordinary periodic findings: same
+     * LOG_WARNING channel as the unknown-layer and excess findings
+     * below (logmsg prints LOG_WARNING unconditionally, verbose or
+     * not) -- never a debug-only note. */
     for (i = 0; i < nspec; i++) {
         total_present += infos[i].total_json;
         if (infos[i].flood)
@@ -6469,7 +6517,7 @@ static void ac_periodic_implicit_pass(const struct ac_prot_list *pl)
     if (total_present > nmanifests)
         logmsg(LOG_WARNING, "periodic implicit-layer check: %u manifests "
                "present but only %u examined this pass (bound reached); "
-               "remainder carried by the flood findings above",
+               "the remainder was not examined this pass",
                total_present, nmanifests);
 
     want_split = ac_privsep_use_worker();

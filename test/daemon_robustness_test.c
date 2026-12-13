@@ -742,16 +742,27 @@ static void test_privsep_policy(void)
           "required policy: never falls back");
 
     {
-        char state_path[128];
+        /* The publish directory must be owned by the publishing euid
+         * (root-owned /run/anticheat for the daemon), so the test
+         * publishes into its own freshly created directory. */
+        char state_dir[] = "/tmp/ac_privsep_state_test_XXXXXX";
+        char state_path[256];
+        char link_path[256];
         char mode[64];
         int consec = -1, fallback = -1;
         pid_t pid_seen = -1;
+        struct stat st;
 
-        snprintf(state_path, sizeof(state_path),
-                 "/tmp/ac_privsep_state_test_%ld.state", (long)getpid());
+        CHECK(mkdtemp(state_dir) != NULL, "state file test temp dir");
+        snprintf(state_path, sizeof(state_path), "%s/privsep.state",
+                 state_dir);
+        snprintf(link_path, sizeof(link_path), "%s/link.state",
+                 state_dir);
         g_privsep_state_path = state_path;
-        CHECK(ac_privsep_state_publish("split", 2, 0, getpid()) == 0,
-              "state file publish succeeds");
+        CHECK(ac_privsep_state_publish("split", 2, 0, getpid()) == 0 &&
+              stat(state_path, &st) == 0 &&
+              (st.st_mode & 0777) == 0644,
+              "state file publish succeeds with mode 0644");
         CHECK(ac_privsep_state_read(mode, sizeof(mode), &consec,
                                     &fallback, &pid_seen) == 0 &&
               strcmp(mode, "split") == 0 && consec == 2 &&
@@ -762,7 +773,16 @@ static void test_privsep_policy(void)
                                     &fallback, &pid_seen) == 0 &&
               consec == 3 && fallback == 1,
               "state file publish on fallback transition");
+        /* status must not follow a symlinked state path. */
+        CHECK(symlink(state_path, link_path) == 0,
+              "state file symlink fixture");
+        g_privsep_state_path = link_path;
+        CHECK(ac_privsep_state_read(mode, sizeof(mode), &consec,
+                                    &fallback, &pid_seen) < 0,
+              "state file read refuses a symlink (O_NOFOLLOW)");
+        unlink(link_path);
         unlink(state_path);
+        rmdir(state_dir);
         g_privsep_state_path = "/run/anticheat/privsep.state";
     }
 
