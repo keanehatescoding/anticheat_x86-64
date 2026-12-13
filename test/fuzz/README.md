@@ -77,18 +77,26 @@ there; thousands of generated units do not).
    (libFuzzer prints the exact command; ASan/UBSan abort with a stack).
 2. Minimize: add `-minimize_crash=1 -runs=100000` and keep the
    minimized output.
-3. File an issue with the minimized input attached and the sanitizer
-   report (or the violated property, for a `fuzz_manifest` assertion
-   abort). If it is a real parser bug, fix the parser, then commit the
-   minimized input as a regression seed under the matching `corpus/`
-   directory in the same PR.
+3. Report it privately if it is a parser bug: a memory-safety bug (or
+   a violated `fuzz_manifest` property) in code that parses
+   untrusted input in the daemon is a security vulnerability under
+   `SECURITY.md` — use its private vulnerability reporting with the
+   minimized input attached and the sanitizer report / violated
+   property, and do not file a public issue with the reproducer.
+   Public issues are for non-security failures (harness bugs, build
+   breakage). If it is a real parser bug, fix the parser, then commit
+   the minimized input as a regression seed under the matching
+   `corpus/` directory in the same PR.
 4. Promoting inputs: a minimized crash/regression input belongs in the
    committed `corpus/<harness>/` seeds (descriptive filename, committed
-   with its fix so it runs as a regression test forever). Do not commit
-   the nightly evolved corpus wholesale — the cache and the nightly
-   `parser-fuzz-corpus` artifact carry it; promote individual units
-   only deliberately, e.g. a minimized reproducer or a unit covering a
-   path the seeds miss.
-4. A crash that only reproduces under a mis-set-up harness (e.g.
+   with its fix so it runs as a regression test forever). For ELF that
+   means a binary `*.so` under `corpus/elf/` — `make fuzz-elf-seed`
+   copies those into the generated corpus per-push CI fuzzes, and the
+   nightly preparation copies them into the live corpus (see
+   `corpus/elf/README.md`). Do not commit the nightly evolved corpus
+   wholesale — the cache and the nightly `parser-fuzz-corpus`
+   artifact carry it; promote individual units only deliberately,
+   e.g. a minimized reproducer or a unit covering a path the seeds miss.
+5. A crash that only reproduces under a mis-set-up harness (e.g.
    environ input without the terminating NUL production guarantees)
    is a harness bug — fix the harness, not the parser.

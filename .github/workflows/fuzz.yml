@@ -46,19 +46,12 @@ jobs:
         id: corpusdate
         run: echo "today=$(date -u +%F)" >> "$GITHUB_OUTPUT"
 
-      - name: Prepare the live corpus directories from the committed seeds
-        run: |
-          mkdir -p test/fuzz/corpus-build/live/manifest \
-                   test/fuzz/corpus-build/live/environ \
-                   test/fuzz/corpus-build/live/elf
-          cp -r test/fuzz/corpus/manifest/. test/fuzz/corpus-build/live/manifest/
-          cp -r test/fuzz/corpus/environ/. test/fuzz/corpus-build/live/environ/
-          cp test/fuzz/corpus-build/elf/seed.so test/fuzz/corpus-build/live/elf/
-
       # Restore the corpus previous nights evolved (most recent entry
-      # wins via restore-keys), layered over the committed seeds above
-      # so seed coverage is never lost. The save step below writes a
-      # new entry keyed by date + run id, so saves never collide with
+      # wins via restore-keys) FIRST, then layer the committed seeds
+      # over it below: fresh seeds must replace stale same-named cached
+      # copies (including the generated ELF seed.so), while cache-only
+      # evolved units (hash-named) remain. The save step below writes
+      # a new entry keyed by date + run id, so saves never collide with
       # an existing key; GitHub evicts old entries LRU-side.
       - name: Restore the evolved fuzz corpus cache
         uses: actions/cache/restore@v4
@@ -67,6 +60,15 @@ jobs:
           key: parser-fuzz-corpus-${{ steps.corpusdate.outputs.today }}-${{ github.run_id }}
           restore-keys: |
             parser-fuzz-corpus-
+
+      - name: Prepare the live corpus directories from the committed seeds
+        run: |
+          mkdir -p test/fuzz/corpus-build/live/manifest \
+                   test/fuzz/corpus-build/live/environ \
+                   test/fuzz/corpus-build/live/elf
+          cp -r test/fuzz/corpus/manifest/. test/fuzz/corpus-build/live/manifest/
+          cp -r test/fuzz/corpus/environ/. test/fuzz/corpus-build/live/environ/
+          cp -r test/fuzz/corpus-build/elf/. test/fuzz/corpus-build/live/elf/
 
       - name: Fuzz manifest JSON extractors
         run: |
