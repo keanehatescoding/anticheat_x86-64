@@ -114,6 +114,9 @@ static void ac_report(const char *event_type, const char *detail);
 #define AC_PRIVSEP_MODE_UNAVAILABLE_REQUIRED 4 /* probe failed, fallback forbidden */
 static int ac_privsep_probe(void);
 static int ac_privsep_use_worker(void);
+static int ac_privsep_state_read(char *mode_buf, size_t mode_bufsz,
+                                 int *consecutive_out, int *fallback_out,
+                                 pid_t *pid_out);
 static const char *ac_privsep_mode_str(void);
 static void ac_privsep_reset_for_test(void);
 
@@ -322,16 +325,36 @@ static int cmd_status(void)
     printf("  locked            : %u\n", st.locked);
     printf("  syscall hooks     : %u (last check)\n", st.syscall_hook_count);
     {
-        int privsep_mode = ac_privsep_probe();
+        char daemon_mode[64];
+        int daemon_consec = 0, daemon_fallback = 0;
+        pid_t daemon_pid = -1;
 
-        printf("  privsep (vulkan json): %s%s\n",
-               ac_privsep_mode_str(),
-               privsep_mode == AC_PRIVSEP_MODE_UNAVAILABLE ?
-                   " (unavailable; monolithic fallback)" :
-               privsep_mode == AC_PRIVSEP_MODE_UNAVAILABLE_REQUIRED ?
-                   " (unavailable; AC_PRIVSEP=required, per-call failures inconclusive)" :
-               privsep_mode == AC_PRIVSEP_MODE_MONOLITHIC ?
-                   " (off via AC_VKLAYER_SPLIT/AC_PRIVSEP)" : "");
+        /* Prefer the running daemon's published state (mode +
+         * consecutive worker-failure count + fallback flag): this
+         * status process probe alone cannot see daemon-resident
+         * degradation.  A state file whose daemon pid is gone is
+         * stale and ignored in favour of the fresh probe below. */
+        if (ac_privsep_state_read(daemon_mode, sizeof(daemon_mode),
+                                  &daemon_consec, &daemon_fallback,
+                                  &daemon_pid) == 0 &&
+            daemon_pid > 0 &&
+            (kill(daemon_pid, 0) == 0 || errno == EPERM)) {
+            printf("  privsep (vulkan json): %s (daemon pid %ld, "
+                   "consecutive worker failures %d%s)\n",
+                   daemon_mode, (long)daemon_pid, daemon_consec,
+                   daemon_fallback ? ", monolithic fallback active" : "");
+        } else {
+            int privsep_mode = ac_privsep_probe();
+
+            printf("  privsep (vulkan json): %s%s\n",
+                   ac_privsep_mode_str(),
+                   privsep_mode == AC_PRIVSEP_MODE_UNAVAILABLE ?
+                       " (unavailable; monolithic fallback)" :
+                   privsep_mode == AC_PRIVSEP_MODE_UNAVAILABLE_REQUIRED ?
+                       " (unavailable; AC_PRIVSEP=required, per-call failures inconclusive)" :
+                   privsep_mode == AC_PRIVSEP_MODE_MONOLITHIC ?
+                       " (off via AC_VKLAYER_SPLIT/AC_PRIVSEP)" : "");
+        }
     }
     ac_close();
     return 0;
@@ -3650,10 +3673,18 @@ static int ac_vk_layer_check_interval(void)
 #define AC_MANIFEST_STR_LEN 256
 #define AC_MAX_IMPLICIT_LAYERS 64
 
+/* Parent-side trust flags for one parsed layer.  A name whose bytes
+ * were substituted by worker sanitization, or that filled its whole
+ * field (and may therefore have been truncated), is display-only: it
+ * must never match the known-layer allowlist, however benign its
+ * visible prefix looks.  Mirrors the disable-key rule below. */
+#define AC_LAYER_NAME_UNTRUSTED 0x1U
+
 struct ac_implicit_layer {
     char name[AC_MANIFEST_STR_LEN];
     char library_path[AC_MANIFEST_STR_LEN];
     char disable_env[AC_MANIFEST_STR_LEN];   /* empty if manifest has none */
+    uint32_t flags;
 };
 
 /* Known-legitimate implicit overlay/compat/vendor layer name prefixes.
@@ -3686,6 +3717,15 @@ static int ac_layer_name_known(const char *name)
                     strlen(AC_KNOWN_LAYER_PREFIXES[i])) == 0)
             return 1;
     return 0;
+}
+
+/* Allowlist membership for a parsed layer, with trust enforced: an
+ * untrusted (sanitized or possibly truncated) name never counts as
+ * known, even when its displayed prefix matches a known entry. */
+static int ac_layer_counts_known(const struct ac_implicit_layer *layer)
+{
+    return !(layer->flags & AC_LAYER_NAME_UNTRUSTED) &&
+           ac_layer_name_known(layer->name);
 }
 
 /* Finds "key" as a JSON object key (a targeted extractor for the small,
@@ -3809,6 +3849,8 @@ static int json_extract_disable_env(const char *json, size_t json_len,
     return json_extract_disable_env_ex(json, json_len, out, outsz, NULL);
 }
 
+static size_t ac_vklayer_utf8_seq_len(const unsigned char *s);
+
 /* Monolithic layer extraction from one manifest buffer, shared by the
  * directory scan and the tests.  Both paths agree on the
  * untrusted-key rule: a disable key whose closing quote was never
@@ -3835,6 +3877,51 @@ static int ac_layer_from_manifest_monolithic(const char *json,
                                     &saw_closing_quote) &&
         !saw_closing_quote)
         layer->disable_env[0] = '\0';   /* unterminated: never look up */
+    if (layer->disable_env[0]) {
+        /* Same never-suppress rule as the split path, applied to the
+         * raw bytes here: a field-filling key may be truncated and
+         * an invalid-UTF-8 key is not the loader's real variable
+         * name, so neither may hide this layer. */
+        size_t dl = strlen(layer->disable_env);
+        size_t k = 0;
+        int bad = (dl == sizeof(layer->disable_env) - 1);
+
+        while (!bad && k < dl) {
+            size_t n = ac_vklayer_utf8_seq_len(
+                (const unsigned char *)layer->disable_env + k);
+
+            if (n == 0 || k + n > dl) {
+                bad = 1;
+                break;
+            }
+            k += n;
+        }
+        if (bad)
+            layer->disable_env[0] = '\0';
+    }
+    {
+        /* Name trust on this path: a field-filling name may have been
+         * truncated, and an invalid UTF-8 sequence means the raw
+         * bytes are not the name a strict reader sees.  Either way
+         * the name is display-only here and must not match the
+         * allowlist (ac_layer_counts_known). */
+        size_t nl = strlen(layer->name);
+        size_t k = 0;
+        int bad = (nl == sizeof(layer->name) - 1);
+
+        while (!bad && k < nl) {
+            size_t n = ac_vklayer_utf8_seq_len(
+                (const unsigned char *)layer->name + k);
+
+            if (n == 0 || k + n > nl) {
+                bad = 1;
+                break;
+            }
+            k += n;
+        }
+        if (bad)
+            layer->flags |= AC_LAYER_NAME_UNTRUSTED;
+    }
     return 1;
 }
 
@@ -3913,8 +4000,70 @@ static int ac_resolve_pid_home(int pid, char *home, size_t homesz)
 #define AC_VKLAYER_WORKER_KIND 0x564b4a31U /* "VKJ1" */
 /* reserved bit 0 (wire_out): the disable_environment key was sanitized
  * or truncated, so it is display-only and must never feed the parent's
- * environment lookup -- only this bit is ever valid in `reserved`. */
+ * environment lookup.  Bit 1: the layer name was substituted or may
+ * have been truncated (field-filling), so it must never match the
+ * known-layer allowlist.  Only these bits are ever valid in
+ * `reserved`. */
 #define AC_VKLAYER_FLAG_DISABLE_ENV_UNTRUSTED 0x1U
+#define AC_VKLAYER_FLAG_NAME_UNTRUSTED 0x2U
+#define AC_VKLAYER_FLAGS_MASK \
+    (AC_VKLAYER_FLAG_DISABLE_ENV_UNTRUSTED | AC_VKLAYER_FLAG_NAME_UNTRUSTED)
+/* Batch protocol (version 2), used by the periodic pass: one spawn
+ * serves up to AC_VKLAYER_BATCH_MAX_ITEMS manifests.  The parent
+ * sends one header packet, then one packet per manifest in a fixed
+ * order, and the worker replies with one fixed record per manifest
+ * in the same order.  Each item packet stays within the single-shot
+ * per-manifest wire size; the batch deadline is a quarter-second
+ * base plus five milliseconds per manifest. */
+#define AC_VKLAYER_BATCH_VERSION 2U
+#define AC_VKLAYER_BATCH_KIND_HDR 0x564b4a48U  /* "VKJH" */
+#define AC_VKLAYER_BATCH_KIND_ITEM 0x564b4a49U /* "VKJI" */
+#define AC_VKLAYER_BATCH_KIND_OUT 0x564b4a4fU  /* "VKJO" */
+#define AC_VKLAYER_BATCH_MAX_ITEMS 64U
+#define AC_VKLAYER_BATCH_DEADLINE_BASE_MS 250U
+#define AC_VKLAYER_BATCH_DEADLINE_PER_ITEM_MS 5U
+
+struct ac_vklayer_batch_hdr {
+    uint32_t version;
+    uint32_t kind;
+    uint32_t count;
+    uint32_t total_bytes;
+    uint32_t deadline_ms;
+    uint32_t reserved;
+};
+
+struct ac_vklayer_batch_in {
+    uint32_t version;
+    uint32_t kind;
+    uint32_t index;
+    uint32_t len;
+    uint32_t truncated;
+    uint32_t reserved;
+    char json[AC_MANIFEST_MAX_BYTES];
+};
+
+struct ac_vklayer_batch_out {
+    uint32_t version;
+    uint32_t kind;
+    uint32_t index;
+    int32_t status;             /* 1 match, 0 no match, -1 worker error */
+    int32_t errno_;
+    uint32_t truncated;
+    uint32_t disable_environment;
+    uint32_t flags;             /* AC_VKLAYER_FLAG_* bits */
+    uint32_t name_len;
+    uint32_t library_path_len;
+    uint32_t disable_env_len;
+    char name[AC_MANIFEST_STR_LEN];
+    char library_path[AC_MANIFEST_STR_LEN];
+    char disable_env[AC_MANIFEST_STR_LEN];
+};
+
+static uint32_t ac_vklayer_batch_deadline_ms(unsigned int count)
+{
+    return AC_VKLAYER_BATCH_DEADLINE_BASE_MS +
+           AC_VKLAYER_BATCH_DEADLINE_PER_ITEM_MS * count;
+}
 /* 65534 is the conventional nobody/nogroup id, SHARED with every other
  * nobody process -- it is not a unique dedicated identity, and isolation
  * must not be read as coming from the uid.  It comes from zero
@@ -3980,6 +4129,153 @@ static pid_t g_vklayer_stale_pids[AC_VKLAYER_MAX_STALE];
  * inconclusive, exactly as designed. */
 static int g_privsep_mode = AC_PRIVSEP_MODE_UNPROBED;
 static int g_privsep_probe_errno;
+
+/* Periodic-pass failure policy (#144): a global count of consecutive
+ * passes in which split mode was selected and the worker failed.
+ * Three in a row switches the periodic check to monolithic parsing
+ * (auto mode only; required mode never falls back), while the worker
+ * is still attempted once per batch and the first fully successful
+ * pass restores split mode.  Factored as a small state machine so
+ * the mock suite can drive it with injected results. */
+#define AC_PRIVSEP_FALLBACK_AFTER_FAILURES 3
+#define AC_PRIVSEP_POLICY_SPLIT 0
+#define AC_PRIVSEP_POLICY_INCONCLUSIVE 1
+#define AC_PRIVSEP_POLICY_FALLBACK 2
+
+struct ac_privsep_policy_state {
+    int consecutive_failures;
+    int fallback_active;
+};
+
+static struct ac_privsep_policy_state g_privsep_policy;
+
+static int ac_privsep_policy_step(struct ac_privsep_policy_state *pol,
+                                  int required, int worker_failed)
+{
+    if (!worker_failed) {
+        pol->consecutive_failures = 0;
+        pol->fallback_active = 0;
+        return AC_PRIVSEP_POLICY_SPLIT;
+    }
+    pol->consecutive_failures++;
+    if (required)
+        return AC_PRIVSEP_POLICY_INCONCLUSIVE;
+    if (pol->fallback_active ||
+        pol->consecutive_failures >= AC_PRIVSEP_FALLBACK_AFTER_FAILURES) {
+        pol->fallback_active = 1;
+        return AC_PRIVSEP_POLICY_FALLBACK;
+    }
+    return AC_PRIVSEP_POLICY_INCONCLUSIVE;
+}
+
+/* Operator-visible daemon state: the consecutive-failure counter is
+ * daemon-resident, and the standalone status command runs in its own
+ * process, so the daemon publishes mode + count to a small file on
+ * every change and status reads it back.  No kernel state involved.
+ * The path is a variable only so tests (which include this file) can
+ * point it at a temporary file. */
+static const char *g_privsep_state_path = "/run/anticheat/privsep.state";
+
+static int ac_privsep_state_publish(const char *mode_name,
+                                    int consecutive_failures,
+                                    int fallback_active, pid_t pid)
+{
+    char tmp_path[PATH_MAX];
+    char dir_path[PATH_MAX];
+    char *slash;
+    int fd, saved;
+
+    snprintf(dir_path, sizeof(dir_path), "%s", g_privsep_state_path);
+    slash = strrchr(dir_path, '/');
+    if (slash && slash != dir_path) {
+        *slash = '\0';
+        if (mkdir(dir_path, 0755) < 0 && errno != EEXIST)
+            return -1;
+    }
+    if (snprintf(tmp_path, sizeof(tmp_path), "%s.tmp%ld",
+                 g_privsep_state_path, (long)pid) >=
+        (int)sizeof(tmp_path)) {
+        errno = ENAMETOOLONG;
+        return -1;
+    }
+    fd = open(tmp_path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    if (fd < 0)
+        return -1;
+    {
+        char buf[256];
+        int len = snprintf(buf, sizeof(buf),
+                           "mode=%s\nconsecutive_failures=%d\n"
+                           "fallback=%d\npid=%ld\n",
+                           mode_name, consecutive_failures,
+                           fallback_active, (long)pid);
+        ssize_t written = 0;
+
+        while (len > 0 && written < len) {
+            ssize_t n = write(fd, buf + written, (size_t)(len - written));
+
+            if (n < 0) {
+                if (errno == EINTR)
+                    continue;
+                saved = errno;
+                close(fd);
+                unlink(tmp_path);
+                errno = saved;
+                return -1;
+            }
+            written += n;
+        }
+        if (close(fd) < 0) {
+            saved = errno;
+            unlink(tmp_path);
+            errno = saved;
+            return -1;
+        }
+    }
+    if (rename(tmp_path, g_privsep_state_path) < 0) {
+        saved = errno;
+        unlink(tmp_path);
+        errno = saved;
+        return -1;
+    }
+    return 0;
+}
+
+/* Parse the published state file.  Returns 0 on success (any output
+ * may be NULL), -1 when the file is absent or malformed. */
+static int ac_privsep_state_read(char *mode_buf, size_t mode_bufsz,
+                                 int *consecutive_out, int *fallback_out,
+                                 pid_t *pid_out)
+{
+    FILE *f = fopen(g_privsep_state_path, "r");
+    char line[256];
+    int seen_mode = 0;
+
+    if (!f)
+        return -1;
+    while (fgets(line, sizeof(line), f)) {
+        if (strncmp(line, "mode=", 5) == 0) {
+            size_t n = strlen(line + 5);
+
+            while (n > 0 && (line[5 + n - 1] == '\n' ||
+                             line[5 + n - 1] == '\r'))
+                line[5 + --n] = '\0';
+            if (mode_buf && mode_bufsz > 0)
+                snprintf(mode_buf, mode_bufsz, "%s", line + 5);
+            seen_mode = 1;
+        } else if (strncmp(line, "consecutive_failures=", 21) == 0) {
+            if (consecutive_out)
+                *consecutive_out = atoi(line + 21);
+        } else if (strncmp(line, "fallback=", 9) == 0) {
+            if (fallback_out)
+                *fallback_out = atoi(line + 9);
+        } else if (strncmp(line, "pid=", 4) == 0) {
+            if (pid_out)
+                *pid_out = (pid_t)atol(line + 4);
+        }
+    }
+    fclose(f);
+    return seen_mode ? 0 : -1;
+}
 
 static int ac_privsep_required(void)
 {
@@ -4172,11 +4468,11 @@ static void ac_vklayer_worker_handle(const char *json, size_t json_len,
                 out->reserved |= AC_VKLAYER_FLAG_DISABLE_ENV_UNTRUSTED;
         }
         {
-            int ignored_changed = 0, disable_changed = 0;
+            int name_changed = 0, ignored_changed = 0, disable_changed = 0;
 
             out->name_len = ac_vklayer_sanitize_field(out->name,
                                                       sizeof(out->name),
-                                                      &ignored_changed);
+                                                      &name_changed);
             out->library_path_len =
                 ac_vklayer_sanitize_field(out->library_path,
                                           sizeof(out->library_path),
@@ -4197,6 +4493,14 @@ static void ac_vklayer_worker_handle(const char *json, size_t json_len,
                 (disable_changed ||
                  out->disable_env_len == sizeof(out->disable_env) - 1))
                 out->reserved |= AC_VKLAYER_FLAG_DISABLE_ENV_UNTRUSTED;
+            /* The name feeds the parent's allowlist comparison, so it
+             * is lookup identity too: substituted or possibly
+             * truncated (field-filling) names are flagged so the
+             * parent never counts them as known layers. */
+            if (out->name_len &&
+                (name_changed ||
+                 out->name_len == sizeof(out->name) - 1))
+                out->reserved |= AC_VKLAYER_FLAG_NAME_UNTRUSTED;
         }
         out->status = 1;
     } else {
@@ -4674,6 +4978,80 @@ static int ac_vklayer_worker_main(int sock_fd)
     /* MSG_TRUNC reports the true packet length: an oversized packet is
      * rejected by the exact-length check below, never silently cut. */
     nread = recv(sock_fd, &in, sizeof(in), MSG_TRUNC);
+    if (nread < (ssize_t)(sizeof(in.version) + sizeof(in.kind)))
+        _exit(1);
+    if (in.kind == AC_VKLAYER_BATCH_KIND_HDR) {
+        /* Batch protocol: header, then one item packet in and one
+         * fixed reply out, in order, until the announced count is
+         * served.  The pre-exec 1 s alarm and CPU limit already bound
+         * this worker's life (the batch deadline for a full batch is
+         * 570 ms, so the rounded-up alarm is the existing one); the
+         * parent enforces the exact deadline and closes the socket
+         * on expiry, which ends any blocked recv here. */
+        const struct ac_vklayer_batch_hdr *hdr =
+            (const struct ac_vklayer_batch_hdr *)&in;
+        struct ac_vklayer_batch_in item;
+        struct ac_vklayer_batch_out bout;
+        uint32_t total = 0;
+        uint32_t i;
+
+        if (hdr->version != AC_VKLAYER_BATCH_VERSION ||
+            hdr->reserved != 0 || hdr->count == 0 ||
+            hdr->count > AC_VKLAYER_BATCH_MAX_ITEMS ||
+            hdr->deadline_ms !=
+                ac_vklayer_batch_deadline_ms(hdr->count) ||
+            hdr->total_bytes >
+                hdr->count * (uint32_t)AC_MANIFEST_MAX_BYTES ||
+            nread != (ssize_t)sizeof(*hdr))
+            _exit(1);
+        for (i = 0; i < hdr->count; i++) {
+            struct ac_vklayer_wire_out out;
+            ssize_t nitem;
+
+            memset(&item, 0, sizeof(item));
+            nitem = recv(sock_fd, &item, sizeof(item), MSG_TRUNC);
+            if (nitem < (ssize_t)offsetof(struct ac_vklayer_batch_in,
+                                         json) ||
+                item.version != AC_VKLAYER_BATCH_VERSION ||
+                item.kind != AC_VKLAYER_BATCH_KIND_ITEM ||
+                item.index != i || item.reserved != 0 ||
+                item.len > AC_MANIFEST_MAX_BYTES ||
+                item.truncated > 1U ||
+                item.len > sizeof(item.json) ||
+                (size_t)nitem != offsetof(struct ac_vklayer_batch_in,
+                                           json) + item.len)
+                _exit(1);
+            total += item.len;
+            if (total > hdr->total_bytes)
+                _exit(1);
+            ac_vklayer_worker_handle(item.json, item.len,
+                                     (int)item.truncated, &out);
+            memset(&bout, 0, sizeof(bout));
+            bout.version = AC_VKLAYER_BATCH_VERSION;
+            bout.kind = AC_VKLAYER_BATCH_KIND_OUT;
+            bout.index = i;
+            bout.status = out.status;
+            bout.errno_ = out.errno_;
+            bout.truncated = out.truncated;
+            bout.disable_environment = out.disable_environment;
+            bout.flags = out.reserved;
+            bout.name_len = out.name_len;
+            bout.library_path_len = out.library_path_len;
+            bout.disable_env_len = out.disable_env_len;
+            memcpy(bout.name, out.name, sizeof(bout.name));
+            memcpy(bout.library_path, out.library_path,
+                   sizeof(bout.library_path));
+            memcpy(bout.disable_env, out.disable_env,
+                   sizeof(bout.disable_env));
+            nwritten = write(sock_fd, &bout, sizeof(bout));
+            if (nwritten != (ssize_t)sizeof(bout))
+                _exit(1);
+        }
+        if (total != hdr->total_bytes)
+            _exit(1);
+        (void)close(sock_fd);
+        _exit(0);
+    }
     if (nread < (ssize_t)offsetof(struct ac_vklayer_wire_in, json))
         _exit(1);
     if (in.version != AC_VKLAYER_WORKER_VERSION ||
@@ -4775,8 +5153,8 @@ static int ac_vklayer_output_valid(const struct ac_vklayer_wire_out *r,
 
     if (r->version != AC_VKLAYER_WORKER_VERSION ||
         r->kind != AC_VKLAYER_WORKER_KIND ||
-        (r->reserved & ~AC_VKLAYER_FLAG_DISABLE_ENV_UNTRUSTED) != 0U)
-        return 0;       /* only the untrusted-disable-key bit may be set */
+        (r->reserved & ~AC_VKLAYER_FLAGS_MASK) != 0U)
+        return 0;       /* only the two untrusted bits may be set */
     if (r->status < -1 || r->status > 1 || r->errno_ < 0)
         return 0;
     if (r->truncated != (truncated_in ? 1U : 0U) || r->truncated > 1U ||
@@ -4813,6 +5191,9 @@ static int ac_vklayer_output_valid(const struct ac_vklayer_wire_out *r,
         if ((r->reserved & AC_VKLAYER_FLAG_DISABLE_ENV_UNTRUSTED) &&
             !r->disable_env_len)
             return 0;
+        if ((r->reserved & AC_VKLAYER_FLAG_NAME_UNTRUSTED) &&
+            !r->name_len)
+            return 0;
     } else if (r->status == 0) {
         if (r->errno_ != 0 || r->name_len || r->library_path_len ||
             r->disable_env_len || r->disable_environment || r->reserved)
@@ -4827,13 +5208,77 @@ static int ac_vklayer_output_valid(const struct ac_vklayer_wire_out *r,
     return 1;
 }
 
+/* Spawn one sandboxed worker and hand the parent its socket and pid.
+ * Shared by the single-shot and batch exchanges; the caller owns the
+ * socket and must reap (bounded) the pid.  Returns 0 or -1 with errno
+ * set (EAGAIN when no stale-reap slot is free, in which case an
+ * earlier abandoned worker could not be tracked if we forked). */
+static int ac_vklayer_spawn_worker(int *sock_out, pid_t *pid_out)
+{
+    int socks[2] = { -1, -1 };
+    int exe_fd = -1;
+    pid_t pid;
+    int saved;
+
+    ac_vklayer_reap_stale();
+    if (!ac_vklayer_stale_slot_free()) {
+        errno = EAGAIN;     /* inconclusive; a later sweep frees a slot */
+        return -1;
+    }
+    if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, socks) < 0)
+        return -1;
+    exe_fd = open("/proc/self/exe", O_RDONLY | O_CLOEXEC);
+    if (exe_fd < 0)
+        goto fail;
+    /* Retained fds above 2 before forking (a caller with closed stdio
+     * recycles those slots in socketpair()/open()); the child also
+     * re-checks in ac_vklayer_exec_worker(). */
+    if (ac_vklayer_move_fd_above_2(&socks[1]) < 0 ||
+        ac_vklayer_move_fd_above_2(&exe_fd) < 0)
+        goto fail;      /* closes every fd still >= 0, incl. any
+                         * descriptor a failed move left untouched */
+    pid = fork();
+    if (pid < 0)
+        goto fail;
+    if (pid == 0) {
+        if (close(socks[0]) < 0)
+            _exit(126);
+        ac_vklayer_exec_worker(exe_fd, socks[1]);
+    }
+    close(socks[1]);
+    close(exe_fd);
+    *sock_out = socks[0];
+    *pid_out = pid;
+    return 0;
+
+fail:
+    saved = errno;
+    if (socks[0] >= 0)
+        close(socks[0]);
+    if (socks[1] >= 0)
+        close(socks[1]);
+    if (exe_fd >= 0)
+        close(exe_fd);
+    errno = saved;
+    return -1;
+}
+
+/* Bounded reap shared by both exchanges: closing the socket also
+ * disarms a worker waiting for input; a stuck worker is tracked in
+ * the stale table rather than blocking the scan. */
+static void ac_vklayer_reap_worker(pid_t pid)
+{
+    if (pid > 0 &&
+        ac_vklayer_waitpid(pid, 250) < 0 && errno == ETIMEDOUT)
+        ac_vklayer_abandon(pid);
+}
+
 /* Returns 1 match, 0 no match, -1 worker/transport/parse-format failure.
  * No caller can turn a worker problem into disabled/clean/finding. */
 static int ac_vklayer_worker_scan(const char *json, size_t json_len,
                                    int truncated, struct ac_implicit_layer *layer)
 {
-    int socks[2] = { -1, -1 };
-    int exe_fd = -1;
+    int sock = -1;
     pid_t pid = -1;
     int result = -1;
     int sent = 0;
@@ -4845,26 +5290,8 @@ static int ac_vklayer_worker_scan(const char *json, size_t json_len,
     int deadline_ms = AC_VKLAYER_WORKER_TIMEOUT_MS;
     struct timespec start, now;
 
-    ac_vklayer_reap_stale();
-    if (!ac_vklayer_stale_slot_free()) {
-        errno = EAGAIN;     /* inconclusive; a later sweep frees a slot */
-        return -1;
-    }
     if (json_len > AC_MANIFEST_MAX_BYTES)
         return -1;
-    if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, socks) < 0)
-        return -1;
-    exe_fd = open("/proc/self/exe", O_RDONLY | O_CLOEXEC);
-    if (exe_fd < 0)
-        goto out;
-    /* Retained fds above 2 before forking (a caller with closed stdio
-     * recycles those slots in socketpair()/open()); the child also
-     * re-checks in ac_vklayer_exec_worker(). */
-    if (ac_vklayer_move_fd_above_2(&socks[1]) < 0 ||
-        ac_vklayer_move_fd_above_2(&exe_fd) < 0)
-        goto out;       /* out: closes every fd still >= 0, incl. any
-                         * descriptor a failed move left untouched */
-
     memset(&in, 0, sizeof(in));
     in.version = AC_VKLAYER_WORKER_VERSION;
     in.kind = AC_VKLAYER_WORKER_KIND;
@@ -4874,28 +5301,18 @@ static int ac_vklayer_worker_scan(const char *json, size_t json_len,
         memcpy(in.json, json, json_len);
     send_len = offsetof(struct ac_vklayer_wire_in, json) + json_len;
 
-    pid = fork();
-    if (pid < 0)
-        goto out;
-    if (pid == 0) {
-        if (close(socks[0]) < 0)
-            _exit(126);
-        ac_vklayer_exec_worker(exe_fd, socks[1]);
-    }
-    close(socks[1]);
-    socks[1] = -1;
-    close(exe_fd);
-    exe_fd = -1;
+    if (ac_vklayer_spawn_worker(&sock, &pid) < 0)
+        return -1;
 
     /* Bounded SOCK_SEQPACKET send.  EAGAIN/EINTR/short packets are
      * inconclusive; no partial JSON is ever parsed. */
     {
-        ssize_t n = send(socks[0], &in, send_len, MSG_NOSIGNAL | MSG_DONTWAIT);
+        ssize_t n = send(sock, &in, send_len, MSG_NOSIGNAL | MSG_DONTWAIT);
 
         if (n == (ssize_t)send_len)
             sent = 1;
         else if (n < 0 && errno == EINTR) {
-            ssize_t retry = send(socks[0], &in, send_len, MSG_NOSIGNAL | MSG_DONTWAIT);
+            ssize_t retry = send(sock, &in, send_len, MSG_NOSIGNAL | MSG_DONTWAIT);
 
             if (retry == (ssize_t)send_len)
                 sent = 1;
@@ -4907,7 +5324,7 @@ static int ac_vklayer_worker_scan(const char *json, size_t json_len,
     memset(&out, 0, sizeof(out));
     if (clock_gettime(CLOCK_MONOTONIC, &start) < 0)
         goto out;
-    pfd.fd = socks[0];
+    pfd.fd = sock;
     pfd.events = POLLIN;
     pfd.revents = 0;
     for (;;) {
@@ -4933,7 +5350,7 @@ static int ac_vklayer_worker_scan(const char *json, size_t json_len,
             goto out;
         }
         {
-            ssize_t nread = recv(socks[0], &out, sizeof(out), MSG_TRUNC);
+            ssize_t nread = recv(sock, &out, sizeof(out), MSG_TRUNC);
 
             if (nread == (ssize_t)sizeof(out)) {
                 received = 1;
@@ -4952,6 +5369,8 @@ static int ac_vklayer_worker_scan(const char *json, size_t json_len,
         result = 0;
     } else if (out.status == 1) {
         memset(layer, 0, sizeof(*layer));
+        if (out.reserved & AC_VKLAYER_FLAG_NAME_UNTRUSTED)
+            layer->flags |= AC_LAYER_NAME_UNTRUSTED;
         memcpy(layer->name, out.name, out.name_len);
         layer->name[out.name_len] = '\0';
         memcpy(layer->library_path, out.library_path, out.library_path_len);
@@ -4972,20 +5391,264 @@ static int ac_vklayer_worker_scan(const char *json, size_t json_len,
     }
 
 out:
-    if (socks[0] >= 0)
-        close(socks[0]);
-    if (socks[1] >= 0)
-        close(socks[1]);
-    if (exe_fd >= 0)
-        close(exe_fd);
-    if (pid > 0) {
-        /* Closing the socket also disarms a worker waiting for input.
-         * Bound reaping; recoverable self-killed workers are reaped,
-         * stuck kernel-D workers are tracked rather than blocking scan. */
-        if (ac_vklayer_waitpid(pid, 250) < 0 && errno == ETIMEDOUT)
-            ac_vklayer_abandon(pid);
-    }
+    if (sock >= 0)
+        close(sock);
+    ac_vklayer_reap_worker(pid);
     return result;
+}
+
+struct ac_vklayer_batch_item {
+    const char *json;
+    uint32_t len;
+    uint32_t truncated;
+};
+
+struct ac_vklayer_batch_result {
+    int32_t status;     /* 1 match, 0 no match, -1 worker error */
+    struct ac_implicit_layer layer;
+};
+
+/* Absolute-deadline helpers for the batch exchange.  SEQPACKET sends
+ * are all-or-nothing packets: poll for writability, then one
+ * non-blocking send must carry the whole packet, or the exchange is
+ * inconclusive.  Received packets are size-checked with MSG_TRUNC so
+ * an oversized reply is rejected, never silently cut. */
+static int ac_vklayer_batch_remaining_ms(const struct timespec *start,
+                                         uint32_t deadline_ms)
+{
+    struct timespec now;
+    long elapsed;
+
+    if (clock_gettime(CLOCK_MONOTONIC, &now) < 0)
+        return -1;
+    elapsed = (long)((now.tv_sec - start->tv_sec) * 1000L +
+                     (now.tv_nsec - start->tv_nsec) / 1000000L);
+    if (elapsed >= (long)deadline_ms)
+        return 0;
+    return (int)(deadline_ms - (uint32_t)elapsed);
+}
+
+static int ac_vklayer_batch_send(int sock, const void *buf, size_t len,
+                                 const struct timespec *start,
+                                 uint32_t deadline_ms)
+{
+    for (;;) {
+        int remaining = ac_vklayer_batch_remaining_ms(start, deadline_ms);
+        struct pollfd pfd;
+        ssize_t n;
+        int rc;
+
+        if (remaining <= 0) {
+            errno = ETIMEDOUT;
+            return -1;
+        }
+        pfd.fd = sock;
+        pfd.events = POLLOUT;
+        pfd.revents = 0;
+        rc = poll(&pfd, 1, remaining);
+        if (rc == 0) {
+            errno = ETIMEDOUT;
+            return -1;
+        }
+        if (rc < 0) {
+            if (errno == EINTR)
+                continue;
+            return -1;
+        }
+        if (!(pfd.revents & POLLOUT)) {
+            errno = EIO;
+            return -1;
+        }
+        n = send(sock, buf, len, MSG_NOSIGNAL | MSG_DONTWAIT);
+        if (n == (ssize_t)len)
+            return 0;
+        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK ||
+                      errno == EINTR))
+            continue;
+        if (n >= 0 && n < (ssize_t)len)
+            errno = EIO;    /* short packet: stream alignment lost */
+        return -1;
+    }
+}
+
+static int ac_vklayer_batch_recv(int sock, void *buf, size_t len,
+                                 const struct timespec *start,
+                                 uint32_t deadline_ms)
+{
+    for (;;) {
+        int remaining = ac_vklayer_batch_remaining_ms(start, deadline_ms);
+        struct pollfd pfd;
+        ssize_t n;
+        int rc;
+
+        if (remaining <= 0) {
+            errno = ETIMEDOUT;
+            return -1;
+        }
+        pfd.fd = sock;
+        pfd.events = POLLIN;
+        pfd.revents = 0;
+        rc = poll(&pfd, 1, remaining);
+        if (rc == 0) {
+            errno = ETIMEDOUT;
+            return -1;
+        }
+        if (rc < 0) {
+            if (errno == EINTR)
+                continue;
+            return -1;
+        }
+        if (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) {
+            errno = EIO;
+            return -1;
+        }
+        if (!(pfd.revents & POLLIN))
+            continue;
+        n = recv(sock, buf, len, MSG_TRUNC | MSG_DONTWAIT);
+        if (n == (ssize_t)len)
+            return 0;
+        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK ||
+                      errno == EINTR))
+            continue;
+        errno = (n > (ssize_t)len) ? EMSGSIZE : EIO;
+        return -1;
+    }
+}
+
+/* Drive one batch exchange over an already-spawned worker socket.
+ * Split out from the spawning wrapper so tests can fault-inject with
+ * a fake (unsandboxed) peer.  Returns 0 when every reply was
+ * received and validated (individual results may still be status
+ * -1), or -1 on any transport, framing, deadline, or validation
+ * failure, which makes the whole pass inconclusive. */
+static int ac_vklayer_batch_exchange(int sock,
+                                     const struct ac_vklayer_batch_item *items,
+                                     unsigned int count,
+                                     struct ac_vklayer_batch_result *results,
+                                     uint32_t deadline_ms)
+{
+    struct ac_vklayer_batch_hdr hdr;
+    struct timespec start;
+    uint32_t total = 0;
+    unsigned int i;
+
+    if (count == 0 || count > AC_VKLAYER_BATCH_MAX_ITEMS) {
+        errno = EINVAL;
+        return -1;
+    }
+    for (i = 0; i < count; i++) {
+        if (items[i].len > AC_MANIFEST_MAX_BYTES ||
+            items[i].truncated > 1U) {
+            errno = EINVAL;
+            return -1;
+        }
+        total += items[i].len;
+    }
+    if (clock_gettime(CLOCK_MONOTONIC, &start) < 0)
+        return -1;
+    memset(&hdr, 0, sizeof(hdr));
+    hdr.version = AC_VKLAYER_BATCH_VERSION;
+    hdr.kind = AC_VKLAYER_BATCH_KIND_HDR;
+    hdr.count = count;
+    hdr.total_bytes = total;
+    hdr.deadline_ms = deadline_ms;
+    if (ac_vklayer_batch_send(sock, &hdr, sizeof(hdr), &start,
+                              deadline_ms) < 0)
+        return -1;
+    for (i = 0; i < count; i++) {
+        struct ac_vklayer_batch_in in;
+        struct ac_vklayer_batch_out bout;
+        struct ac_vklayer_wire_out out;
+        size_t send_len;
+
+        memset(&in, 0, sizeof(in));
+        in.version = AC_VKLAYER_BATCH_VERSION;
+        in.kind = AC_VKLAYER_BATCH_KIND_ITEM;
+        in.index = i;
+        in.len = items[i].len;
+        in.truncated = items[i].truncated;
+        if (items[i].len)
+            memcpy(in.json, items[i].json, items[i].len);
+        send_len = offsetof(struct ac_vklayer_batch_in, json) +
+                   items[i].len;
+        if (ac_vklayer_batch_send(sock, &in, send_len, &start,
+                                  deadline_ms) < 0)
+            return -1;
+        memset(&bout, 0, sizeof(bout));
+        if (ac_vklayer_batch_recv(sock, &bout, sizeof(bout), &start,
+                                  deadline_ms) < 0)
+            return -1;
+        if (bout.version != AC_VKLAYER_BATCH_VERSION ||
+            bout.kind != AC_VKLAYER_BATCH_KIND_OUT || bout.index != i) {
+            errno = EIO;
+            return -1;
+        }
+        /* Reuse the single-shot field validation verbatim: translate
+         * the batch record into the v1 shape (version/kind checked
+         * above in batch terms) and let ac_vklayer_output_valid
+         * judge status, lengths, terminators, UTF-8, and flags. */
+        memset(&out, 0, sizeof(out));
+        out.version = AC_VKLAYER_WORKER_VERSION;
+        out.kind = AC_VKLAYER_WORKER_KIND;
+        out.status = bout.status;
+        out.errno_ = bout.errno_;
+        out.truncated = bout.truncated;
+        out.disable_environment = bout.disable_environment;
+        out.reserved = bout.flags;
+        out.name_len = bout.name_len;
+        out.library_path_len = bout.library_path_len;
+        out.disable_env_len = bout.disable_env_len;
+        memcpy(out.name, bout.name, sizeof(out.name));
+        memcpy(out.library_path, bout.library_path,
+               sizeof(out.library_path));
+        memcpy(out.disable_env, bout.disable_env,
+               sizeof(out.disable_env));
+        if (!ac_vklayer_output_valid(&out, (int)items[i].truncated)) {
+            errno = EIO;
+            return -1;
+        }
+        memset(&results[i], 0, sizeof(results[i]));
+        results[i].status = out.status;
+        if (out.status == 1) {
+            struct ac_implicit_layer *layer = &results[i].layer;
+
+            if (out.reserved & AC_VKLAYER_FLAG_NAME_UNTRUSTED)
+                layer->flags |= AC_LAYER_NAME_UNTRUSTED;
+            memcpy(layer->name, out.name, out.name_len);
+            layer->name[out.name_len] = '\0';
+            memcpy(layer->library_path, out.library_path,
+                   out.library_path_len);
+            layer->library_path[out.library_path_len] = '\0';
+            if (out.disable_env_len &&
+                !(out.reserved &
+                  AC_VKLAYER_FLAG_DISABLE_ENV_UNTRUSTED)) {
+                memcpy(layer->disable_env, out.disable_env,
+                       out.disable_env_len);
+                layer->disable_env[out.disable_env_len] = '\0';
+            }
+        }
+    }
+    return 0;
+}
+
+/* One sandboxed batch round trip.  Returns 0 when all replies were
+ * received and validated, -1 (errno set) on any spawn, transport,
+ * deadline, or validation failure. */
+static int ac_vklayer_worker_batch_scan(
+    const struct ac_vklayer_batch_item *items, unsigned int count,
+    struct ac_vklayer_batch_result *results)
+{
+    int sock = -1;
+    pid_t pid = -1;
+    int rc;
+
+    if (ac_vklayer_spawn_worker(&sock, &pid) < 0)
+        return -1;
+    rc = ac_vklayer_batch_exchange(sock, items, count, results,
+                                   ac_vklayer_batch_deadline_ms(count));
+    close(sock);
+    ac_vklayer_reap_worker(pid);
+    return rc;
 }
 
 /* One-time privsep probe: a real sandboxed round trip with a fixed
@@ -5045,6 +5708,20 @@ static int ac_privsep_use_worker(void)
 static const char *ac_privsep_mode_str(void)
 {
     return ac_privsep_mode_name(ac_privsep_probe());
+}
+
+/* Publish the daemon's current privsep mode + policy counters for
+ * the status command.  Best-effort: a failed write changes no
+ * detection behaviour, and status falls back to its own probe. */
+static void ac_privsep_publish_state(void)
+{
+    int mode = (g_privsep_mode != AC_PRIVSEP_MODE_UNPROBED)
+               ? g_privsep_mode : ac_privsep_probe();
+
+    (void)ac_privsep_state_publish(ac_privsep_mode_name(mode),
+                                   g_privsep_policy.consecutive_failures,
+                                   g_privsep_policy.fallback_active,
+                                   getpid());
 }
 
 /* Scans one implicit_layer.d directory for *.json manifests, appending
@@ -5196,15 +5873,21 @@ static enum ac_layer_verdict ac_layer_env_verdict(int rc, int err, int found)
  * synthetic found[] (produced through the real worker exchange)
  * against a real child environment, without writing fixture files
  * into real scanned directories. */
-static int ac_filter_active_layers(int pid,
-                                   const struct ac_implicit_layer *found,
-                                   unsigned int nfound,
-                                   struct ac_implicit_layer *out,
-                                   unsigned int outcap)
+/* Counted variant: *total_out (when non-NULL) receives the true
+ * number of active layers, including any beyond outcap that are
+ * counted but not stored, so callers can report the excess instead
+ * of silently stopping at the storage cap.  Returns the number
+ * stored, or -1 inconclusive. */
+static int ac_filter_active_layers_counted(int pid,
+                                           const struct ac_implicit_layer *found,
+                                           unsigned int nfound,
+                                           struct ac_implicit_layer *out,
+                                           unsigned int outcap,
+                                           unsigned int *total_out)
 {
-    unsigned int nactive = 0, i;
+    unsigned int nactive = 0, total = 0, i;
 
-    for (i = 0; i < nfound && nactive < outcap; i++) {
+    for (i = 0; i < nfound; i++) {
         if (found[i].disable_env[0]) {
             struct ac_environ_query q;
             int rc, err;
@@ -5222,9 +5905,23 @@ static int ac_filter_active_layers(int pid,
                 break;
             }
         }
-        out[nactive++] = found[i];
+        total++;
+        if (nactive < outcap)
+            out[nactive++] = found[i];
     }
+    if (total_out)
+        *total_out = total;
     return (int)nactive;
+}
+
+static int ac_filter_active_layers(int pid,
+                                   const struct ac_implicit_layer *found,
+                                   unsigned int nfound,
+                                   struct ac_implicit_layer *out,
+                                   unsigned int outcap)
+{
+    return ac_filter_active_layers_counted(pid, found, nfound, out, outcap,
+                                           NULL);
 }
 
 /* Enumerates every standard implicit_layer.d directory and returns the
@@ -5265,8 +5962,10 @@ static int ac_scan_active_implicit_layers_mode(int pid,
     return ac_filter_active_layers(pid, found, nfound, out, outcap);
 }
 
-/* Existing callers (including periodic checks) retain monolithic parsing.
- * Only the explicitly approved first slice opts its own check in. */
+/* Retained for the robustness tests, which drive the per-pid
+ * monolithic scan directly; the periodic pass uses its own
+ * batch-enumerating implementation above. */
+__attribute__((unused))
 static int ac_scan_active_implicit_layers(int pid,
                                            struct ac_implicit_layer *out,
                                            unsigned int outcap)
@@ -5305,7 +6004,7 @@ static int check_implicit_layers(int pid)
     printf("  Implicit Vulkan-layer check (privsep: %s):\n",
            ac_privsep_mode_str());
     for (i = 0; i < n; i++) {
-        int known = ac_layer_name_known(layers[i].name);
+        int known = ac_layer_counts_known(&layers[i]);
 
         printf("  Implicit Vulkan-layer: %s -> %s%s\n",
                layers[i].name[0] ? layers[i].name : "(unnamed)",
@@ -5352,52 +6051,547 @@ static void implicit_layer_baseline_forget_stale(const struct ac_prot_list *pl)
     }
 }
 
-static void check_implicit_layers_periodic(void)
-{
-    struct ac_prot_list pl;
-    unsigned int i;
+/* Periodic pass, restructured (#144 slice 2): enumerate every
+ * distinct manifest once per pass (round-robin across directories,
+ * in bounded batches), parse each once -- through the sandboxed
+ * batch worker ordinarily -- then filter the parsed layers per
+ * protected process against that process's own environment, which
+ * is the only genuinely per-process step.  Flooding one directory
+ * must never blind the check: overflow is another batch, a reported
+ * flood finding, or a counted excess -- never an inconclusive pass
+ * that reports nothing. */
+#define AC_PERIODIC_MAX_BATCHES 8U
+#define AC_PERIODIC_MAX_MANIFESTS \
+    (AC_VKLAYER_BATCH_MAX_ITEMS * AC_PERIODIC_MAX_BATCHES)
+#define AC_PERIODIC_FLOOD_DIR_THRESHOLD 256U
+#define AC_PERIODIC_PER_DIR_STORE 512U
 
-    memset(&pl, 0, sizeof(pl));
-    if (ioctl(dev_fd, AC_IOCTL_LIST_PROTECTED, &pl) < 0)
-        return;
-    pl.count = clamp_prot_count(pl.count);
-    implicit_layer_baseline_forget_stale(&pl);
-    for (i = 0; i < pl.count; i++) {
+struct ac_periodic_manifest {
+    char *path;
+    int owner_home;     /* index into the pass's home list, -1 system */
+};
+
+struct ac_periodic_dir_spec {
+    const char *dir;
+    int owner_home;
+    int owned;          /* dir is malloc'd and freed by the caller */
+};
+
+struct ac_periodic_dir_info {
+    unsigned int total_json;
+    int flood;
+};
+
+/* Enumerate .json manifests across all directories, counting every
+ * entry per directory (the flood signal) but storing at most
+ * AC_PERIODIC_PER_DIR_STORE paths per directory and merging
+ * round-robin up to AC_PERIODIC_MAX_MANIFESTS examined this pass.
+ * Returns 0 (possibly with zero manifests) or -1 on ENOMEM.
+ * Caller frees manifest paths, the array, and infos. */
+static int ac_periodic_enumerate_manifests(
+    const struct ac_periodic_dir_spec *specs, unsigned int nspec,
+    struct ac_periodic_manifest **out_manifests, unsigned int *out_count,
+    struct ac_periodic_dir_info **out_infos)
+{
+    struct ac_periodic_dir_info *infos;
+    char ***stored_paths;
+    unsigned int *stored_counts, *cursors;
+    struct ac_periodic_manifest *merged;
+    unsigned int i, taken = 0, stored_total = 0, cap;
+    int saved = 0;
+
+    *out_manifests = NULL;
+    *out_count = 0;
+    *out_infos = NULL;
+    infos = calloc(nspec ? nspec : 1, sizeof(*infos));
+    stored_paths = calloc(nspec ? nspec : 1, sizeof(*stored_paths));
+    stored_counts = calloc(nspec ? nspec : 1, sizeof(*stored_counts));
+    cursors = calloc(nspec ? nspec : 1, sizeof(*cursors));
+    if (!infos || !stored_paths || !stored_counts || !cursors) {
+        saved = ENOMEM;
+        goto fail;
+    }
+    for (i = 0; i < nspec; i++) {
+        DIR *d = opendir(specs[i].dir);
+        struct dirent *de;
+
+        if (!d)
+            continue;   /* missing directory is the common case */
+        stored_paths[i] = calloc(AC_PERIODIC_PER_DIR_STORE,
+                                 sizeof(char *));
+        if (!stored_paths[i]) {
+            saved = ENOMEM;
+            closedir(d);
+            goto fail;
+        }
+        while ((de = readdir(d)) != NULL) {
+            size_t namelen = strlen(de->d_name);
+            char path[PATH_MAX];
+
+            if (namelen < 5 ||
+                strcmp(de->d_name + namelen - 5, ".json") != 0)
+                continue;
+            infos[i].total_json++;
+            if (stored_counts[i] >= AC_PERIODIC_PER_DIR_STORE)
+                continue;
+            if (snprintf(path, sizeof(path), "%s/%s", specs[i].dir,
+                         de->d_name) >= (int)sizeof(path))
+                continue;
+            stored_paths[i][stored_counts[i]] = strdup(path);
+            if (!stored_paths[i][stored_counts[i]])
+                continue;
+            stored_counts[i]++;
+        }
+        closedir(d);
+        infos[i].flood =
+            infos[i].total_json > AC_PERIODIC_FLOOD_DIR_THRESHOLD;
+        stored_total += stored_counts[i];
+    }
+    cap = stored_total < AC_PERIODIC_MAX_MANIFESTS
+              ? stored_total : AC_PERIODIC_MAX_MANIFESTS;
+    merged = calloc(cap ? cap : 1, sizeof(*merged));
+    if (!merged) {
+        saved = ENOMEM;
+        goto fail;
+    }
+    while (taken < cap) {
+        int progress = 0;
+
+        for (i = 0; i < nspec && taken < cap; i++) {
+            if (cursors[i] < stored_counts[i]) {
+                merged[taken].path = stored_paths[i][cursors[i]++];
+                merged[taken].owner_home = specs[i].owner_home;
+                taken++;
+                progress = 1;
+            }
+        }
+        if (!progress)
+            break;
+    }
+    for (i = 0; i < nspec; i++) {
+        unsigned int k;
+
+        for (k = cursors[i]; k < stored_counts[i]; k++)
+            free(stored_paths[i][k]);
+        free(stored_paths[i]);
+    }
+    free(stored_paths);
+    free(stored_counts);
+    free(cursors);
+    *out_manifests = merged;
+    *out_count = taken;
+    *out_infos = infos;
+    return 0;
+
+fail:
+    if (stored_paths) {
+        for (i = 0; i < nspec; i++) {
+            unsigned int k;
+
+            if (!stored_paths[i])
+                continue;
+            for (k = 0; k < stored_counts[i]; k++)
+                free(stored_paths[i][k]);
+            free(stored_paths[i]);
+        }
+    }
+    free(stored_paths);
+    free(stored_counts);
+    free(cursors);
+    free(infos);
+    errno = saved ? saved : ENOMEM;
+    return -1;
+}
+
+/* Read one manifest under exactly the single-shot scan's rules
+ * (ac_open_regular follow + regular-file gate, same 64 KiB read cap
+ * and one-byte-past truncation probe).  Returns 1 when usable
+ * content was read, 0 to skip this manifest. */
+static int ac_periodic_read_manifest(const char *path, char *buf,
+                                     size_t *len_out, int *truncated_out)
+{
+    int fd = ac_open_regular(AT_FDCWD, path, O_RDONLY, AC_OPEN_FOLLOW);
+    ssize_t n;
+
+    *truncated_out = 0;
+    if (fd < 0)
+        return 0;
+    n = read(fd, buf, AC_MANIFEST_MAX_BYTES - 1);
+    if (n > 0 && n == (ssize_t)(AC_MANIFEST_MAX_BYTES - 1)) {
+        char extra;
+        ssize_t extra_n;
+
+        do {
+            extra_n = read(fd, &extra, 1);
+        } while (extra_n < 0 && errno == EINTR);
+        if (extra_n > 0)
+            *truncated_out = 1;
+    }
+    close(fd);
+    if (n <= 0)
+        return 0;
+    buf[n] = '\0';
+    *len_out = (size_t)n;
+    return 1;
+}
+
+struct ac_periodic_parsed {
+    struct ac_implicit_layer *layers;
+    int *owners;
+    unsigned int count;
+};
+
+static void ac_periodic_parsed_free(struct ac_periodic_parsed *p)
+{
+    free(p->layers);
+    free(p->owners);
+    p->layers = NULL;
+    p->owners = NULL;
+    p->count = 0;
+}
+
+static int ac_periodic_parsed_append(struct ac_periodic_parsed *p,
+                                     unsigned int *cap,
+                                     const struct ac_implicit_layer *layer,
+                                     int owner_home)
+{
+    if (p->count >= *cap) {
+        unsigned int ncap = *cap ? *cap * 2 : 16;
+        struct ac_implicit_layer *nl;
+        int *no;
+
+        if (ncap < p->count + 1)
+            ncap = p->count + 1;
+        nl = realloc(p->layers, (size_t)ncap * sizeof(*nl));
+        if (!nl)
+            return -2;
+        p->layers = nl;
+        no = realloc(p->owners, (size_t)ncap * sizeof(*no));
+        if (!no)
+            return -2;
+        p->owners = no;
+        *cap = ncap;
+    }
+    p->layers[p->count] = *layer;
+    p->owners[p->count] = owner_home;
+    p->count++;
+    return 0;
+}
+
+/* Parse every enumerated manifest once, in batches of
+ * AC_VKLAYER_BATCH_MAX_ITEMS.  Returns 0 on success, -1 on a worker
+ * failure (split mode only; errno preserved), or -2 on ENOMEM.
+ * Unreadable or empty manifests are skipped, as in the directory
+ * scan this replaces. */
+static int ac_periodic_parse_manifests(
+    const struct ac_periodic_manifest *manifests, unsigned int nmanifests,
+    int use_split, struct ac_periodic_parsed *out)
+{
+    unsigned int cap = 0, base;
+
+    memset(out, 0, sizeof(*out));
+    for (base = 0; base < nmanifests; base += AC_VKLAYER_BATCH_MAX_ITEMS) {
+        unsigned int batch_n = nmanifests - base;
+
+        if (batch_n > AC_VKLAYER_BATCH_MAX_ITEMS)
+            batch_n = AC_VKLAYER_BATCH_MAX_ITEMS;
+        if (use_split) {
+            struct ac_vklayer_batch_item items[AC_VKLAYER_BATCH_MAX_ITEMS];
+            struct ac_vklayer_batch_result results[AC_VKLAYER_BATCH_MAX_ITEMS];
+            unsigned int item_manifest[AC_VKLAYER_BATCH_MAX_ITEMS];
+            char *bufs[AC_VKLAYER_BATCH_MAX_ITEMS];
+            unsigned int nitems = 0, i;
+            int rc;
+
+            memset(bufs, 0, sizeof(bufs));
+            for (i = 0; i < batch_n; i++) {
+                char *buf = malloc(AC_MANIFEST_MAX_BYTES + 1);
+                size_t len;
+                int truncated;
+
+                if (!buf) {
+                    unsigned int k;
+
+                    for (k = 0; k < nitems; k++)
+                        free(bufs[k]);
+                    return -2;
+                }
+                if (!ac_periodic_read_manifest(manifests[base + i].path,
+                                               buf, &len, &truncated)) {
+                    free(buf);
+                    continue;
+                }
+                bufs[nitems] = buf;
+                items[nitems].json = buf;
+                items[nitems].len = (uint32_t)len;
+                items[nitems].truncated = (uint32_t)truncated;
+                item_manifest[nitems] = base + i;
+                nitems++;
+            }
+            if (nitems == 0)
+                continue;
+            rc = ac_vklayer_worker_batch_scan(items, nitems, results);
+            {
+                int saved = errno;
+                unsigned int k;
+
+                for (k = 0; k < nitems; k++)
+                    free(bufs[k]);
+                if (rc < 0) {
+                    errno = saved;
+                    return -1;
+                }
+            }
+            for (i = 0; i < nitems; i++) {
+                if (results[i].status == -1) {
+                    errno = EIO;
+                    return -1;
+                }
+                if (results[i].status == 1 &&
+                    ac_periodic_parsed_append(
+                        out, &cap, &results[i].layer,
+                        manifests[item_manifest[i]].owner_home) < 0)
+                    return -2;
+            }
+        } else {
+            unsigned int i;
+
+            for (i = 0; i < batch_n; i++) {
+                char *buf = malloc(AC_MANIFEST_MAX_BYTES + 1);
+                struct ac_implicit_layer layer;
+                size_t len;
+                int truncated;
+
+                if (!buf)
+                    return -2;
+                if (!ac_periodic_read_manifest(manifests[base + i].path,
+                                               buf, &len, &truncated)) {
+                    free(buf);
+                    continue;
+                }
+                if (ac_layer_from_manifest_monolithic(buf, len, &layer) &&
+                    ac_periodic_parsed_append(
+                        out, &cap, &layer,
+                        manifests[base + i].owner_home) < 0) {
+                    free(buf);
+                    return -2;
+                }
+                free(buf);
+            }
+        }
+    }
+    return 0;
+}
+
+static void ac_periodic_implicit_pass(const struct ac_prot_list *pl)
+{
+    char homes[AC_MAX_PROTS][PATH_MAX];
+    int pid_home[AC_MAX_PROTS];
+    unsigned int nhomes = 0, i;
+    struct ac_periodic_dir_spec specs[2 * AC_MAX_PROTS + 4];
+    unsigned int nspec = 0;
+    struct ac_periodic_manifest *manifests = NULL;
+    struct ac_periodic_dir_info *infos = NULL;
+    unsigned int nmanifests = 0, total_present = 0;
+    struct ac_periodic_parsed parsed;
+    int want_split, required, parse_rc;
+
+    memset(&parsed, 0, sizeof(parsed));
+    for (i = 0; i < AC_MAX_PROTS; i++)
+        pid_home[i] = -1;
+    for (i = 0; i < pl->count && i < AC_MAX_PROTS; i++) {
+        char home[PATH_MAX];
+        unsigned int h;
+
+        if (ac_resolve_pid_home(pl->items[i].pid, home, sizeof(home)) != 0) {
+            if (ac_errno_target_gone(errno))
+                pid_home[i] = -2;   /* inconclusive for this pid only */
+            continue;               /* other failures: system dirs only */
+        }
+        for (h = 0; h < nhomes; h++)
+            if (strcmp(homes[h], home) == 0)
+                break;
+        if (h == nhomes && nhomes < AC_MAX_PROTS) {
+            snprintf(homes[nhomes], sizeof(homes[nhomes]), "%s", home);
+            h = nhomes++;
+        }
+        pid_home[i] = (h < AC_MAX_PROTS) ? (int)h : -1;
+    }
+    for (i = 0; i < nhomes; i++) {
+        const char *suffixes[2] = { "/.config/vulkan/implicit_layer.d",
+                                    "/.local/share/vulkan/implicit_layer.d" };
+        unsigned int s;
+
+        for (s = 0; s < 2; s++) {
+            char *dir = NULL;
+            size_t need = strlen(homes[i]) + strlen(suffixes[s]) + 1;
+
+            dir = malloc(need);
+            if (!dir)
+                continue;
+            snprintf(dir, need, "%s%s", homes[i], suffixes[s]);
+            specs[nspec].dir = dir;
+            specs[nspec].owner_home = (int)i;
+            specs[nspec].owned = 1;
+            nspec++;
+        }
+    }
+    {
+        static const char *const system_dirs[] = {
+            "/etc/vulkan/implicit_layer.d",
+            "/usr/local/etc/vulkan/implicit_layer.d",
+            "/usr/share/vulkan/implicit_layer.d",
+            "/usr/local/share/vulkan/implicit_layer.d",
+        };
+        unsigned int s;
+
+        for (s = 0; s < sizeof(system_dirs) / sizeof(system_dirs[0]); s++) {
+            specs[nspec].dir = system_dirs[s];
+            specs[nspec].owner_home = -1;
+            specs[nspec].owned = 0;
+            nspec++;
+        }
+    }
+    if (ac_periodic_enumerate_manifests(specs, nspec, &manifests,
+                                        &nmanifests, &infos) < 0) {
+        logmsg(LOG_WARNING, "privsep: periodic implicit-layer pass "
+               "skipped (manifest enumeration: %s)", strerror(errno));
+        goto out;
+    }
+    for (i = 0; i < nspec; i++) {
+        total_present += infos[i].total_json;
+        if (infos[i].flood)
+            logmsg(LOG_WARNING, "periodic implicit-layer check: flood "
+                   "suspected: %u manifests in %s; checking the rest "
+                   "within this pass's bound",
+                   infos[i].total_json, specs[i].dir);
+    }
+    if (total_present > nmanifests)
+        logmsg(LOG_WARNING, "periodic implicit-layer check: %u manifests "
+               "present but only %u examined this pass (bound reached); "
+               "remainder carried by the flood findings above",
+               total_present, nmanifests);
+
+    want_split = ac_privsep_use_worker();
+    required = ac_privsep_required();
+    if (want_split) {
+        int before_consec = g_privsep_policy.consecutive_failures;
+        int before_fallback = g_privsep_policy.fallback_active;
+
+        parse_rc = ac_periodic_parse_manifests(manifests, nmanifests, 1,
+                                               &parsed);
+        if (parse_rc == 0) {
+            (void)ac_privsep_policy_step(&g_privsep_policy, required, 0);
+            if (before_consec > 0 || before_fallback) {
+                logmsg(LOG_INFO, "privsep: Vulkan worker recovered; "
+                       "split periodic parsing restored");
+                ac_privsep_publish_state();
+            }
+        } else if (parse_rc == -1) {
+            int saved = errno;
+            int action = ac_privsep_policy_step(&g_privsep_policy,
+                                                 required, 1);
+
+            if (action == AC_PRIVSEP_POLICY_FALLBACK && !before_fallback)
+                logmsg(LOG_ERR, "privsep: Vulkan worker failed %d "
+                       "consecutive passes (%s); periodic implicit-layer "
+                       "check falling back to monolithic parsing "
+                       "(isolation reduced)",
+                       g_privsep_policy.consecutive_failures,
+                       strerror(saved));
+            else
+                logmsg(LOG_WARNING, "privsep: Vulkan worker batch "
+                       "failed (%s); periodic implicit-layer pass %s "
+                       "(consecutive failures %d)",
+                       strerror(saved),
+                       action == AC_PRIVSEP_POLICY_FALLBACK
+                           ? "continues monolithically"
+                           : "inconclusive",
+                       g_privsep_policy.consecutive_failures);
+            ac_privsep_publish_state();
+            if (action == AC_PRIVSEP_POLICY_INCONCLUSIVE)
+                goto out;   /* baselines untouched, nothing reported */
+            ac_periodic_parsed_free(&parsed);
+            parse_rc = ac_periodic_parse_manifests(manifests, nmanifests,
+                                                   0, &parsed);
+            if (parse_rc != 0)
+                goto out;
+        } else {
+            goto out;       /* ENOMEM: retry next interval */
+        }
+    } else {
+        parse_rc = ac_periodic_parse_manifests(manifests, nmanifests, 0,
+                                               &parsed);
+        if (parse_rc != 0)
+            goto out;
+    }
+
+    for (i = 0; i < pl->count && i < AC_MAX_PROTS; i++) {
         struct ac_implicit_layer layers[AC_MAX_IMPLICIT_LAYERS];
-        int n = ac_scan_active_implicit_layers(pl.items[i].pid, layers,
-                                                AC_MAX_IMPLICIT_LAYERS);
+        struct ac_implicit_layer *found = NULL;
+        unsigned int total_active = 0, unknown = 0, excess, j;
+        unsigned int slot = AC_MAX_PROTS, free_slot = AC_MAX_PROTS;
         char names[512];
         size_t noff = 0;
-        unsigned int unknown = 0, j, slot = AC_MAX_PROTS, free_slot = AC_MAX_PROTS;
+        int n;
 
-        /* Inconclusive: the target exited or was replaced mid-scan, so this
-         * observation says nothing. Retry next interval and leave the
-         * layer-count baseline untouched. */
+        if (pid_home[i] == -2)
+            continue;   /* target identity inconclusive this pass */
+        if (parsed.count > 0) {
+            unsigned int nf = 0, k;
+
+            found = malloc((size_t)parsed.count * sizeof(*found));
+            if (!found)
+                continue;
+            for (k = 0; k < parsed.count; k++) {
+                if (parsed.owners[k] == -1 ||
+                    parsed.owners[k] == pid_home[i])
+                    found[nf++] = parsed.layers[k];
+            }
+            n = ac_filter_active_layers_counted(
+                pl->items[i].pid, found, nf, layers,
+                AC_MAX_IMPLICIT_LAYERS, &total_active);
+            free(found);
+        } else {
+            n = ac_filter_active_layers_counted(
+                pl->items[i].pid, NULL, 0, layers,
+                AC_MAX_IMPLICIT_LAYERS, &total_active);
+        }
+        /* Inconclusive: the target exited or was replaced mid-scan, so
+         * this observation says nothing.  Retry next interval and
+         * leave the layer-count baseline untouched. */
         if (n < 0)
             continue;
         for (j = 0; j < (unsigned int)n; j++) {
             const char *nm;
 
-            if (ac_layer_name_known(layers[j].name))
+            if (ac_layer_counts_known(&layers[j]))
                 continue;
             nm = layers[j].name[0] ? layers[j].name : "(unnamed)";
             noff += (size_t)snprintf(names + noff,
-                                      noff < sizeof(names) ? sizeof(names) - noff : 0,
-                                      "%s%s", unknown ? ", " : "", nm);
-            /* snprintf() returns the length it would have written, not the
-             * length actually written -- clamp so noff never grows past
-             * sizeof(names), which would otherwise make `names + noff`
-             * (formed unconditionally next iteration) point more than one
-             * element past the array's end: UB per C11 6.5.6p8 even without
-             * a dereference. */
+                                     noff < sizeof(names) ? sizeof(names) - noff : 0,
+                                     "%s%s", unknown ? ", " : "", nm);
+            /* snprintf() returns the length it would have written, not
+             * the length actually written -- clamp so noff never grows
+             * past sizeof(names) (see the identical guard in the CLI
+             * scan's history). */
             if (noff > sizeof(names))
                 noff = sizeof(names);
             unknown++;
         }
-
+        excess = total_active > (unsigned int)n
+                     ? total_active - (unsigned int)n : 0;
+        if (excess > 0) {
+            logmsg(LOG_WARNING, "pid %d (%s): %u active implicit Vulkan "
+                   "layer(s) beyond the %d-layer listing cap are not "
+                   "listed individually",
+                   pl->items[i].pid, pl->items[i].comm, excess,
+                   AC_MAX_IMPLICIT_LAYERS);
+            unknown += excess;  /* counted, never silently dropped */
+        }
         for (j = 0; j < AC_MAX_PROTS; j++) {
             if (g_implicit_layer_baseline[j].in_use &&
-                g_implicit_layer_baseline[j].pid == pl.items[i].pid) {
+                g_implicit_layer_baseline[j].pid == pl->items[i].pid) {
                 slot = j;
                 break;
             }
@@ -5406,7 +6600,7 @@ static void check_implicit_layers_periodic(void)
         }
         if (slot == AC_MAX_PROTS) {
             if (free_slot != AC_MAX_PROTS) {
-                g_implicit_layer_baseline[free_slot].pid = pl.items[i].pid;
+                g_implicit_layer_baseline[free_slot].pid = pl->items[i].pid;
                 g_implicit_layer_baseline[free_slot].count = unknown;
                 g_implicit_layer_baseline[free_slot].in_use = 1;
             }
@@ -5416,9 +6610,33 @@ static void check_implicit_layers_periodic(void)
             logmsg(LOG_WARNING, "pid %d (%s): %u unrecognized implicit Vulkan "
                    "layer(s) active (%s) -- not in the known-overlay "
                    "allowlist; informational only, not a verdict on its own",
-                   pl.items[i].pid, pl.items[i].comm, unknown, names);
+                   pl->items[i].pid, pl->items[i].comm, unknown, names);
         g_implicit_layer_baseline[slot].count = unknown;
     }
+
+out:
+    ac_periodic_parsed_free(&parsed);
+    if (manifests) {
+        for (i = 0; i < nmanifests; i++)
+            free(manifests[i].path);
+        free(manifests);
+    }
+    free(infos);
+    for (i = 0; i < nspec; i++)
+        if (specs[i].owned)
+            free((void *)specs[i].dir);
+}
+
+static void check_implicit_layers_periodic(void)
+{
+    struct ac_prot_list pl;
+
+    memset(&pl, 0, sizeof(pl));
+    if (ioctl(dev_fd, AC_IOCTL_LIST_PROTECTED, &pl) < 0)
+        return;
+    pl.count = clamp_prot_count(pl.count);
+    implicit_layer_baseline_forget_stale(&pl);
+    ac_periodic_implicit_pass(&pl);
 }
 
 static int ac_implicit_layer_check_interval(void)
@@ -6841,6 +8059,7 @@ static int cmd_start(int argc, char **argv)
         else
             logmsg(LOG_INFO, "privsep: Vulkan JSON worker mode: %s",
                    ac_privsep_mode_name(privsep_mode));
+        ac_privsep_publish_state();
     }
     {
         struct ac_proc_id self;

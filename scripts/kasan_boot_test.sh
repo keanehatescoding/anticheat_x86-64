@@ -306,6 +306,47 @@ elif [ "\$privsep_scan_rc" -eq 0 ] && ! printf '%s' "\$privsep_scan_output" | gr
 else
     echo "AC_KASAN_BOOT: privsep worker FAIL"
 fi
+# #34 slice 2 periodic split: run the real daemon briefly at a 1 s
+# implicit-layer interval with AC_PRIVSEP=required (no monolithic
+# fallback may invent the result).  The first pass sees an empty
+# scanned directory (baseline 0 for the already-protected sleep pid);
+# an unknown fixture layer then appears and a later pass must warn
+# on the baseline growth -- proof the periodic path itself parsed
+# via the batch worker, not only the one-shot scan above.
+periodic_fixture_ok=1
+periodic_mount_ok=0
+periodic_log=/tmp/ac-periodic.log
+if mount -t tmpfs tmpfs /usr/local/share 2>/dev/null; then
+    periodic_mount_ok=1
+else
+    periodic_fixture_ok=0
+fi
+if [ "\$periodic_mount_ok" -eq 1 ] && ! mkdir -p /usr/local/share/vulkan/implicit_layer.d 2>/dev/null; then
+    periodic_fixture_ok=0
+fi
+: > "\$periodic_log"
+if [ "\$periodic_fixture_ok" -eq 1 ]; then
+    AC_IMPLICIT_LAYER_CHECK_INTERVAL=1 AC_PRIVSEP=required ./anticheat start >"\$periodic_log" 2>&1 &
+    periodic_pid=\$!
+    sleep 4
+    if ! printf '%s\n' '{"name":"VK_LAYER_AC_KASAN_PERIODIC_UNKNOWN","library_path":"/tmp/ac_kasan_periodic.so"}' > /usr/local/share/vulkan/implicit_layer.d/ac-kasan-periodic.json; then
+        periodic_fixture_ok=0
+    fi
+    sleep 4
+    kill \$periodic_pid 2>/dev/null
+    wait \$periodic_pid 2>/dev/null
+fi
+if [ "\$periodic_mount_ok" -eq 1 ]; then
+    umount /usr/local/share 2>/dev/null
+fi
+cat "\$periodic_log"
+if [ "\$periodic_fixture_ok" -ne 1 ]; then
+    echo "AC_KASAN_BOOT: privsep periodic fixture setup FAIL"
+elif grep -q "unrecognized implicit Vulkan" "\$periodic_log" && grep -q "VK_LAYER_AC_KASAN_PERIODIC_UNKNOWN" "\$periodic_log"; then
+    echo "AC_KASAN_BOOT: privsep periodic ok"
+else
+    echo "AC_KASAN_BOOT: privsep periodic FAIL"
+fi
 ./anticheat scan --pid \$\$ --check-preload
 echo "AC_KASAN_BOOT: scan --check-preload exited \$?"
 ./anticheat scan --pid \$\$ --check-vklayers
@@ -432,6 +473,18 @@ if grep -q "AC_KASAN_BOOT: privsep worker FAIL" "$CONSOLE_LOG"; then
 fi
 if ! grep -q "AC_KASAN_BOOT: privsep worker ok" "$CONSOLE_LOG"; then
     echo "FAIL: payload completed without AC_KASAN_BOOT: privsep worker ok. See $CONSOLE_LOG." >&2
+    exit 1
+fi
+if grep -q "AC_KASAN_BOOT: privsep periodic fixture setup FAIL" "$CONSOLE_LOG"; then
+    echo "FAIL: KASAN privsep periodic fixture setup failed in the VM (tmpfs/mkdir/daemon run), not a worker failure. See $CONSOLE_LOG." >&2
+    exit 1
+fi
+if grep -q "AC_KASAN_BOOT: privsep periodic FAIL" "$CONSOLE_LOG"; then
+    echo "FAIL: periodic split-mode daemon pass did not warn on baseline growth in the VM (AC_KASAN_BOOT: privsep periodic FAIL). See $CONSOLE_LOG." >&2
+    exit 1
+fi
+if ! grep -q "AC_KASAN_BOOT: privsep periodic ok" "$CONSOLE_LOG"; then
+    echo "FAIL: payload completed without AC_KASAN_BOOT: privsep periodic ok. See $CONSOLE_LOG." >&2
     exit 1
 fi
 

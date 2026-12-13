@@ -344,7 +344,10 @@ static void test_vklayer_worker(void)
     out.reserved = AC_VKLAYER_FLAG_DISABLE_ENV_UNTRUSTED;
     CHECK(ac_vklayer_output_valid(&out, 0),
           "untrusted flag on a match with a key accepted");
-    out.reserved = 2;   /* any reserved bit beyond bit 0 */
+    out.reserved = AC_VKLAYER_FLAG_NAME_UNTRUSTED;
+    CHECK(ac_vklayer_output_valid(&out, 0),
+          "name-untrusted flag on a match with a name accepted");
+    out.reserved = 4;   /* any reserved bit beyond bits 0..1 */
     CHECK(!ac_vklayer_output_valid(&out, 0), "malformed worker reply rejected");
     /* Start from a genuinely valid no-match reply (zeroed fields with
      * proper terminators, built by the worker itself) and set ONLY
@@ -697,6 +700,96 @@ static void test_layer_env_verdict(void)
               cases[i].msg);
 }
 
+/* Periodic-conversion policy (#144 slice 2): the consecutive-failure
+ * state machine driven with injected pass results, the operator
+ * state file publish/read round trip, and monolithic name/disable
+ * trust (a sanitized-equivalent or field-filling name must never
+ * count as a known layer; an untrusted disable key never suppresses). */
+static void test_privsep_policy(void)
+{
+    struct ac_privsep_policy_state pol;
+
+    memset(&pol, 0, sizeof(pol));
+    CHECK(ac_privsep_policy_step(&pol, 0, 1) ==
+              AC_PRIVSEP_POLICY_INCONCLUSIVE &&
+          pol.consecutive_failures == 1 && !pol.fallback_active,
+          "auto policy: first failure inconclusive");
+    CHECK(ac_privsep_policy_step(&pol, 0, 1) ==
+              AC_PRIVSEP_POLICY_INCONCLUSIVE &&
+          pol.consecutive_failures == 2 && !pol.fallback_active,
+          "auto policy: second failure inconclusive");
+    CHECK(ac_privsep_policy_step(&pol, 0, 1) ==
+              AC_PRIVSEP_POLICY_FALLBACK && pol.fallback_active &&
+          pol.consecutive_failures == 3,
+          "auto policy: third consecutive failure falls back");
+    CHECK(ac_privsep_policy_step(&pol, 0, 1) ==
+              AC_PRIVSEP_POLICY_FALLBACK && pol.fallback_active,
+          "auto policy: fallback persists while failures continue");
+    CHECK(ac_privsep_policy_step(&pol, 0, 0) ==
+              AC_PRIVSEP_POLICY_SPLIT &&
+          pol.consecutive_failures == 0 && !pol.fallback_active,
+          "auto policy: first success resets and restores split");
+
+    memset(&pol, 0, sizeof(pol));
+    CHECK(ac_privsep_policy_step(&pol, 1, 1) ==
+              AC_PRIVSEP_POLICY_INCONCLUSIVE,
+          "required policy: failure inconclusive");
+    CHECK(ac_privsep_policy_step(&pol, 1, 1) ==
+              AC_PRIVSEP_POLICY_INCONCLUSIVE &&
+          ac_privsep_policy_step(&pol, 1, 1) ==
+              AC_PRIVSEP_POLICY_INCONCLUSIVE &&
+          !pol.fallback_active,
+          "required policy: never falls back");
+
+    {
+        char state_path[128];
+        char mode[64];
+        int consec = -1, fallback = -1;
+        pid_t pid_seen = -1;
+
+        snprintf(state_path, sizeof(state_path),
+                 "/tmp/ac_privsep_state_test_%ld.state", (long)getpid());
+        g_privsep_state_path = state_path;
+        CHECK(ac_privsep_state_publish("split", 2, 0, getpid()) == 0,
+              "state file publish succeeds");
+        CHECK(ac_privsep_state_read(mode, sizeof(mode), &consec,
+                                    &fallback, &pid_seen) == 0 &&
+              strcmp(mode, "split") == 0 && consec == 2 &&
+              fallback == 0 && pid_seen == getpid(),
+              "state file read back: mode, count, fallback, pid");
+        CHECK(ac_privsep_state_publish("split", 3, 1, getpid()) == 0 &&
+              ac_privsep_state_read(mode, sizeof(mode), &consec,
+                                    &fallback, &pid_seen) == 0 &&
+              consec == 3 && fallback == 1,
+              "state file publish on fallback transition");
+        unlink(state_path);
+        g_privsep_state_path = "/run/anticheat/privsep.state";
+    }
+
+    {
+        static const char bad_name[] =
+            "{\"name\":\"VK_LAYER_MANGOHUD\xff\" ,\"library_path\":\"/tmp/x.so\"}";
+        static const char good_name[] =
+            "{\"name\":\"VK_LAYER_MANGOHUD_overlay\",\"library_path\":\"/tmp/x.so\","
+            "\"disable_environment\":{\"DISABLE_OK\":\"1\"}}";
+        struct ac_implicit_layer layer;
+
+        memset(&layer, 0, sizeof(layer));
+        CHECK(ac_layer_from_manifest_monolithic(
+                  bad_name, sizeof(bad_name) - 1, &layer) == 1 &&
+              (layer.flags & AC_LAYER_NAME_UNTRUSTED) &&
+              !ac_layer_counts_known(&layer),
+              "monolithic invalid-byte name never counts as known");
+        memset(&layer, 0, sizeof(layer));
+        CHECK(ac_layer_from_manifest_monolithic(
+                  good_name, sizeof(good_name) - 1, &layer) == 1 &&
+              !(layer.flags & AC_LAYER_NAME_UNTRUSTED) &&
+              ac_layer_counts_known(&layer) &&
+              strcmp(layer.disable_env, "DISABLE_OK") == 0,
+              "monolithic ordinary name and key stay trusted");
+    }
+}
+
 /* Runs the #29 robustness checks against the daemon's own helpers (the .c
  * is #included above): event-time formatting, the bounded resolver-child
  * reap, and environ parsing -- repeated names, value truncation, an empty
@@ -733,6 +826,7 @@ int main(int argc, char **argv)
     test_privsep_mode();
     test_vklayer_reap_slots();
     test_layer_env_verdict();
+    test_privsep_policy();
 
     /* --- format_event_time: ordinary timestamps render as a clock --- */
     memset(ts, 'X', sizeof(ts));
