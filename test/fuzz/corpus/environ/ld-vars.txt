@@ -1,5 +1,0 @@
-PATH=/usr/local/bin:/usr/bin
-LD_PRELOAD=/tmp/evil.so
-HOME=/home/player
-LD_AUDIT=/tmp/audit.so
-VK_INSTANCE_LAYERS=VK_LAYER_EXAMPLE_overlay
