@@ -281,6 +281,18 @@ test/daemon_robustness_test: test/daemon_robustness_test.c src/anticheat_daemon.
 test/libwaitpid_eintr_fault.so: test/waitpid_eintr_fault.c
 	$(CC) $(CFLAGS) -shared -fPIC -o $@ test/waitpid_eintr_fault.c -ldl
 
+# #34 privsep real-privilege test: proves the sandboxed Vulkan JSON
+# worker (uid/gid drop, capability clearing, no_new_privs, seccomp,
+# fexecve) with real privileges -- blocked-worker /proc status,
+# SIGSYS canaries, hung-worker self-kill, and round-trip equivalence
+# with monolithic parsing. Must run as root (sudo/pkexec); NOT in
+# `make ci` (the unprivileged mock suite runs monolithic instead).
+vklayer-privsep-test: test/vklayer_privsep_test
+	sudo ./test/vklayer_privsep_test
+
+test/vklayer_privsep_test: test/vklayer_privsep_test.c src/anticheat_daemon.c src/sha256.c src/sha256.h src/anticheat.h src/ac_open.c src/ac_open.h
+	$(CC) $(CFLAGS) -o $@ test/vklayer_privsep_test.c src/sha256.c src/ac_open.c -ldl $(LDFLAGS)
+
 # pagination/cap smoke test (Phase 5.4): mock returns n_vmas=5000, n_mods=1100,
 # n_events=70 when AC_MOCK_PAGINATION=1; pagination_test proves begin/get/end
 # truncation and AC_GET_EVENTS_MAX_BLOCK_MS clamping.
@@ -314,7 +326,7 @@ ci:
 
 clean:
 	@if [ -d $(KDIR) ]; then $(MAKE) -C $(KDIR) M=$(PWD) clean; fi
-	rm -f anticheat test/ac_open_regular_test test/ac_open_proc_regular_real test/libmock_anticheat.so test/priv_drop_test test/render_hook_test test/mount_ns_probe test/anon_exec_test test/thread_exit_migration_test test/thread_spawn_after_protect_test test/clone_vm_exec_test test/process_vm_test test/pagination_test test/ioctl_fuzz test/baseline_test test/ac_report_status_test test/ac_report_url_test test/daemon_robustness_test test/libwaitpid_eintr_fault.so
+	rm -f anticheat test/ac_open_regular_test test/ac_open_proc_regular_real test/libmock_anticheat.so test/priv_drop_test test/render_hook_test test/mount_ns_probe test/anon_exec_test test/thread_exit_migration_test test/thread_spawn_after_protect_test test/clone_vm_exec_test test/process_vm_test test/pagination_test test/ioctl_fuzz test/baseline_test test/ac_report_status_test test/ac_report_url_test test/daemon_robustness_test test/libwaitpid_eintr_fault.so test/vklayer_privsep_test
 	rm -rf test/lld
 
 install: all
@@ -344,4 +356,4 @@ install-deck: all
 uninstall-deck:
 	rm -rf $(DECK_PREFIX)
 
-.PHONY: all module daemon mock ac-open-regular-test real-test test-mock priv-drop-test render-hook-test lld-render-lib mount-ns-test thread-exit-migration-test thread-spawn-after-protect-test clone-vm-exec-test process-vm-test pagination-test ioctl-fuzz baseline-test ac-report-status-test ac-report-url-test daemon-robustness-test ci clean install uninstall install-deck uninstall-deck
+.PHONY: all module daemon mock ac-open-regular-test real-test test-mock priv-drop-test render-hook-test lld-render-lib mount-ns-test thread-exit-migration-test thread-spawn-after-protect-test clone-vm-exec-test process-vm-test pagination-test ioctl-fuzz baseline-test ac-report-status-test ac-report-url-test daemon-robustness-test vklayer-privsep-test ci clean install uninstall install-deck uninstall-deck

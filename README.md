@@ -439,6 +439,41 @@ only reported. Verified directly, not just reasoned about: a truncated,
 syntactically-broken manifest and 500 bytes of raw random data dropped in
 the same directory don't crash or hang the check, they're just skipped.
 
+**Manifest parsing runs in a short-lived sandboxed worker (#34).** The
+one-shot `scan --check-implicit-layers` path no longer parses manifest
+bytes in the privileged daemon: each manifest (at most 64 KiB) is sent
+over a socketpair to a re-exec of the daemon binary running as uid/gid
+65534 (`nobody`) with all capabilities cleared (bounding and
+ambient sets included), `no_new_privs`, an empty environment, no other
+open file descriptors, a kill-on-violation seccomp filter, and a 1-second
+self-kill (`alarm()` plus a hard `RLIMIT_CPU`); the parent validates the
+fixed-shape reply strictly and reaps the worker without ever hanging.
+Content can never make the result inconclusive — invalid UTF-8 bytes are
+sanitized to `?` by the worker and empty fields are still listed, exactly
+as the legacy parser listed them; only sandbox/transport failures are
+inconclusive. Which mode was used is printed by the scan itself
+(`Implicit Vulkan-layer check (privsep: split)`), by `anticheat status`,
+and in the daemon's startup log. Two environment variables control it,
+checked per process and reported by name:
+`AC_PRIVSEP=auto` (default) probes the sandbox once at startup with a
+real round trip and, if the host cannot run it (no
+`CAP_SETUID`/`CAP_SETGID`/`CAP_SETPCAP`, no unprivileged uid), prints a
+loud warning and falls back to in-process monolithic parsing so detection
+is retained; `AC_PRIVSEP=required` forbids that fallback (worker failures
+are inconclusive instead); `AC_PRIVSEP=off` selects monolithic parsing.
+`AC_VKLAYER_SPLIT=0` (also `off`/`no`/`false`/`monolithic`/`emergency`) is
+the emergency off-switch for monolithic parsing when `AC_PRIVSEP` is unset,
+and unrecognized values fail safe toward isolation. Two plain facts about
+the worker identity: uid/gid 65534 is the shared conventional `nobody`
+identity, not a unique dedicated account — the isolation comes from zero
+capabilities, seccomp, and the post-exec non-dumpable flag (which blocks
+same-uid ptrace), not from uid uniqueness; and the installed daemon binary
+must be world-executable (mode `0755`, as `make install` and the packages
+install it), because the worker `fexecve`s it as uid 65534 after dropping
+privileges — a `0700` install makes the probe fail with `EACCES` and the
+check silently degrades to the monolithic fallback above. Periodic checks
+are not converted and still parse monolithically.
+
 **A small, explicitly non-exhaustive allowlist** of common legitimate
 overlay/vendor layer name prefixes (MangoHud, `vkBasalt`, RenderDoc,
 LatencyFleX, Steam's overlay and Fossilize layers, and the GPU-vendor/Khronos
