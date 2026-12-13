@@ -312,10 +312,16 @@ fi
 # scanned directory (baseline 0 for the already-protected sleep pid);
 # an unknown fixture layer then appears and a later pass must warn
 # on the baseline growth -- proof the periodic path itself parsed
-# via the batch worker, not only the one-shot scan above.
+# via the batch worker, not only the one-shot scan above.  The log
+# lives in /var/tmp (/tmp itself is read-only in the guest, which
+# silently ate the daemon's redirect on the first KASAN run) and
+# the daemon runs --foreground: daemonized, it would redirect
+# stderr to /var/log/anticheat.log and $! would be a short-lived
+# parent pid, so neither the grep nor the kill below would mean
+# anything.
 periodic_fixture_ok=1
 periodic_mount_ok=0
-periodic_log=/tmp/ac-periodic.log
+periodic_log=/var/tmp/ac-periodic.log
 if mount -t tmpfs tmpfs /usr/local/share 2>/dev/null; then
     periodic_mount_ok=1
 else
@@ -324,15 +330,15 @@ fi
 if [ "\$periodic_mount_ok" -eq 1 ] && ! mkdir -p /usr/local/share/vulkan/implicit_layer.d 2>/dev/null; then
     periodic_fixture_ok=0
 fi
-: > "\$periodic_log"
+: > "\$periodic_log" 2>/dev/null || periodic_fixture_ok=0
 if [ "\$periodic_fixture_ok" -eq 1 ]; then
-    AC_IMPLICIT_LAYER_CHECK_INTERVAL=1 AC_PRIVSEP=required ./anticheat start >"\$periodic_log" 2>&1 &
+    AC_IMPLICIT_LAYER_CHECK_INTERVAL=1 AC_PRIVSEP=required ./anticheat start --foreground >"\$periodic_log" 2>&1 &
     periodic_pid=\$!
-    sleep 4
+    sleep 5
     if ! printf '%s\n' '{"name":"VK_LAYER_AC_KASAN_PERIODIC_UNKNOWN","library_path":"/tmp/ac_kasan_periodic.so"}' > /usr/local/share/vulkan/implicit_layer.d/ac-kasan-periodic.json; then
         periodic_fixture_ok=0
     fi
-    sleep 4
+    sleep 6
     kill \$periodic_pid 2>/dev/null
     wait \$periodic_pid 2>/dev/null
 fi
