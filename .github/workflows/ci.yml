@@ -222,12 +222,20 @@ jobs:
             -max_total_time=20 -max_len=1048576 -rss_limit_mb=1024 \
             -artifact_prefix="$RUNNER_TEMP/fuzz-crashes/elf-"
 
-      - name: Upload crashing inputs on failure
-        if: ${{ failure() || cancelled() }}
+      # Crash inputs are uploaded only for PR runs, where a crash is
+      # almost certainly a regression the PR itself introduced. The
+      # artifact (and the sanitizer stack in this job's log) is
+      # readable by any signed-in GitHub user while it exists -- the
+      # repo is public -- so retention is short (7 days); a push-run
+      # crash is handled as a security report instead (see
+      # "Triaging a crash" in test/fuzz/README.md), not uploaded here.
+      - name: Upload crashing inputs on failure (PR runs only)
+        if: ${{ (failure() || cancelled()) && github.event_name == 'pull_request' }}
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
         with:
           name: parser-fuzz-crashes
           path: ${{ runner.temp }}/fuzz-crashes/
+          retention-days: 7
           if-no-files-found: ignore
 
   # --- kernel module: compile smoke test against a pinned modern tree ---

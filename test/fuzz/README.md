@@ -69,7 +69,8 @@ there; thousands of generated units do not).
   `restore-keys`) and uploaded as the `parser-fuzz-corpus` artifact
   on success, so each night starts from everything previous nights
   discovered. Crashing inputs are uploaded as the
-  `parser-fuzz-crashes` artifact on failure.
+  `parser-fuzz-crashes` artifact on failure (7-day retention; the
+  per-push job uploads PR runs only — see step 6 under Triaging).
 
 ## Triaging a crash
 
@@ -100,3 +101,15 @@ there; thousands of generated units do not).
 5. A crash that only reproduces under a mis-set-up harness (e.g.
    environ input without the terminating NUL production guarantees)
    is a harness bug — fix the harness, not the parser.
+6. Failed nightly runs are security reports until proven otherwise.
+   The `parser-fuzz-crashes` artifact and the sanitizer stack trace
+   in the job log are readable by any signed-in GitHub user while
+   they exist (this repo is public), so a nightly crash would
+   disclose an unpatched bug: download the artifact promptly, delete
+   the run (maintainers can), and report privately per step 3.
+   Mitigations in place: crash artifacts carry a 7-day retention
+   (nightly, and per-push uploads are PR-only, where a crash is
+   almost certainly a regression the PR introduced). Shortening the
+   log-trace exposure further would need encrypted artifacts, which
+   is not worth building now — prompt deletion after a nightly
+   failure is the control.

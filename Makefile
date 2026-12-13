@@ -329,13 +329,18 @@ test/fuzz_elf: test/fuzz/fuzz_elf.c src/anticheat_daemon.c src/sha256.c src/sha2
 # with the symbol names fuzz_elf looks up), generated into the build
 # tree so no binary blob is committed. libFuzzer mutates from there.
 # Committed minimized ELF regression seeds (test/fuzz/corpus/elf/*.so)
-# are copied in alongside, no-clobber, so per-push CI fuzzes them too.
+# are copied in alongside so per-push CI fuzzes them too. The copy
+# lives on the phony target, not the file rule: a file rule would be
+# skipped as up-to-date on incremental local builds and newly added
+# or changed committed seeds would silently go missing locally
+# (clean CI builds were never affected).
 fuzz-elf-seed: test/fuzz/corpus-build/elf/seed.so
+	@mkdir -p test/fuzz/corpus-build/elf
+	@cp test/fuzz/corpus/elf/*.so test/fuzz/corpus-build/elf/ 2>/dev/null || true
 
 test/fuzz/corpus-build/elf/seed.so: test/fuzz/elf_seed.c
 	@mkdir -p $(dir $@)
 	$(CC) -O2 -fPIC -shared -o $@ $<
-	@cp -n test/fuzz/corpus/elf/*.so $(dir $@)/ 2>/dev/null || true
 
 # pagination/cap smoke test (Phase 5.4): mock returns n_vmas=5000, n_mods=1100,
 # n_events=70 when AC_MOCK_PAGINATION=1; pagination_test proves begin/get/end

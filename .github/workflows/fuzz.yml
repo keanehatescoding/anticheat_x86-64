@@ -104,12 +104,23 @@ jobs:
           path: test/fuzz/corpus-build/live
           key: parser-fuzz-corpus-${{ steps.corpusdate.outputs.today }}-${{ github.run_id }}
 
+      # A nightly crash is a suspected security bug until proven
+      # otherwise. Both this artifact and the sanitizer stack trace in
+      # the job log above are readable by any signed-in GitHub user
+      # while they exist (this repo is public): say so plainly, keep
+      # retention short (7 days), and treat a failed nightly run as a
+      # security report -- download the artifact promptly, delete the
+      # run (maintainers can), and report privately per SECURITY.md
+      # (see "Triaging a crash" in test/fuzz/README.md). Shortening
+      # the log-trace exposure further would need encrypted artifacts,
+      # which is not worth building now.
       - name: Upload crashing inputs on failure
         if: ${{ failure() || cancelled() }}
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
         with:
           name: parser-fuzz-crashes
           path: ${{ runner.temp }}/fuzz-crashes/
+          retention-days: 7
           if-no-files-found: ignore
 
       # The evolved corpus on success, nightly only (per-push CI does
