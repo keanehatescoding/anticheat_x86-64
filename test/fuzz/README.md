@@ -64,13 +64,16 @@ there; thousands of generated units do not).
 - Nightly (`.github/workflows/fuzz.yml`): 600 s per harness, or a
   `workflow_dispatch` input of your choosing. Coverage accumulates
   across runs: the evolved corpus (seeded from the committed corpora,
-  then layered with the cache) is persisted via `actions/cache`
-  (keyed by date + run id, restored from the most recent entry via
-  `restore-keys`) and uploaded as the `parser-fuzz-corpus` artifact
-  on success, so each night starts from everything previous nights
-  discovered. Crashing inputs are uploaded as the
-  `parser-fuzz-crashes` artifact on failure (7-day retention; the
-  per-push job uploads PR runs only — see step 6 under Triaging).
+  then layered with the cache) is persisted only via `actions/cache`
+  (keyed by date + run id + attempt, restored from the most recent
+  entry via `restore-keys`), so each night starts from everything
+  previous nights discovered. It is deliberately never uploaded as a
+  downloadable artifact: artifacts are readable by any signed-in
+  GitHub user, while cache contents are not, so an earlier run cannot
+  disclose a corpus input that later turns out to crash a parser.
+  Crashing inputs are uploaded as the `parser-fuzz-crashes` artifact
+  on failure (7-day retention; the per-push job uploads PR runs only
+  — see step 6 under Triaging).
 
 ## Triaging a crash
 
@@ -95,9 +98,10 @@ there; thousands of generated units do not).
    copies those into the generated corpus per-push CI fuzzes, and the
    nightly preparation copies them into the live corpus (see
    `corpus/elf/README.md`). Do not commit the nightly evolved corpus
-   wholesale — the cache and the nightly `parser-fuzz-corpus`
-   artifact carry it; promote individual units only deliberately,
-   e.g. a minimized reproducer or a unit covering a path the seeds miss.
+   wholesale — the Actions cache carries it (there is no corpus
+   artifact to recover it from); promote individual units only
+   deliberately, e.g. a minimized reproducer or a unit covering a
+   path the seeds miss.
 5. A crash that only reproduces under a mis-set-up harness (e.g.
    environ input without the terminating NUL production guarantees)
    is a harness bug — fix the harness, not the parser.
@@ -106,10 +110,13 @@ there; thousands of generated units do not).
    in the job log are readable by any signed-in GitHub user while
    they exist (this repo is public), so a nightly crash would
    disclose an unpatched bug: download the artifact promptly, delete
-   the run (maintainers can), and report privately per step 3.
-   Mitigations in place: crash artifacts carry a 7-day retention
-   (nightly, and per-push uploads are PR-only, where a crash is
-   almost certainly a regression the PR introduced). Shortening the
-   log-trace exposure further would need encrypted artifacts, which
-   is not worth building now — prompt deletion after a nightly
-   failure is the control.
+   the run (maintainers can), and report privately per step 3. That
+   is the whole cleanup: the evolved corpus lives only in the
+   Actions cache, which outside users cannot download, and successful
+   runs upload no corpus artifact, so no earlier run can still
+   disclose the crashing input. Mitigations in place: crash artifacts
+   carry a 7-day retention (nightly, and per-push uploads are
+   PR-only, where a crash is almost certainly a regression the PR
+   introduced). Shortening the log-trace exposure further would need
+   encrypted artifacts, which is not worth building now — prompt
+   deletion after a nightly failure is the control.

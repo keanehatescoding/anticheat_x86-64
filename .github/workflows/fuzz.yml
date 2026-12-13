@@ -7,11 +7,14 @@ name: Parser fuzz (nightly)
 # regressions a new commit introduces with high probability but not to
 # explore deeply. This workflow runs each harness for 10 minutes
 # nightly (and on demand, with a configurable budget) so coverage
-# accumulates over time: the evolved corpus is persisted in the cache
-# (keyed by date + run id, restored from the most recent entry via
-# restore-keys) and also uploaded as an artifact on success, so each
-# night starts from everything previous nights discovered instead of
-# re-exploring from the committed seeds. Per-push CI deliberately
+# accumulates over time: the evolved corpus is persisted only in the
+# cache (keyed by date + run id + attempt, restored from the most
+# recent entry via restore-keys), so each night starts from
+# everything previous nights discovered instead of re-exploring from
+# the committed seeds. It is deliberately never uploaded as a
+# downloadable artifact: cache contents are not readable by outside
+# users, so an evolved corpus input that later crashes a replay
+# cannot be fetched from an earlier run's artifact. Per-push CI deliberately
 # starts from the committed seeds only. A sanitizer abort (or a
 # violated fuzz_manifest property assertion) fails the job and uploads
 # the crashing input; triage per test/fuzz/README.md.
@@ -23,6 +26,14 @@ on:
       fuzz_seconds:
         description: "Seconds to fuzz each harness"
         default: "600"
+
+# Serialize runs: the nightly schedule and a manual dispatch must not
+# evolve the corpus concurrently from the same cache snapshot and then
+# lose one run's additions when the next restore picks only the most
+# recent save. Queue instead of cancelling.
+concurrency:
+  group: parser-fuzz-nightly
+  cancel-in-progress: false
 
 permissions:
   contents: read
@@ -51,13 +62,15 @@ jobs:
       # over it below: fresh seeds must replace stale same-named cached
       # copies (including the generated ELF seed.so), while cache-only
       # evolved units (hash-named) remain. The save step below writes
-      # a new entry keyed by date + run id, so saves never collide with
-      # an existing key; GitHub evicts old entries LRU-side.
+      # a new entry keyed by date + run id + attempt, so saves never
+      # collide with an existing key (a same-day rerun keeps the run
+      # id but gets a fresh attempt); GitHub evicts old entries
+      # LRU-side.
       - name: Restore the evolved fuzz corpus cache
         uses: actions/cache/restore@v4
         with:
           path: test/fuzz/corpus-build/live
-          key: parser-fuzz-corpus-${{ steps.corpusdate.outputs.today }}-${{ github.run_id }}
+          key: parser-fuzz-corpus-${{ steps.corpusdate.outputs.today }}-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: |
             parser-fuzz-corpus-
 
@@ -102,7 +115,7 @@ jobs:
         uses: actions/cache/save@v4
         with:
           path: test/fuzz/corpus-build/live
-          key: parser-fuzz-corpus-${{ steps.corpusdate.outputs.today }}-${{ github.run_id }}
+          key: parser-fuzz-corpus-${{ steps.corpusdate.outputs.today }}-${{ github.run_id }}-${{ github.run_attempt }}
 
       # A nightly crash is a suspected security bug until proven
       # otherwise. Both this artifact and the sanitizer stack trace in
@@ -123,16 +136,11 @@ jobs:
           retention-days: 7
           if-no-files-found: ignore
 
-      # The evolved corpus on success, nightly only (per-push CI does
-      # not upload one): a durable copy outside the 10 GB cache quota,
-      # and the place to recover interesting units from. Promoting an
-      # individual file into the committed seeds is a deliberate manual
-      # step -- see "Triaging a crash" in test/fuzz/README.md.
-      - name: Upload the evolved fuzz corpus on success
-        if: ${{ success() }}
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
-        with:
-          name: parser-fuzz-corpus
-          path: test/fuzz/corpus-build/live
-          retention-days: 30
-          if-no-files-found: warn
+      # Deliberately no evolved-corpus artifact upload: artifacts are
+      # downloadable by any signed-in GitHub user, so a corpus input
+      # that later turns out to crash a parser would have been
+      # disclosed by every earlier successful run's artifact. The
+      # cache above is the corpus's only persistence, and outside
+      # users cannot download cache contents. Promoting an individual
+      # file into the committed seeds is a deliberate manual step --
+      # see "Triaging a crash" in test/fuzz/README.md.
