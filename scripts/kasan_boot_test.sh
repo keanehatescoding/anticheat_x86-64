@@ -316,9 +316,11 @@ fi
 # lives in /var/tmp (/tmp itself is read-only in the guest, which
 # silently ate the daemon's redirect on the first KASAN run) and
 # the daemon runs --foreground: daemonized, it would redirect
-# stderr to /var/log/anticheat.log and $! would be a short-lived
-# parent pid, so neither the grep nor the kill below would mean
-# anything.
+# stderr to /var/log/anticheat.log and the captured background pid
+# would be a short-lived parent, so neither the grep nor the kill
+# below would mean anything.  (No literal dollar-bang in comments
+# here: this payload heredoc is unquoted, so the host shell would
+# expand it at generation time.)
 periodic_fixture_ok=1
 periodic_mount_ok=0
 periodic_log=/var/tmp/ac-periodic.log
