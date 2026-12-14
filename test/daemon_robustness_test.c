@@ -743,7 +743,7 @@ static void test_privsep_policy(void)
 
     {
         /* The publish directory must be owned by the publishing euid
-         * (root-owned /run/anticheat for the daemon), so the test
+         * (root-owned /var/lib/anticheat for the daemon), so the test
          * publishes into its own freshly created directory. */
         char state_dir[] = "/tmp/ac_privsep_state_test_XXXXXX";
         char state_path[256];
@@ -832,9 +832,88 @@ static void test_privsep_policy(void)
                                     &fallback, &pid_seen) < 0,
               "state file read refuses a symlink (O_NOFOLLOW)");
         unlink(link_path);
+        /* A FIFO at the state path must be rejected without blocking:
+         * the reader opens O_NONBLOCK, then the regular-file check
+         * rejects it.  Without O_NONBLOCK this open would block until a
+         * writer appeared, hanging status forever. */
+        {
+            char fifo_path[256];
+
+            snprintf(fifo_path, sizeof(fifo_path), "%s/fifo.state",
+                     state_dir);
+            CHECK(mkfifo(fifo_path, 0600) == 0,
+                  "state file FIFO fixture");
+            g_privsep_state_path = fifo_path;
+            CHECK(ac_privsep_state_read(mode, sizeof(mode), &consec,
+                                        &fallback, &pid_seen) < 0,
+                  "state file read refuses a FIFO without blocking");
+            unlink(fifo_path);
+            g_privsep_state_path = state_path;
+        }
         unlink(state_path);
         rmdir(state_dir);
-        g_privsep_state_path = "/run/anticheat/privsep.state";
+        g_privsep_state_path = "/var/lib/anticheat/privsep.state";
+    }
+
+    {
+        /* Reader trust is by ownership: a root-owned record is trusted
+         * by a non-root reader (only root can create it in the daemon's
+         * state directory), a record owned by any other account is
+         * not, and group/other-writable or non-regular files are never
+         * trusted.  Synthetic stat values keep this independent of the
+         * test runner's uid. */
+        struct stat ts;
+
+        memset(&ts, 0, sizeof(ts));
+        ts.st_mode = S_IFREG | 0644;
+        ts.st_uid = 0;
+        CHECK(ac_privsep_state_trusted(&ts, 1000),
+              "root-owned 0644 record trusted by non-root reader");
+        CHECK(ac_privsep_state_trusted(&ts, 0),
+              "root-owned 0644 record trusted by root reader");
+        ts.st_uid = 1000;
+        CHECK(ac_privsep_state_trusted(&ts, 1000),
+              "own 0644 record trusted");
+        CHECK(!ac_privsep_state_trusted(&ts, 0),
+              "non-root-owned record refused by root reader");
+        ts.st_uid = 0;
+        ts.st_mode = S_IFREG | 0666;
+        CHECK(!ac_privsep_state_trusted(&ts, 1000),
+              "group/other-writable record refused");
+        ts.st_mode = S_IFIFO | 0644;
+        CHECK(!ac_privsep_state_trusted(&ts, 1000),
+              "non-regular record refused");
+    }
+
+    {
+        /* The record lives in a dedicated daemon-owned directory, not
+         * the report service's socket directory: publish creates that
+         * directory when absent and installs the record 0644 there. */
+        char root[] = "/tmp/ac_privsep_dir_test_XXXXXX";
+        char nested[256];
+        char path[320];
+        char mode[64];
+        int consec = -1, fallback = -1;
+        pid_t pid_seen = -1;
+        struct stat st;
+
+        CHECK(mkdtemp(root) != NULL, "state dir test temp root");
+        snprintf(nested, sizeof(nested), "%s/state", root);
+        snprintf(path, sizeof(path), "%s/privsep.state", nested);
+        g_privsep_state_path = path;
+        CHECK(ac_privsep_state_publish("split", 1, 0, getpid()) == 0 &&
+              stat(nested, &st) == 0 && S_ISDIR(st.st_mode),
+              "state publish creates the dedicated directory");
+        CHECK(stat(path, &st) == 0 && (st.st_mode & 0777) == 0644,
+              "state record installed 0644 in the dedicated directory");
+        CHECK(ac_privsep_state_read(mode, sizeof(mode), &consec,
+                                    &fallback, &pid_seen) == 0 &&
+              strcmp(mode, "split") == 0 && consec == 1,
+              "state record read back from the dedicated directory");
+        unlink(path);
+        rmdir(nested);
+        rmdir(root);
+        g_privsep_state_path = "/var/lib/anticheat/privsep.state";
     }
 
     {
@@ -934,6 +1013,34 @@ static void test_privsep_policy(void)
             rmdir(dirs[k]);
         }
         rmdir(root);
+    }
+
+    {
+        /* Rotated partial-coverage passes must not lower a per-pid
+         * baseline: with the sample 1 -> 0 -> 1 (the unknown layer
+         * omitted on the middle pass) no growth may be reported, while
+         * a complete pass may still lower the baseline and a partial
+         * pass may raise it on real growth. */
+        struct ac_layer_baseline_decision d;
+
+        d = ac_implicit_layer_baseline_decide(1, 1, 0, 0);
+        CHECK(!d.establish && !d.warn && d.count == 1,
+              "partial pass does not lower the baseline");
+        d = ac_implicit_layer_baseline_decide(1, 1, 1, 0);
+        CHECK(!d.warn && d.count == 1,
+              "partial pass re-seeing the baseline reports no growth");
+        d = ac_implicit_layer_baseline_decide(1, 0, 1, 0);
+        CHECK(d.warn && d.count == 1,
+              "partial pass warns on, and raises to, real growth");
+        d = ac_implicit_layer_baseline_decide(1, 1, 0, 1);
+        CHECK(!d.warn && d.count == 0,
+              "complete pass may lower the baseline");
+        d = ac_implicit_layer_baseline_decide(0, 0, 1, 0);
+        CHECK(!d.establish && !d.warn,
+              "partial pass does not establish a baseline");
+        d = ac_implicit_layer_baseline_decide(0, 0, 1, 1);
+        CHECK(d.establish && !d.warn && d.count == 1,
+              "complete pass establishes the baseline");
     }
 
     {

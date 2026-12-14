@@ -4175,13 +4175,23 @@ static int ac_privsep_policy_step(struct ac_privsep_policy_state *pol,
  * The path is a variable only so tests (which include this file) can
  * point it at a temporary file.
  *
+ * The record lives in the daemon's own state directory,
+ * /var/lib/anticheat (the parent of AC_BASELINE_DIR), never in the
+ * report service's socket directory: README.md documents /run/anticheat
+ * as owned by the non-root report account, while publication requires
+ * the parent directory to be owned by the publishing euid, so sharing
+ * that directory would make every publish fail with EPERM and status
+ * could never show the daemon's streak.  /var/lib/anticheat is created
+ * 0755 by the daemon, so a non-root status can read the 0644 record
+ * while only the daemon's account can replace it.
+ *
  * Settled hardening (#144): the file lives in a directory owned by
- * the publishing euid (root, for the daemon: /run/anticheat must be
- * root-owned, never a symlink), is created mode 0644 regardless of
+ * the publishing euid (root, for the daemon: /var/lib/anticheat must
+ * be root-owned, never a symlink), is created mode 0644 regardless of
  * umask, and is installed by rename from a same-directory temporary.
  * status reads it with O_NOFOLLOW (below), so a planted symlink can
  * neither redirect the daemon's write nor status's read. */
-static const char *g_privsep_state_path = "/run/anticheat/privsep.state";
+static const char *g_privsep_state_path = "/var/lib/anticheat/privsep.state";
 
 static int ac_privsep_state_publish(const char *mode_name,
                                     int consecutive_failures,
@@ -4302,14 +4312,32 @@ static int ac_privsep_state_mode_valid(const char *mode)
            strcmp(mode, "unavailable") == 0;
 }
 
+/* A published record is trusted by a reader running as `euid` only if
+ * it is a regular file owned by root or by that same account, and not
+ * group/other-writable.  Root-owned records are trusted by non-root
+ * readers: a non-root account cannot create one in a root-owned state
+ * directory, and root is the daemon's normal publishing account.  A
+ * record owned by any other account is refused -- a service account
+ * that owns a socket directory must not be able to plant a record that
+ * a privileged `status` displays, attributed to any live pid.  The
+ * impact is limited to status output, but a forged record can hide a
+ * monolithic fallback, so it is not trusted. */
+static int ac_privsep_state_trusted(const struct stat *st, uid_t euid)
+{
+    return S_ISREG(st->st_mode) &&
+           (st->st_uid == 0 || st->st_uid == euid) &&
+           (st->st_mode & (S_IWGRP | S_IWOTH)) == 0;
+}
+
 /* Parse the published state file.  Returns 0 on success (any output
  * may be NULL), -1 when the file is absent or malformed.  Every field
  * is required and validated: a record with a valid mode but
  * "consecutive_failures=oops", a negative count, a fallback flag
  * outside {0,1}, or a non-positive pid is rejected as a whole rather
- * than displayed with defaults.  Opened O_NOFOLLOW and required to be
- * a regular file: a symlinked state path is refused, never followed
- * (settled #144 hardening). */
+ * than displayed with defaults.  Opened O_NOFOLLOW and O_NONBLOCK and
+ * required to be a regular file: a symlinked state path is refused,
+ * never followed (settled #144 hardening), and a FIFO planted at the
+ * path is rejected instead of blocking status in open(). */
 static int ac_privsep_state_read(char *mode_buf, size_t mode_bufsz,
                                  int *consecutive_out, int *fallback_out,
                                  pid_t *pid_out)
@@ -4321,21 +4349,13 @@ static int ac_privsep_state_read(char *mode_buf, size_t mode_bufsz,
     long consec = 0, fallback = 0, pid = 0;
     int seen_mode = 0, seen_consec = 0, seen_fallback = 0, seen_pid = 0;
     int bad = 0;
-    int fd = open(g_privsep_state_path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    int fd = open(g_privsep_state_path,
+                  O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
 
     if (fd < 0)
         return -1;
-    /* Accept only a record the daemon's account could have published:
-     * a regular file (never a symlink, O_NOFOLLOW above) owned by this
-     * euid and not group/other-writable.  Without the ownership check a
-     * non-root account that owns the socket directory could plant a
-     * record that a root `status` displays -- attributed to any live
-     * pid -- instead of probing locally.  The impact is limited to
-     * status output, but a forged record can hide a monolithic
-     * fallback, so it is not trusted. */
-    if (fstat(fd, &st) < 0 || !S_ISREG(st.st_mode) ||
-        st.st_uid != geteuid() ||
-        (st.st_mode & (S_IWGRP | S_IWOTH))) {
+    if (fstat(fd, &st) < 0 ||
+        !ac_privsep_state_trusted(&st, geteuid())) {
         close(fd);
         return -1;
     }
@@ -6231,6 +6251,37 @@ struct ac_implicit_layer_baseline {
 };
 static struct ac_implicit_layer_baseline g_implicit_layer_baseline[AC_MAX_PROTS];
 
+/* One per-pid unknown-layer baseline decision.  A capped, rotating pass
+ * examines a different sample of manifests each time, so a lower count
+ * on a partial-coverage pass can mean "that manifest was not sampled",
+ * not "layers were removed": only a complete-coverage pass may
+ * establish or lower the baseline.  A partial pass may still raise it
+ * -- an observed count above the stored baseline is real growth -- so
+ * the same observation does not warn again on every later pass.  The
+ * cap warning already tells the operator when coverage was incomplete. */
+struct ac_layer_baseline_decision {
+    int establish;           /* no baseline yet: create one at count */
+    int warn;                /* unknown exceeds the stored baseline */
+    unsigned int count;      /* baseline to store after this observation */
+};
+
+static struct ac_layer_baseline_decision
+ac_implicit_layer_baseline_decide(int have_baseline, unsigned int count,
+                                  unsigned int unknown, int complete)
+{
+    struct ac_layer_baseline_decision d;
+
+    d.establish = !have_baseline && complete;
+    d.warn = have_baseline && unknown > count;
+    if (complete)
+        d.count = unknown;
+    else if (!have_baseline || d.warn)
+        d.count = unknown;      /* raise only; never lower on a partial pass */
+    else
+        d.count = count;
+    return d;
+}
+
 static void implicit_layer_baseline_forget_stale(const struct ac_prot_list *pl)
 {
     unsigned int i, j;
@@ -6628,7 +6679,7 @@ static void ac_periodic_implicit_pass(const struct ac_prot_list *pl)
     struct ac_periodic_dir_info *infos = NULL;
     unsigned int nmanifests = 0, total_present = 0;
     struct ac_periodic_parsed parsed;
-    int want_split, required, parse_rc;
+    int want_split, required, parse_rc, complete_coverage;
 
     memset(&parsed, 0, sizeof(parsed));
     /* Retry a publication that failed on an earlier pass (transient
@@ -6721,6 +6772,10 @@ static void ac_periodic_implicit_pass(const struct ac_prot_list *pl)
                "present but only %u examined this pass (bound reached); "
                "the remainder was not examined this pass",
                total_present, nmanifests);
+    /* Coverage for the baseline gate: a pass that examined every
+     * present manifest samples the whole set; a capped, rotated pass
+     * does not (see ac_implicit_layer_baseline_decide()). */
+    complete_coverage = total_present <= nmanifests;
 
     want_split = ac_privsep_use_worker();
     required = ac_privsep_required();
@@ -6865,21 +6920,30 @@ static void ac_periodic_implicit_pass(const struct ac_prot_list *pl)
             if (free_slot == AC_MAX_PROTS && !g_implicit_layer_baseline[j].in_use)
                 free_slot = j;
         }
-        if (slot == AC_MAX_PROTS) {
-            if (free_slot != AC_MAX_PROTS) {
+        {
+            struct ac_layer_baseline_decision d =
+                ac_implicit_layer_baseline_decide(
+                    slot != AC_MAX_PROTS,
+                    slot != AC_MAX_PROTS
+                        ? g_implicit_layer_baseline[slot].count : 0,
+                    unknown, complete_coverage);
+
+            if (d.establish && free_slot != AC_MAX_PROTS) {
                 g_implicit_layer_baseline[free_slot].pid = pl->items[i].pid;
-                g_implicit_layer_baseline[free_slot].count = unknown;
+                g_implicit_layer_baseline[free_slot].count = d.count;
                 g_implicit_layer_baseline[free_slot].in_use = 1;
+                continue;
             }
-            continue;
+            if (slot == AC_MAX_PROTS)
+                continue;   /* no baseline yet and no free slot */
+            if (d.warn)
+                logmsg(LOG_WARNING, "pid %d (%s): %u unrecognized implicit "
+                       "Vulkan layer(s) active (%s) -- not in the known-overlay "
+                       "allowlist; informational only, not a verdict on its own",
+                       pl->items[i].pid, pl->items[i].comm, unknown,
+                       names[0] ? names : "beyond the listing cap");
+            g_implicit_layer_baseline[slot].count = d.count;
         }
-        if (unknown > g_implicit_layer_baseline[slot].count)
-            logmsg(LOG_WARNING, "pid %d (%s): %u unrecognized implicit Vulkan "
-                   "layer(s) active (%s) -- not in the known-overlay "
-                   "allowlist; informational only, not a verdict on its own",
-                   pl->items[i].pid, pl->items[i].comm, unknown,
-                   names[0] ? names : "beyond the listing cap");
-        g_implicit_layer_baseline[slot].count = unknown;
     }
 
 out:
