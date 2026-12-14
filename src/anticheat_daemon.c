@@ -4325,7 +4325,17 @@ static int ac_privsep_state_read(char *mode_buf, size_t mode_bufsz,
 
     if (fd < 0)
         return -1;
-    if (fstat(fd, &st) < 0 || !S_ISREG(st.st_mode)) {
+    /* Accept only a record the daemon's account could have published:
+     * a regular file (never a symlink, O_NOFOLLOW above) owned by this
+     * euid and not group/other-writable.  Without the ownership check a
+     * non-root account that owns the socket directory could plant a
+     * record that a root `status` displays -- attributed to any live
+     * pid -- instead of probing locally.  The impact is limited to
+     * status output, but a forged record can hide a monolithic
+     * fallback, so it is not trusted. */
+    if (fstat(fd, &st) < 0 || !S_ISREG(st.st_mode) ||
+        st.st_uid != geteuid() ||
+        (st.st_mode & (S_IWGRP | S_IWOTH))) {
         close(fd);
         return -1;
     }
@@ -6267,6 +6277,10 @@ struct ac_periodic_dir_info {
     int flood;
 };
 
+/* Per-daemon rotation offset for capped manifest selection (see the
+ * merge loop in ac_periodic_enumerate_manifests()). */
+static unsigned int g_periodic_rotation;
+
 /* Enumerate .json manifests across all directories, counting every
  * entry per directory (the flood signal) but storing at most
  * AC_PERIODIC_PER_DIR_STORE paths per directory and merging
@@ -6282,7 +6296,7 @@ static int ac_periodic_enumerate_manifests(
     char ***stored_paths;
     unsigned int *stored_counts, *cursors;
     struct ac_periodic_manifest *merged;
-    unsigned int i, taken = 0, stored_total = 0, cap;
+    unsigned int i, taken = 0, stored_total = 0, cap, left;
     int saved = 0;
 
     *out_manifests = NULL;
@@ -6345,27 +6359,46 @@ static int ac_periodic_enumerate_manifests(
         saved = ENOMEM;
         goto fail;
     }
-    while (taken < cap) {
-        int progress = 0;
+    /* Rotate each directory's starting cursor between passes.  With a
+     * stable set of directories the round-robin always began at the
+     * same offsets, so entries past the per-pass cap were never
+     * examined on any pass (a busy pair of directories could keep a
+     * third directory's tail out forever).  Selection wraps over the
+     * stored arrays with a pass-varying start, so every stored entry is
+     * reached eventually while the cap is kept. */
+    for (i = 0; i < nspec; i++)
+        cursors[i] = stored_counts[i]
+                         ? g_periodic_rotation % stored_counts[i] : 0;
+    left = stored_total;
+    while (taken < cap && left > 0) {
+        for (i = 0; i < nspec && taken < cap && left > 0; i++) {
+            unsigned int tries = 0;
 
-        for (i = 0; i < nspec && taken < cap; i++) {
-            if (cursors[i] < stored_counts[i]) {
-                merged[taken].path = stored_paths[i][cursors[i]++];
-                merged[taken].owner_home = specs[i].owner_home;
-                taken++;
-                progress = 1;
+            if (stored_counts[i] == 0)
+                continue;
+            while (tries < stored_counts[i] &&
+                   stored_paths[i][cursors[i]] == NULL) {
+                cursors[i] = (cursors[i] + 1) % stored_counts[i];
+                tries++;
             }
+            if (tries == stored_counts[i])
+                continue;   /* this directory gave everything it had */
+            merged[taken].path = stored_paths[i][cursors[i]];
+            merged[taken].owner_home = specs[i].owner_home;
+            stored_paths[i][cursors[i]] = NULL;  /* taken: freed never twice */
+            cursors[i] = (cursors[i] + 1) % stored_counts[i];
+            taken++;
+            left--;
         }
-        if (!progress)
-            break;
     }
     for (i = 0; i < nspec; i++) {
         unsigned int k;
 
-        for (k = cursors[i]; k < stored_counts[i]; k++)
+        for (k = 0; k < stored_counts[i]; k++)
             free(stored_paths[i][k]);
         free(stored_paths[i]);
     }
+    g_periodic_rotation++;
     free(stored_paths);
     free(stored_counts);
     free(cursors);
@@ -6633,8 +6666,15 @@ static void ac_periodic_implicit_pass(const struct ac_prot_list *pl)
             size_t need = strlen(homes[i]) + strlen(suffixes[s]) + 1;
 
             dir = malloc(need);
-            if (!dir)
-                continue;
+            if (!dir) {
+                /* A silently omitted directory would produce a partial
+                 * layer count and could overwrite the affected
+                 * process's baseline; skip the whole pass instead
+                 * (baselines untouched, retried next interval). */
+                logmsg(LOG_WARNING, "periodic implicit-layer pass "
+                       "skipped (%s)", strerror(ENOMEM));
+                goto out;
+            }
             snprintf(dir, need, "%s%s", homes[i], suffixes[s]);
             specs[nspec].dir = dir;
             specs[nspec].owner_home = (int)i;
@@ -8502,12 +8542,15 @@ int main(int argc, char **argv)
             fprintf(stderr, "ac_openat2_probe: openat2 unavailable; using fallback guards\n");
     }
 
-    /* #34: probe privsep ONCE at startup for the commands that report or
-     * use the Vulkan JSON worker mode (status shows it, scan/start use
-     * it).  A failed probe warns loudly here and selects the monolithic
-     * fallback unless AC_PRIVSEP=required; see ac_privsep_probe(). */
-    if (strcmp(cmd, "status") == 0 || strcmp(cmd, "scan") == 0 ||
-        strcmp(cmd, "start") == 0)
+    /* #34: probe privsep ONCE at startup for the commands that use the
+     * Vulkan JSON worker (scan/start).  status probes lazily: it prefers
+     * the daemon's published state and only falls back to a local probe
+     * when that record is absent, invalid, or stale (see cmd_status()),
+     * so a CLI that cannot start a worker must not warn before the
+     * daemon's valid state has even been read.  A failed probe warns
+     * loudly and selects the monolithic fallback unless
+     * AC_PRIVSEP=required; see ac_privsep_probe(). */
+    if (strcmp(cmd, "scan") == 0 || strcmp(cmd, "start") == 0)
         (void)ac_privsep_probe();
 
     if (geteuid() != 0 && strcmp(cmd, "help") != 0) {

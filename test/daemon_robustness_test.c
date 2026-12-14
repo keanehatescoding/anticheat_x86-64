@@ -773,6 +773,14 @@ static void test_privsep_policy(void)
                                     &fallback, &pid_seen) == 0 &&
               consec == 3 && fallback == 1,
               "state file publish on fallback transition");
+        /* A record another account could have written is not trusted:
+         * the reader requires the file owned by this euid and not
+         * group/other-writable. */
+        CHECK(chmod(state_path, 0666) == 0 &&
+              ac_privsep_state_read(mode, sizeof(mode), &consec,
+                                    &fallback, &pid_seen) < 0,
+              "state file read refuses a group/other-writable record");
+        CHECK(chmod(state_path, 0644) == 0, "state file mode restored");
         /* A malformed record is rejected whole.  atoi()/atol() used to
          * turn non-numbers into 0 and accept a record with fields
          * missing, displaying defaults for corrupt state. */
@@ -839,6 +847,78 @@ static void test_privsep_policy(void)
                                             &total, &unknown);
         CHECK(n == 1 && total == 2 && unknown == 2,
               "unknown layers are counted before the listing cap");
+    }
+
+    {
+        /* Capped round-robin selection rotates between passes: 257
+         * stored manifests in each of two directories exceed the
+         * 512-pass cap, so without rotation the same entries would be
+         * omitted on every pass. */
+        char root[] = "/tmp/ac_periodic_rotate_XXXXXX";
+        char dirs[2][300];
+        struct ac_periodic_dir_spec specs[2];
+        struct ac_periodic_manifest *m[2] = { NULL, NULL };
+        struct ac_periodic_dir_info *inf[2] = { NULL, NULL };
+        unsigned int counts[2] = { 0, 0 };
+        unsigned int pass, k, j, differs = 0;
+
+        CHECK(mkdtemp(root) != NULL, "rotation test temp dir");
+        for (k = 0; k < 2; k++) {
+            char p[700];
+            unsigned int f;
+
+            snprintf(dirs[k], sizeof(dirs[k]), "%s/d%u", root, k);
+            CHECK(mkdir(dirs[k], 0755) == 0, "rotation test subdir");
+            for (f = 0; f < 257; f++) {
+                FILE *fp;
+
+                snprintf(p, sizeof(p), "%s/m%03u.json", dirs[k], f);
+                fp = fopen(p, "w");
+                if (fp) {
+                    fputs("{}", fp);
+                    fclose(fp);
+                }
+            }
+            specs[k].dir = dirs[k];
+            specs[k].owner_home = (int)k;
+            specs[k].owned = 0;
+        }
+        for (pass = 0; pass < 2; pass++)
+            CHECK(ac_periodic_enumerate_manifests(specs, 2, &m[pass],
+                                                  &counts[pass],
+                                                  &inf[pass]) == 0 &&
+                  counts[pass] == 512,
+                  pass == 0 ? "rotation pass 1 fills the cap"
+                            : "rotation pass 2 fills the cap");
+        for (k = 0; k < counts[0] && !differs; k++) {
+            int hit = 0;
+
+            for (j = 0; j < counts[1]; j++)
+                if (strcmp(m[0][k].path, m[1][j].path) == 0) {
+                    hit = 1;
+                    break;
+                }
+            if (!hit)
+                differs = 1;
+        }
+        CHECK(differs, "capped selection rotates between passes");
+        for (pass = 0; pass < 2; pass++) {
+            for (k = 0; k < counts[pass]; k++)
+                free(m[pass][k].path);
+            free(m[pass]);
+            free(inf[pass]);
+        }
+        for (k = 0; k < 2; k++) {
+            char p[700];
+            unsigned int f;
+
+            for (f = 0; f < 257; f++) {
+                snprintf(p, sizeof(p), "%s/m%03u.json", dirs[k], f);
+                unlink(p);
+            }
+            rmdir(dirs[k]);
+        }
+        rmdir(root);
     }
 
     {
