@@ -775,12 +775,27 @@ static void test_privsep_policy(void)
               "state file publish on fallback transition");
         /* A record another account could have written is not trusted:
          * the reader requires the file owned by this euid and not
-         * group/other-writable. */
-        CHECK(chmod(state_path, 0666) == 0 &&
-              ac_privsep_state_read(mode, sizeof(mode), &consec,
+         * group/other-writable.  The mode is changed through an fd,
+         * not by path, so there is no check-then-use on the path. */
+        {
+            int sfd = open(state_path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+
+            CHECK(sfd >= 0 && fchmod(sfd, 0666) == 0,
+                  "state file made group/other-writable via fd");
+            if (sfd >= 0)
+                close(sfd);
+        }
+        CHECK(ac_privsep_state_read(mode, sizeof(mode), &consec,
                                     &fallback, &pid_seen) < 0,
               "state file read refuses a group/other-writable record");
-        CHECK(chmod(state_path, 0644) == 0, "state file mode restored");
+        {
+            int sfd = open(state_path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+
+            CHECK(sfd >= 0 && fchmod(sfd, 0644) == 0,
+                  "state file mode restored via fd");
+            if (sfd >= 0)
+                close(sfd);
+        }
         /* A malformed record is rejected whole.  atoi()/atol() used to
          * turn non-numbers into 0 and accept a record with fields
          * missing, displaying defaults for corrupt state. */
