@@ -1,0 +1,1 @@
+{"name": "first", "name": "second", "library_path": "/tmp/first.so", "library_path": "/tmp/second.so", "disable_environment": {"FIRST": "1"}, "disable_environment": {"SECOND": "1"}}

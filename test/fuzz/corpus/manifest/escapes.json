@@ -1,0 +1,7 @@
+{
+    "layer": {
+        "name": "VK_LAYER_EX\AMPLE_overlay\"quoted",
+        "library_path": "C:\\odd\\path\\lib\\evil.so",
+        "disable_environment": { "DISABLE_EX\\AMPLE": "1" }
+    }
+}
