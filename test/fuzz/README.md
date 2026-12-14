@@ -68,9 +68,14 @@ there; thousands of generated units do not).
   (keyed by date + run id + attempt, restored from the most recent
   entry via `restore-keys`), so each night starts from everything
   previous nights discovered. It is deliberately never uploaded as a
-  downloadable artifact: artifacts are readable by any signed-in
-  GitHub user, while cache contents are not, so an earlier run cannot
-  disclose a corpus input that later turns out to crash a parser.
+  downloadable artifact, but the cache is **not private storage**: it
+  is not a confidentiality boundary. Caches created on the default
+  branch can be restored by pull-request workflows, including ones
+  from forks, if the workflow is allowed to run. A nightly crash also
+  prints its sanitizer stack in a public job log, which already
+  discloses the bug's location and type, so corpus confidentiality
+  cannot be promised in the first place. See step 6 under Triaging
+  for the real posture and cleanup.
   Crashing inputs are uploaded as the `parser-fuzz-crashes` artifact
   on failure (7-day retention; the per-push job uploads PR runs only
   — see step 6 under Triaging).
@@ -109,14 +114,24 @@ there; thousands of generated units do not).
    The `parser-fuzz-crashes` artifact and the sanitizer stack trace
    in the job log are readable by any signed-in GitHub user while
    they exist (this repo is public), so a nightly crash would
-   disclose an unpatched bug: download the artifact promptly, delete
-   the run (maintainers can), and report privately per step 3. That
-   is the whole cleanup: the evolved corpus lives only in the
-   Actions cache, which outside users cannot download, and successful
-   runs upload no corpus artifact, so no earlier run can still
-   disclose the crashing input. Mitigations in place: crash artifacts
-   carry a 7-day retention (nightly, and per-push uploads are
-   PR-only, where a crash is almost certainly a regression the PR
-   introduced). Shortening the log-trace exposure further would need
-   encrypted artifacts, which is not worth building now — prompt
-   deletion after a nightly failure is the control.
+   disclose an unpatched bug. Cleanup after a failed nightly
+   sanitizer crash:
+   1. Report it privately per `SECURITY.md`, immediately (step 3).
+   2. Delete the failed run (its logs and its crash artifact)
+      (maintainers can).
+   3. Delete every corpus cache: `gh cache delete --all`, or each
+      `parser-fuzz-corpus-*` key. The corpus rebuilds from the
+      committed seeds and only loses accumulated coverage.
+   Posture, stated plainly: the Actions cache is not confidential
+   storage. Caches created on the default branch can be restored by
+   pull-request workflows, including ones from forks, if the workflow
+   is allowed to run. The exposure from an earlier snapshot is
+   narrow — it only holds an input that crashes the parser if a later
+   parser change made it crash, and that change is public in the
+   commit history anyway; a newly discovered latent crash input is
+   not in any earlier snapshot. But a nightly crash log is public, so
+   the disclosure clock effectively starts when the nightly log
+   appears: report privately and fix quickly. Don't promise more than
+   that. Crash artifacts carry a 7-day retention (nightly, and
+   per-push uploads are PR-only, where a crash is almost certainly a
+   regression the PR introduced).

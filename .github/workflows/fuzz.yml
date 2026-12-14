@@ -12,9 +12,14 @@ name: Parser fuzz (nightly)
 # recent entry via restore-keys), so each night starts from
 # everything previous nights discovered instead of re-exploring from
 # the committed seeds. It is deliberately never uploaded as a
-# downloadable artifact: cache contents are not readable by outside
-# users, so an evolved corpus input that later crashes a replay
-# cannot be fetched from an earlier run's artifact. Per-push CI deliberately
+# downloadable artifact -- but the cache is NOT private storage:
+# caches created on the default branch can be restored by pull-request
+# workflows, including ones from forks, if the workflow is allowed to
+# run, and a nightly crash prints its stack in a public log anyway.
+# Corpus confidentiality is not promised; a failed nightly is a
+# security report and the cleanup is in test/fuzz/README.md (delete
+# the run and every parser-fuzz-corpus-* cache after a private
+# report). Per-push CI deliberately
 # starts from the committed seeds only. A sanitizer abort (or a
 # violated fuzz_manifest property assertion) fails the job and uploads
 # the crashing input; triage per test/fuzz/README.md.
@@ -122,11 +127,11 @@ jobs:
       # the job log above are readable by any signed-in GitHub user
       # while they exist (this repo is public): say so plainly, keep
       # retention short (7 days), and treat a failed nightly run as a
-      # security report -- download the artifact promptly, delete the
-      # run (maintainers can), and report privately per SECURITY.md
-      # (see "Triaging a crash" in test/fuzz/README.md). Shortening
-      # the log-trace exposure further would need encrypted artifacts,
-      # which is not worth building now.
+      # security report -- report privately per SECURITY.md
+      # immediately, delete the run (maintainers can), and delete every
+      # parser-fuzz-corpus-* cache (see "Triaging a crash" in
+      # test/fuzz/README.md). The cache is not confidential storage, so
+      # the control is prompt deletion and a quick fix, not secrecy.
       - name: Upload crashing inputs on failure
         if: ${{ failure() || cancelled() }}
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
@@ -140,7 +145,13 @@ jobs:
       # downloadable by any signed-in GitHub user, so a corpus input
       # that later turns out to crash a parser would have been
       # disclosed by every earlier successful run's artifact. The
-      # cache above is the corpus's only persistence, and outside
-      # users cannot download cache contents. Promoting an individual
-      # file into the committed seeds is a deliberate manual step --
-      # see "Triaging a crash" in test/fuzz/README.md.
+      # cache above is the corpus's only persistence, but it is not
+      # confidential storage either: caches created on the default
+      # branch can be restored by pull-request workflows, including
+      # ones from forks, if the workflow is allowed to run, and a
+      # nightly crash log is public regardless. The corpus's secrecy
+      # is not relied on -- after a failed nightly, delete the run and
+      # every parser-fuzz-corpus-* cache once the bug is reported
+      # privately. Promoting an individual file into the committed
+      # seeds is a deliberate manual step -- see "Triaging a crash" in
+      # test/fuzz/README.md.
