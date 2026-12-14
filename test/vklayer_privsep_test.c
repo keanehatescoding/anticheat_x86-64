@@ -1679,9 +1679,14 @@ static void test_batch_periodic(void)
         CHECK(nmanifests == 301 && saw_other,
               "flood enumeration still examines the other directory");
         memset(&parsed, 0, sizeof(parsed));
-        rc = ac_periodic_parse_manifests(manifests, nmanifests, 1, &parsed);
-        CHECK(rc == 0 && parsed.count == 301,
-              "flooded set parses conclusively in batches");
+        {
+            int exchanged = 0;
+
+            rc = ac_periodic_parse_manifests(manifests, nmanifests, 1,
+                                             &parsed, &exchanged);
+            CHECK(rc == 0 && parsed.count == 301 && exchanged == 1,
+                  "flooded set parses conclusively in batches");
+        }
         ac_periodic_parsed_free(&parsed);
         for (i = 0; i < nmanifests; i++)
             free(manifests[i].path);

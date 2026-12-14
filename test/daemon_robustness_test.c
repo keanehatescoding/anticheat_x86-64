@@ -773,6 +773,34 @@ static void test_privsep_policy(void)
                                     &fallback, &pid_seen) == 0 &&
               consec == 3 && fallback == 1,
               "state file publish on fallback transition");
+        /* A malformed record is rejected whole.  atoi()/atol() used to
+         * turn non-numbers into 0 and accept a record with fields
+         * missing, displaying defaults for corrupt state. */
+        {
+            static const char *const bad_records[] = {
+                "mode=split\nconsecutive_failures=oops\nfallback=0\npid=1\n",
+                "mode=split\nconsecutive_failures=2\nfallback=0\n",
+                "mode=split\nconsecutive_failures=-1\nfallback=0\npid=1\n",
+                "mode=split\nconsecutive_failures=2\nfallback=2\npid=1\n",
+                "mode=split\nconsecutive_failures=2\nfallback=0\npid=0\n",
+                "mode=bogus\nconsecutive_failures=2\nfallback=0\npid=1\n",
+                "mode=split\nconsecutive_failures=2junk\nfallback=0\npid=1\n",
+            };
+            size_t b;
+
+            for (b = 0; b < sizeof(bad_records) / sizeof(bad_records[0]); b++) {
+                FILE *bf = fopen(state_path, "w");
+
+                CHECK(bf != NULL, "malformed state fixture writable");
+                if (bf) {
+                    fputs(bad_records[b], bf);
+                    fclose(bf);
+                }
+                CHECK(ac_privsep_state_read(mode, sizeof(mode), &consec,
+                                            &fallback, &pid_seen) < 0,
+                      "malformed state record rejected");
+            }
+        }
         /* status must not follow a symlinked state path. */
         CHECK(symlink(state_path, link_path) == 0,
               "state file symlink fixture");
@@ -784,6 +812,105 @@ static void test_privsep_policy(void)
         unlink(state_path);
         rmdir(state_dir);
         g_privsep_state_path = "/run/anticheat/privsep.state";
+    }
+
+    {
+        /* Listing-cap accounting: unknown layers are classified by
+         * name before the storage cap, and omitted-but-active layers
+         * are an excess report, never an inflated unknown count. */
+        struct ac_implicit_layer found[2], out[2];
+        unsigned int total = 0, unknown = 0;
+        int n;
+
+        memset(found, 0, sizeof(found));
+        snprintf(found[0].name, sizeof(found[0].name),
+                 "VK_LAYER_MANGOHUD_one");
+        snprintf(found[1].name, sizeof(found[1].name),
+                 "VK_LAYER_MANGOHUD_two");
+        n = ac_filter_active_layers_counted(getpid(), found, 2, out, 1,
+                                            &total, &unknown);
+        CHECK(n == 1 && total == 2 && unknown == 0,
+              "allowlisted layers beyond the cap are excess, not unknown");
+
+        memset(found, 0, sizeof(found));
+        snprintf(found[0].name, sizeof(found[0].name), "VK_LAYER_TEST_UNKNOWN_A");
+        snprintf(found[1].name, sizeof(found[1].name), "VK_LAYER_TEST_UNKNOWN_B");
+        n = ac_filter_active_layers_counted(getpid(), found, 2, out, 1,
+                                            &total, &unknown);
+        CHECK(n == 1 && total == 2 && unknown == 2,
+              "unknown layers are counted before the listing cap");
+    }
+
+    {
+        /* One /proc/<pid>/environ read serves every disable key of a
+         * pid: duplicate keys across manifests share one query, and a
+         * set key still disables while an absent one stays listed.
+         * The target must be exec'd with the crafted environment:
+         * setenv() in a forked child does not update the initial
+         * environment area /proc/<pid>/environ exposes. */
+        char *const target_argv[] = { (char *)"sleep", (char *)"10", NULL };
+        char *const target_envp[] = { (char *)"DISABLE_DUP_KEY=1", NULL };
+        pid_t child;
+        int ready = 0, tries;
+        struct ac_implicit_layer found[2], out[2];
+        unsigned int total = 0, unknown = 0;
+        int n;
+
+        child = fork();
+        CHECK(child >= 0, "fork environ filter target");
+        if (child == 0) {
+            execve("/bin/sleep", target_argv, target_envp);
+            _exit(127);
+        }
+        for (tries = 0; child > 0 && tries < 200 && !ready; tries++) {
+            struct timespec req = { 0, 5000000L };
+            char path[64], buf[4096];
+            ssize_t got = -1;
+            int fd;
+
+            snprintf(path, sizeof(path), "/proc/%d/environ", (int)child);
+            fd = open(path, O_RDONLY | O_CLOEXEC);
+            if (fd >= 0) {
+                got = read(fd, buf, sizeof(buf));
+                close(fd);
+            }
+            if (got > 0 &&
+                memmem(buf, (size_t)got, "DISABLE_DUP_KEY=1", 17) != NULL)
+                ready = 1;
+            else
+                nanosleep(&req, NULL);
+        }
+        CHECK(child > 0 && ready,
+              "environ filter target carries the crafted key");
+
+        if (child > 0 && ready) {
+            memset(found, 0, sizeof(found));
+            snprintf(found[0].disable_env, sizeof(found[0].disable_env),
+                     "DISABLE_DUP_KEY");
+            snprintf(found[1].disable_env, sizeof(found[1].disable_env),
+                     "DISABLE_DUP_KEY");
+            n = ac_filter_active_layers_counted(child, found, 2, out, 2,
+                                                &total, &unknown);
+            CHECK(n == 0 && total == 0,
+                  "duplicate disable key: one environ read, both layers disabled");
+
+            memset(found, 0, sizeof(found));
+            snprintf(found[0].disable_env, sizeof(found[0].disable_env),
+                     "DISABLE_DUP_KEY");
+            snprintf(found[1].disable_env, sizeof(found[1].disable_env),
+                     "DISABLE_ABSENT_KEY");
+            snprintf(found[1].name, sizeof(found[1].name),
+                     "VK_LAYER_MANGOHUD_overlay");
+            n = ac_filter_active_layers_counted(child, found, 2, out, 2,
+                                                &total, &unknown);
+            CHECK(n == 1 && total == 1 && unknown == 0 &&
+                  strcmp(out[0].disable_env, "DISABLE_ABSENT_KEY") == 0,
+                  "shared environ read: set key disables, absent key stays listed");
+        }
+        if (child > 0) {
+            kill(child, SIGKILL);
+            waitpid(child, NULL, 0);
+        }
     }
 
     {

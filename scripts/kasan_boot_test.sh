@@ -336,11 +336,34 @@ fi
 if [ "\$periodic_fixture_ok" -eq 1 ]; then
     AC_IMPLICIT_LAYER_CHECK_INTERVAL=1 AC_PRIVSEP=required ./anticheat start --foreground >"\$periodic_log" 2>&1 &
     periodic_pid=\$!
-    sleep 5
     if ! printf '%s\n' '{"name":"VK_LAYER_AC_KASAN_PERIODIC_UNKNOWN","library_path":"/tmp/ac_kasan_periodic.so"}' > /usr/local/share/vulkan/implicit_layer.d/ac-kasan-periodic.json; then
         periodic_fixture_ok=0
     fi
-    sleep 6
+    # Bounded wait for the actual expected signal instead of fixed
+    # sleeps: a sleep long enough for a fast host is either too short
+    # on slow TCG (false FAIL) or wasted time.  The first pass records
+    # the empty directory as the baseline; if it happens to run only
+    # after the fixture is written, the fixture becomes the baseline
+    # silently and no warning would ever come.  So after the first
+    # bound, add a SECOND unknown layer: by then many passes must have
+    # run (interval is 1 s), so the baseline is 1 and 2 > 1 must warn
+    # on the next pass.  Only a first pass later than the whole bound
+    # would still miss it -- pathological, and reported as FAIL.
+    periodic_waited=0
+    while [ "\$periodic_waited" -lt 30 ] && ! grep -q "unrecognized implicit Vulkan" "\$periodic_log"; do
+        sleep 1
+        periodic_waited=\$((periodic_waited + 1))
+    done
+    if ! grep -q "unrecognized implicit Vulkan" "\$periodic_log"; then
+        if ! printf '%s\n' '{"name":"VK_LAYER_AC_KASAN_PERIODIC_SECOND","library_path":"/tmp/ac_kasan_periodic2.so"}' > /usr/local/share/vulkan/implicit_layer.d/ac-kasan-periodic2.json; then
+            periodic_fixture_ok=0
+        fi
+        periodic_waited=0
+        while [ "\$periodic_waited" -lt 60 ] && ! grep -q "unrecognized implicit Vulkan" "\$periodic_log"; do
+            sleep 1
+            periodic_waited=\$((periodic_waited + 1))
+        done
+    fi
     kill \$periodic_pid 2>/dev/null
     wait \$periodic_pid 2>/dev/null
 fi

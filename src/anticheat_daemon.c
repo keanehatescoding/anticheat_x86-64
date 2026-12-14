@@ -4271,10 +4271,45 @@ static int ac_privsep_state_publish(const char *mode_name,
     return 0;
 }
 
+/* Strict decimal field parser for the state file: the whole token must
+ * be a number in [min, max], followed by nothing but trailing
+ * whitespace.  atoi()/atol() silently turned "oops" into 0 and
+ * "12junk" into 12, which displayed defaults for a corrupt record. */
+static int ac_state_parse_long(const char *tok, long min, long max,
+                               long *out)
+{
+    char *end;
+    long v;
+
+    errno = 0;
+    v = strtol(tok, &end, 10);
+    if (errno != 0 || end == tok || v < min || v > max)
+        return -1;
+    while (*end == ' ' || *end == '\t' || *end == '\n' || *end == '\r')
+        end++;
+    if (*end != '\0')
+        return -1;
+    *out = v;
+    return 0;
+}
+
+/* The mode names ac_privsep_mode_name() publishes.  Anything else in
+ * the file is corrupt (or from an incompatible build), not a mode. */
+static int ac_privsep_state_mode_valid(const char *mode)
+{
+    return strcmp(mode, "split") == 0 ||
+           strcmp(mode, "monolithic") == 0 ||
+           strcmp(mode, "unavailable") == 0;
+}
+
 /* Parse the published state file.  Returns 0 on success (any output
- * may be NULL), -1 when the file is absent or malformed.  Opened
- * O_NOFOLLOW and required to be a regular file: a symlinked state
- * path is refused, never followed (settled #144 hardening). */
+ * may be NULL), -1 when the file is absent or malformed.  Every field
+ * is required and validated: a record with a valid mode but
+ * "consecutive_failures=oops", a negative count, a fallback flag
+ * outside {0,1}, or a non-positive pid is rejected as a whole rather
+ * than displayed with defaults.  Opened O_NOFOLLOW and required to be
+ * a regular file: a symlinked state path is refused, never followed
+ * (settled #144 hardening). */
 static int ac_privsep_state_read(char *mode_buf, size_t mode_bufsz,
                                  int *consecutive_out, int *fallback_out,
                                  pid_t *pid_out)
@@ -4282,7 +4317,10 @@ static int ac_privsep_state_read(char *mode_buf, size_t mode_bufsz,
     struct stat st;
     FILE *f;
     char line[256];
-    int seen_mode = 0;
+    char mode[64] = "";
+    long consec = 0, fallback = 0, pid = 0;
+    int seen_mode = 0, seen_consec = 0, seen_fallback = 0, seen_pid = 0;
+    int bad = 0;
     int fd = open(g_privsep_state_path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
 
     if (fd < 0)
@@ -4296,29 +4334,57 @@ static int ac_privsep_state_read(char *mode_buf, size_t mode_bufsz,
         close(fd);
         return -1;
     }
-    while (fgets(line, sizeof(line), f)) {
+    while (!bad && fgets(line, sizeof(line), f)) {
+        long v;
+
         if (strncmp(line, "mode=", 5) == 0) {
             size_t n = strlen(line + 5);
 
             while (n > 0 && (line[5 + n - 1] == '\n' ||
                              line[5 + n - 1] == '\r'))
                 line[5 + --n] = '\0';
-            if (mode_buf && mode_bufsz > 0)
-                snprintf(mode_buf, mode_bufsz, "%s", line + 5);
-            seen_mode = 1;
+            if (strlen(line + 5) >= sizeof(mode) ||
+                !ac_privsep_state_mode_valid(line + 5))
+                bad = 1;
+            else {
+                snprintf(mode, sizeof(mode), "%s", line + 5);
+                seen_mode = 1;
+            }
         } else if (strncmp(line, "consecutive_failures=", 21) == 0) {
-            if (consecutive_out)
-                *consecutive_out = atoi(line + 21);
+            if (ac_state_parse_long(line + 21, 0, INT_MAX, &v) < 0)
+                bad = 1;
+            else {
+                consec = v;
+                seen_consec = 1;
+            }
         } else if (strncmp(line, "fallback=", 9) == 0) {
-            if (fallback_out)
-                *fallback_out = atoi(line + 9);
+            if (ac_state_parse_long(line + 9, 0, 1, &v) < 0)
+                bad = 1;
+            else {
+                fallback = v;
+                seen_fallback = 1;
+            }
         } else if (strncmp(line, "pid=", 4) == 0) {
-            if (pid_out)
-                *pid_out = (pid_t)atol(line + 4);
+            if (ac_state_parse_long(line + 4, 1, INT_MAX, &v) < 0)
+                bad = 1;
+            else {
+                pid = v;
+                seen_pid = 1;
+            }
         }
     }
     fclose(f);
-    return seen_mode ? 0 : -1;
+    if (bad || !seen_mode || !seen_consec || !seen_fallback || !seen_pid)
+        return -1;
+    if (mode_buf && mode_bufsz > 0)
+        snprintf(mode_buf, mode_bufsz, "%s", mode);
+    if (consecutive_out)
+        *consecutive_out = (int)consec;
+    if (fallback_out)
+        *fallback_out = (int)fallback;
+    if (pid_out)
+        *pid_out = (pid_t)pid;
+    return 0;
 }
 
 static int ac_privsep_required(void)
@@ -5762,17 +5828,24 @@ static const char *ac_privsep_mode_str(void)
 }
 
 /* Publish the daemon's current privsep mode + policy counters for
- * the status command.  Best-effort: a failed write changes no
- * detection behaviour, and status falls back to its own probe. */
+ * the status command.  Best-effort for detection, but not silently
+ * dropped: a failed publication is remembered and retried on a later
+ * periodic pass, so a transient write failure during recovery cannot
+ * leave `status` showing fallback while the worker is healthy. */
+static int g_privsep_state_pending;
+
 static void ac_privsep_publish_state(void)
 {
     int mode = (g_privsep_mode != AC_PRIVSEP_MODE_UNPROBED)
                ? g_privsep_mode : ac_privsep_probe();
 
-    (void)ac_privsep_state_publish(ac_privsep_mode_name(mode),
-                                   g_privsep_policy.consecutive_failures,
-                                   g_privsep_policy.fallback_active,
-                                   getpid());
+    if (ac_privsep_state_publish(ac_privsep_mode_name(mode),
+                                 g_privsep_policy.consecutive_failures,
+                                 g_privsep_policy.fallback_active,
+                                 getpid()) == 0)
+        g_privsep_state_pending = 0;
+    else
+        g_privsep_state_pending = 1;
 }
 
 /* Scans one implicit_layer.d directory for *.json manifests, appending
@@ -5927,41 +6000,102 @@ static enum ac_layer_verdict ac_layer_env_verdict(int rc, int err, int found)
 /* Counted variant: *total_out (when non-NULL) receives the true
  * number of active layers, including any beyond outcap that are
  * counted but not stored, so callers can report the excess instead
- * of silently stopping at the storage cap.  Returns the number
- * stored, or -1 inconclusive. */
+ * of silently stopping at the storage cap; *unknown_out (when
+ * non-NULL) receives the number of active layers whose name is not
+ * allowlist-known, counted over every active layer -- before the
+ * storage cap -- so listing-cap excess never inflates it.  Returns
+ * the number stored, or -1 inconclusive. */
 static int ac_filter_active_layers_counted(int pid,
                                            const struct ac_implicit_layer *found,
                                            unsigned int nfound,
                                            struct ac_implicit_layer *out,
                                            unsigned int outcap,
-                                           unsigned int *total_out)
+                                           unsigned int *total_out,
+                                           unsigned int *unknown_out)
 {
-    unsigned int nactive = 0, total = 0, i;
+    unsigned int nactive = 0, total = 0, unknown = 0, i, nq = 0;
+    struct ac_environ_query *qs = NULL;
+    unsigned int *qmap = NULL;   /* found[i] -> qs[] index */
+    int env_rc = 0, env_err = 0;
 
+    /* Read the target's environment once for all disable keys: the
+     * scan can hand this 512 entries per pid, and duplicate keys
+     * across manifests used to force one /proc/<pid>/environ read
+     * each.  The multi-query reader applies the same per-name rules
+     * (first occurrence, value truncation, oversized-environment
+     * prefix) as the single-query calls it replaces. */
+    if (nfound > 0) {
+        qs = calloc(nfound, sizeof(*qs));
+        qmap = malloc((size_t)nfound * sizeof(*qmap));
+        if (qs && qmap) {
+            for (i = 0; i < nfound; i++) {
+                unsigned int k;
+
+                qmap[i] = 0;
+                if (!found[i].disable_env[0])
+                    continue;
+                for (k = 0; k < nq; k++)
+                    if (strcmp(qs[k].name, found[i].disable_env) == 0)
+                        break;
+                if (k == nq) {
+                    qs[nq].name = found[i].disable_env;
+                    nq++;
+                }
+                qmap[i] = k;
+            }
+            if (nq > 0) {
+                env_rc = ac_read_environ_vars(pid, qs, nq);
+                env_err = errno;
+            }
+        } else {
+            /* Out of memory for the bookkeeping: keep the old
+             * one-read-per-key behavior rather than hiding layers. */
+            free(qs);
+            qs = NULL;
+            free(qmap);
+            qmap = NULL;
+        }
+    }
     for (i = 0; i < nfound; i++) {
         if (found[i].disable_env[0]) {
-            struct ac_environ_query q;
-            int rc, err;
+            int rc, err, is_found;
 
-            memset(&q, 0, sizeof(q));
-            q.name = found[i].disable_env;
-            rc = ac_read_environ_vars(pid, &q, 1);
-            err = errno;
-            switch (ac_layer_env_verdict(rc, err, q.found)) {
+            if (qs) {
+                rc = env_rc;
+                err = env_err;
+                is_found = qs[qmap[i]].found;
+            } else {
+                struct ac_environ_query q;
+
+                memset(&q, 0, sizeof(q));
+                q.name = found[i].disable_env;
+                rc = ac_read_environ_vars(pid, &q, 1);
+                err = errno;
+                is_found = q.found;
+            }
+            switch (ac_layer_env_verdict(rc, err, is_found)) {
             case AC_LAYER_DISABLED:
                 continue;       /* explicitly disabled for this process */
             case AC_LAYER_INCONCLUSIVE:
+                free(qs);
+                free(qmap);
                 return -1;
             case AC_LAYER_ACTIVE:
                 break;
             }
         }
         total++;
+        if (!ac_layer_counts_known(&found[i]))
+            unknown++;
         if (nactive < outcap)
             out[nactive++] = found[i];
     }
+    free(qs);
+    free(qmap);
     if (total_out)
         *total_out = total;
+    if (unknown_out)
+        *unknown_out = unknown;
     return (int)nactive;
 }
 
@@ -5972,7 +6106,7 @@ static int ac_filter_active_layers(int pid,
                                    unsigned int outcap)
 {
     return ac_filter_active_layers_counted(pid, found, nfound, out, outcap,
-                                           NULL);
+                                           NULL, NULL);
 }
 
 /* Enumerates every standard implicit_layer.d directory and returns the
@@ -6189,8 +6323,14 @@ static int ac_periodic_enumerate_manifests(
                          de->d_name) >= (int)sizeof(path))
                 continue;
             stored_paths[i][stored_counts[i]] = strdup(path);
-            if (!stored_paths[i][stored_counts[i]])
-                continue;
+            if (!stored_paths[i][stored_counts[i]]) {
+                /* Allocation failure, not a capacity limit: report it
+                 * as ENOMEM through the existing cleanup instead of
+                 * silently returning success with fewer manifests. */
+                saved = ENOMEM;
+                closedir(d);
+                goto fail;
+            }
             stored_counts[i]++;
         }
         closedir(d);
@@ -6333,13 +6473,19 @@ static int ac_periodic_parsed_append(struct ac_periodic_parsed *p,
  * AC_VKLAYER_BATCH_MAX_ITEMS.  Returns 0 on success, -1 on a worker
  * failure (split mode only; errno preserved), or -2 on ENOMEM.
  * Unreadable or empty manifests are skipped, as in the directory
- * scan this replaces. */
+ * scan this replaces.  *exchanged_out (when non-NULL) is set to 1
+ * only if at least one real worker exchange completed: a pass with
+ * nothing readable, or with every batch skipped, is "success" in the
+ * sense that it has nothing to report, but proves nothing about the
+ * worker. */
 static int ac_periodic_parse_manifests(
     const struct ac_periodic_manifest *manifests, unsigned int nmanifests,
-    int use_split, struct ac_periodic_parsed *out)
+    int use_split, struct ac_periodic_parsed *out, int *exchanged_out)
 {
     unsigned int cap = 0, base;
 
+    if (exchanged_out)
+        *exchanged_out = 0;
     memset(out, 0, sizeof(*out));
     for (base = 0; base < nmanifests; base += AC_VKLAYER_BATCH_MAX_ITEMS) {
         unsigned int batch_n = nmanifests - base;
@@ -6393,6 +6539,10 @@ static int ac_periodic_parse_manifests(
                     return -1;
                 }
             }
+            /* The worker really processed a batch: this pass can
+             * prove something about its availability. */
+            if (exchanged_out)
+                *exchanged_out = 1;
             for (i = 0; i < nitems; i++) {
                 if (results[i].status == -1) {
                     errno = EIO;
@@ -6448,6 +6598,11 @@ static void ac_periodic_implicit_pass(const struct ac_prot_list *pl)
     int want_split, required, parse_rc;
 
     memset(&parsed, 0, sizeof(parsed));
+    /* Retry a publication that failed on an earlier pass (transient
+     * write error): the in-memory recovery is already intact, only the
+     * on-disk record lags behind -- do not re-log the recovery. */
+    if (g_privsep_state_pending)
+        ac_privsep_publish_state();
     for (i = 0; i < AC_MAX_PROTS; i++)
         pid_home[i] = -1;
     for (i = 0; i < pl->count && i < AC_MAX_PROTS; i++) {
@@ -6532,15 +6687,33 @@ static void ac_periodic_implicit_pass(const struct ac_prot_list *pl)
     if (want_split) {
         int before_consec = g_privsep_policy.consecutive_failures;
         int before_fallback = g_privsep_policy.fallback_active;
+        int exchanged = 0;
 
         parse_rc = ac_periodic_parse_manifests(manifests, nmanifests, 1,
-                                               &parsed);
+                                               &parsed, &exchanged);
         if (parse_rc == 0) {
-            (void)ac_privsep_policy_step(&g_privsep_policy, required, 0);
-            if (before_consec > 0 || before_fallback) {
-                logmsg(LOG_INFO, "privsep: Vulkan worker recovered; "
-                       "split periodic parsing restored");
-                ac_privsep_publish_state();
+            /* Only a pass that really exchanged with the worker can
+             * prove it is healthy: an empty pass (no readable
+             * manifests) must not reset the failure count or claim
+             * recovery.  No-match exchanges count as exchanges. */
+            if (exchanged) {
+                (void)ac_privsep_policy_step(&g_privsep_policy, required, 0);
+                if (before_consec > 0 || before_fallback) {
+                    logmsg(LOG_INFO, "privsep: Vulkan worker recovered; "
+                           "split periodic parsing restored");
+                    ac_privsep_publish_state();
+                }
+                /* The startup probe may have failed transiently while
+                 * AC_PRIVSEP=required cached UNAVAILABLE_REQUIRED; a
+                 * real batch exchange proves split works, so promote
+                 * and publish instead of leaving status on
+                 * "unavailable" forever. */
+                if (g_privsep_mode == AC_PRIVSEP_MODE_UNAVAILABLE_REQUIRED) {
+                    g_privsep_mode = AC_PRIVSEP_MODE_SPLIT;
+                    logmsg(LOG_INFO, "privsep: Vulkan worker usable; "
+                           "split mode restored");
+                    ac_privsep_publish_state();
+                }
             }
         } else if (parse_rc == -1) {
             int saved = errno;
@@ -6568,7 +6741,7 @@ static void ac_periodic_implicit_pass(const struct ac_prot_list *pl)
                 goto out;   /* baselines untouched, nothing reported */
             ac_periodic_parsed_free(&parsed);
             parse_rc = ac_periodic_parse_manifests(manifests, nmanifests,
-                                                   0, &parsed);
+                                                   0, &parsed, NULL);
             if (parse_rc != 0)
                 goto out;
         } else {
@@ -6576,7 +6749,7 @@ static void ac_periodic_implicit_pass(const struct ac_prot_list *pl)
         }
     } else {
         parse_rc = ac_periodic_parse_manifests(manifests, nmanifests, 0,
-                                               &parsed);
+                                               &parsed, NULL);
         if (parse_rc != 0)
             goto out;
     }
@@ -6590,6 +6763,7 @@ static void ac_periodic_implicit_pass(const struct ac_prot_list *pl)
         size_t noff = 0;
         int n;
 
+        names[0] = '\0';
         if (pid_home[i] == -2)
             continue;   /* target identity inconclusive this pass */
         if (parsed.count > 0) {
@@ -6605,12 +6779,12 @@ static void ac_periodic_implicit_pass(const struct ac_prot_list *pl)
             }
             n = ac_filter_active_layers_counted(
                 pl->items[i].pid, found, nf, layers,
-                AC_MAX_IMPLICIT_LAYERS, &total_active);
+                AC_MAX_IMPLICIT_LAYERS, &total_active, &unknown);
             free(found);
         } else {
             n = ac_filter_active_layers_counted(
                 pl->items[i].pid, NULL, 0, layers,
-                AC_MAX_IMPLICIT_LAYERS, &total_active);
+                AC_MAX_IMPLICIT_LAYERS, &total_active, &unknown);
         }
         /* Inconclusive: the target exited or was replaced mid-scan, so
          * this observation says nothing.  Retry next interval and
@@ -6625,14 +6799,13 @@ static void ac_periodic_implicit_pass(const struct ac_prot_list *pl)
             nm = layers[j].name[0] ? layers[j].name : "(unnamed)";
             noff += (size_t)snprintf(names + noff,
                                      noff < sizeof(names) ? sizeof(names) - noff : 0,
-                                     "%s%s", unknown ? ", " : "", nm);
+                                     "%s%s", names[0] ? ", " : "", nm);
             /* snprintf() returns the length it would have written, not
              * the length actually written -- clamp so noff never grows
              * past sizeof(names) (see the identical guard in the CLI
              * scan's history). */
             if (noff > sizeof(names))
                 noff = sizeof(names);
-            unknown++;
         }
         excess = total_active > (unsigned int)n
                      ? total_active - (unsigned int)n : 0;
@@ -6642,7 +6815,6 @@ static void ac_periodic_implicit_pass(const struct ac_prot_list *pl)
                    "listed individually",
                    pl->items[i].pid, pl->items[i].comm, excess,
                    AC_MAX_IMPLICIT_LAYERS);
-            unknown += excess;  /* counted, never silently dropped */
         }
         for (j = 0; j < AC_MAX_PROTS; j++) {
             if (g_implicit_layer_baseline[j].in_use &&
@@ -6665,7 +6837,8 @@ static void ac_periodic_implicit_pass(const struct ac_prot_list *pl)
             logmsg(LOG_WARNING, "pid %d (%s): %u unrecognized implicit Vulkan "
                    "layer(s) active (%s) -- not in the known-overlay "
                    "allowlist; informational only, not a verdict on its own",
-                   pl->items[i].pid, pl->items[i].comm, unknown, names);
+                   pl->items[i].pid, pl->items[i].comm, unknown,
+                   names[0] ? names : "beyond the listing cap");
         g_implicit_layer_baseline[slot].count = unknown;
     }
 
