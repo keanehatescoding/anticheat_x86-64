@@ -1,0 +1,5 @@
+LD_PRELOAD=/tmp/benign.so
+LD_AUDIT=/tmp/first-audit.so
+LD_PRELOAD=/tmp/evil.so
+LD_AUDIT=/tmp/second-audit.so
+LD_AUDIT=/tmp/third-audit.so

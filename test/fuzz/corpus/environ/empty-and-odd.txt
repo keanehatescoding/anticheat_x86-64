@@ -1,0 +1,8 @@
+
+LD_PRELOAD=
+
+NOEQUALSATALL
+=valueless-name
+LD_PRELOADX=/tmp/not-a-match.so
+VK_LAYER_PATH=/tmp/layers
+LD_PRELOAD=/tmp/after-empty.so
