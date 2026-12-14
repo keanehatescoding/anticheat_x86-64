@@ -115,13 +115,25 @@ there; thousands of generated units do not).
    in the job log are readable by any signed-in GitHub user while
    they exist (this repo is public), so a nightly crash would
    disclose an unpatched bug. Cleanup after a failed nightly
-   sanitizer crash:
-   1. Report it privately per `SECURITY.md`, immediately (step 3).
-   2. Delete the failed run (its logs and its crash artifact)
-      (maintainers can).
-   3. Delete every corpus cache: `gh cache delete --all`, or each
+   sanitizer crash, in this order:
+   1. Disable the schedule and stop anything queued or running:
+      `gh workflow disable fuzz.yml`, then `gh run cancel` for each
+      in-progress or queued run. **The schedule must stay off until
+      the fix lands** (re-enabled last, below): a run that started
+      before cleanup can restore the crash-bearing corpus, hit the
+      same input, and re-save the corpus or upload a fresh crash
+      artifact, undoing the deletion. (The workflow now saves the
+      corpus only when the fuzz step succeeds, so a failed run
+      writes no cache -- but an already-queued run can still start
+      and succeed.)
+   2. Report it privately per `SECURITY.md` (step 3 above).
+   3. Delete the failed run (its logs and crash artifact) and any
+      run that started in between (maintainers can).
+   4. Delete every corpus cache: `gh cache delete --all`, or each
       `parser-fuzz-corpus-*` key. The corpus rebuilds from the
       committed seeds and only loses accumulated coverage.
+   5. Re-enable the workflow (`gh workflow enable fuzz.yml`) only
+      after the fix is merged.
    Posture, stated plainly: the Actions cache is not confidential
    storage. Caches created on the default branch can be restored by
    pull-request workflows, including ones from forks, if the workflow

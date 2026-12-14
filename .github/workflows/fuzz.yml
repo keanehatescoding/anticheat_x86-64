@@ -112,11 +112,14 @@ jobs:
             -max_len=1048576 -rss_limit_mb=2048 \
             -artifact_prefix="$RUNNER_TEMP/fuzz-crashes/elf-"
 
-      # Persist the evolved corpus even when a harness aborted, so
-      # coverage up to the crash is not lost; the crashing input itself
-      # is uploaded separately below.
+      # Persist the evolved corpus ONLY when every harness succeeded.
+      # On a crash the corpus may hold the crashing input, and a saved
+      # cache would let a later or queued run restore it and rediscover
+      # the same crash -- undoing the maintainer cleanup (delete run +
+      # caches). Losing that night's new coverage after a failure is
+      # the accepted cost; the corpus rebuilds from the committed seeds.
       - name: Save the evolved fuzz corpus cache
-        if: ${{ !cancelled() }}
+        if: success()
         uses: actions/cache/save@v4
         with:
           path: test/fuzz/corpus-build/live
