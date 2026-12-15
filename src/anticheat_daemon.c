@@ -3277,12 +3277,57 @@ static void ac_environ_append_value(struct ac_environ_query *q,
     snprintf(q->value + have, sizeof(q->value) - have, "%s", val);
 }
 
+/* Applies one matching environment entry to its query, honouring the
+ * repeated-name policy described in struct ac_environ_query. */
+static void ac_environ_store(struct ac_environ_query *q, const char *val)
+{
+    q->occurrences++;
+    /* A repeated name: act on the entry (or entries) its consumer
+     * does. Taking the first LD_PRELOAD= let a benign one in front
+     * hide the one ld.so actually loads (#29); LD_AUDIT= entries
+     * all accumulate in ld.so's audit list, so none may hide
+     * another. */
+    if (q->found && q->collect_all) {
+        ac_environ_append_value(q, val);
+        return;
+    }
+    if (q->found && !q->last_wins)
+        return;
+    snprintf(q->value, sizeof(q->value), "%s", val);
+    q->truncated = strlen(val) >= sizeof(q->value);
+    q->found = 1;
+}
+
+/* Upper bound on the query keys the bucket index below can hold. Every
+ * call site passes a small fixed array; a larger nvars falls back to a
+ * linear scan rather than growing the stack. */
+#define AC_ENVIRON_INDEX_MAX 32U
+
 static void ac_parse_environ_buf(const char *buf, size_t total,
                                  struct ac_environ_query *vars,
                                  unsigned int nvars)
 {
+    size_t klen[AC_ENVIRON_INDEX_MAX];
+    unsigned int first[256], next[AC_ENVIRON_INDEX_MAX];
+    int indexed = nvars <= AC_ENVIRON_INDEX_MAX;
     size_t pos;
     unsigned int i;
+
+    /* Index the distinct keys once by their first byte, so each
+     * environment entry is looked up in a single bucket instead of
+     * being compared against every key: environ can hold thousands of
+     * entries while there are only a handful of keys. */
+    if (indexed) {
+        for (i = 0; i < 256; i++)
+            first[i] = AC_ENVIRON_INDEX_MAX;    /* chain terminator */
+        for (i = 0; i < nvars; i++) {
+            unsigned int c = (unsigned char)vars[i].name[0];
+
+            klen[i] = strlen(vars[i].name);
+            next[i] = first[c];
+            first[c] = i;
+        }
+    }
 
     for (pos = 0; pos < total; ) {
         const char *entry = buf + pos;
@@ -3296,28 +3341,31 @@ static void ac_parse_environ_buf(const char *buf, size_t total,
             pos++;
             continue;
         }
-        for (i = 0; i < nvars; i++) {
-            size_t nlen = strlen(vars[i].name);
-            const char *val = entry + nlen + 1;
+        if (indexed) {
+            const char *eq = memchr(entry, '=', entry_len);
 
-            if (entry_len <= nlen ||
-                strncmp(entry, vars[i].name, nlen) != 0 || entry[nlen] != '=')
-                continue;
-            vars[i].occurrences++;
-            /* A repeated name: act on the entry (or entries) its consumer
-             * does. Taking the first LD_PRELOAD= let a benign one in front
-             * hide the one ld.so actually loads (#29); LD_AUDIT= entries
-             * all accumulate in ld.so's audit list, so none may hide
-             * another. */
-            if (vars[i].found && vars[i].collect_all) {
-                ac_environ_append_value(&vars[i], val);
-                continue;
+            if (eq) {
+                size_t nlen = (size_t)(eq - entry);
+
+                for (i = first[(unsigned char)entry[0]];
+                     i < AC_ENVIRON_INDEX_MAX; i = next[i]) {
+                    if (klen[i] != nlen ||
+                        memcmp(entry, vars[i].name, nlen) != 0)
+                        continue;
+                    ac_environ_store(&vars[i], eq + 1);
+                }
             }
-            if (vars[i].found && !vars[i].last_wins)
-                continue;
-            snprintf(vars[i].value, sizeof(vars[i].value), "%s", val);
-            vars[i].truncated = strlen(val) >= sizeof(vars[i].value);
-            vars[i].found = 1;
+        } else {
+            for (i = 0; i < nvars; i++) {
+                size_t nlen = strlen(vars[i].name);
+                const char *val = entry + nlen + 1;
+
+                if (entry_len <= nlen ||
+                    strncmp(entry, vars[i].name, nlen) != 0 ||
+                    entry[nlen] != '=')
+                    continue;
+                ac_environ_store(&vars[i], val);
+            }
         }
         pos += entry_len + 1;
     }
@@ -3930,10 +3978,11 @@ static int ac_layer_from_manifest_monolithic(const char *json,
  * per-user implicit-layer manifest paths can be checked correctly --
  * the daemon runs as root, so its own $HOME is irrelevant to what a
  * game running as a different, unprivileged user would actually have
- * loaded. Returns 0 on success (fills home), -1 otherwise. The scan
- * caller makes inconclusive (EAGAIN/ESRCH/ENOENT) resolve failures
- * fatal; other failures (e.g. no passwd entry) fall back to
- * system-wide directories as before. */
+ * loaded. Returns 0 on success (fills home), -1 otherwise, with errno
+ * distinguishing "this uid has no account/home" (EINVAL: there is
+ * simply nothing per-user to check) from every other failure (gone or
+ * unconfirmed target, unreadable /proc entry, failed account lookup:
+ * the target was not observed). */
 static int ac_resolve_pid_home(int pid, char *home, size_t homesz)
 {
     char line[256];
@@ -3982,8 +4031,21 @@ static int ac_resolve_pid_home(int pid, char *home, size_t homesz)
         errno = EINVAL;
         return -1;
     }
-    if (getpwuid_r(uid, &pwbuf, pwdata, sizeof(pwdata), &pw) != 0 ||
-        !pw || !pw->pw_dir) {
+    {
+        int rc = getpwuid_r(uid, &pwbuf, pwdata, sizeof(pwdata), &pw);
+
+        if (rc != 0) {
+            /* The account database could not be consulted: unlike "no
+             * such account", this says nothing about the target's
+             * directories, so the caller must treat the pid as
+             * unobserved.  EINVAL is reserved for the no-account
+             * result, so a backend that returns it is reported as a
+             * generic lookup failure instead. */
+            errno = rc == EINVAL ? EIO : rc;
+            return -1;
+        }
+    }
+    if (!pw || !pw->pw_dir) {   /* read completed; no account/home */
         errno = EINVAL;
         return -1;
     }
@@ -6193,8 +6255,12 @@ static int ac_scan_active_implicit_layers_mode(int pid,
         snprintf(dir, sizeof(dir), "%s/.local/share/vulkan/implicit_layer.d", home);
         if (ac_scan_implicit_layer_dir(dir, found, &nfound, use_worker) < 0)
             return -1;
-    } else if (ac_errno_target_gone(errno)) {
-        return -1;      /* inconclusive, not "only system layers" */
+    } else if (errno != EINVAL) {
+        /* Gone or unconfirmed target, unreadable /proc entry, or a
+         * failed account lookup: inconclusive, never "only system
+         * layers", since the per-user directories were not observed.
+         * EINVAL means the uid simply has no account/home to check. */
+        return -1;
     }
     if (ac_scan_implicit_layer_dir("/etc/vulkan/implicit_layer.d", found, &nfound, use_worker) < 0 ||
         ac_scan_implicit_layer_dir("/usr/local/etc/vulkan/implicit_layer.d", found, &nfound, use_worker) < 0 ||
@@ -6575,8 +6641,19 @@ static int ac_periodic_read_manifest(const char *path, char *buf,
         do {
             extra_n = read(fd, &extra, 1);
         } while (extra_n < 0 && errno == EINTR);
-        if (extra_n > 0)
+        if (extra_n > 0) {
             *truncated_out = 1;
+        } else if (extra_n < 0) {
+            /* The probe itself failed: that is not EOF, so the
+             * manifest was not fully read.  Report it so the caller
+             * marks the directory incomplete instead of treating a
+             * failed probe as a clean end of data. */
+            int saved = errno;
+
+            close(fd);
+            errno = saved;
+            return -1;
+        }
     }
     close(fd);
     if (n <= 0)
@@ -6793,9 +6870,16 @@ static void ac_periodic_implicit_pass(const struct ac_prot_list *pl)
         unsigned int h;
 
         if (ac_resolve_pid_home(pl->items[i].pid, home, sizeof(home)) != 0) {
-            if (ac_errno_target_gone(errno))
+            int e = errno;
+
+            /* Only EINVAL ("uid has no account/home") means there is
+             * nothing per-user to check: fall back to the system
+             * directories.  A gone or unconfirmed target, unreadable
+             * /proc entry, or failed account lookup leaves this pid
+             * unobserved, so its baseline must not move. */
+            if (e != EINVAL)
                 pid_home[i] = -2;   /* inconclusive for this pid only */
-            continue;               /* other failures: system dirs only */
+            continue;
         }
         for (h = 0; h < nhomes; h++)
             if (strcmp(homes[h], home) == 0)

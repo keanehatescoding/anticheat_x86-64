@@ -824,6 +824,14 @@ static void test_privsep_policy(void)
                       "malformed state record rejected");
             }
         }
+        /* Republish a valid record first: the symlink check must reject
+         * the link itself, not a malformed target left by the loop
+         * above, so prove the direct path reads cleanly right before. */
+        CHECK(ac_privsep_state_publish("split", 1, 0, getpid()) == 0,
+              "state file republished before symlink test");
+        CHECK(ac_privsep_state_read(mode, sizeof(mode), &consec,
+                                    &fallback, &pid_seen) == 0,
+              "state file direct read succeeds before symlink test");
         /* status must not follow a symlinked state path. */
         CHECK(symlink(state_path, link_path) == 0,
               "state file symlink fixture");
