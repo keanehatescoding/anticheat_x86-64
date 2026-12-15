@@ -4175,23 +4175,30 @@ static int ac_privsep_policy_step(struct ac_privsep_policy_state *pol,
  * The path is a variable only so tests (which include this file) can
  * point it at a temporary file.
  *
- * The record lives in the daemon's own state directory,
- * /var/lib/anticheat (the parent of AC_BASELINE_DIR), never in the
- * report service's socket directory: README.md documents /run/anticheat
- * as owned by the non-root report account, while publication requires
- * the parent directory to be owned by the publishing euid, so sharing
- * that directory would make every publish fail with EPERM and status
- * could never show the daemon's streak.  /var/lib/anticheat is created
- * 0755 by the daemon, so a non-root status can read the 0644 record
- * while only the daemon's account can replace it.
+ * The record lives in a directory of its own, /run/anticheat-daemon,
+ * owned by the publishing euid (root, for the daemon).  It must not
+ * share a directory with either of the other services:
+ *   - /run/anticheat is documented (README.md) as owned by the
+ *     non-root report account, and publication requires the parent to
+ *     be owned by the publishing euid, so every publish would fail
+ *     with EPERM;
+ *   - /var/lib/anticheat is the report service's database directory
+ *     (server/ac_server.service: owned by the `anticheat` account,
+ *     0700/0750, ReadWritePaths=), so a root-owned requirement there
+ *     would break the report server, and an account-owned one would
+ *     break publication.
+ * /run is tmpfs: a record never outlives a reboot, and status already
+ * treats a record whose pid is not live as stale.
  *
- * Settled hardening (#144): the file lives in a directory owned by
- * the publishing euid (root, for the daemon: /var/lib/anticheat must
- * be root-owned, never a symlink), is created mode 0644 regardless of
- * umask, and is installed by rename from a same-directory temporary.
- * status reads it with O_NOFOLLOW (below), so a planted symlink can
- * neither redirect the daemon's write nor status's read. */
-static const char *g_privsep_state_path = "/var/lib/anticheat/privsep.state";
+ * Settled hardening (#144): the directory must be owned by the
+ * publishing euid and not group/other-writable (never a symlink); the
+ * file is created mode 0644 regardless of umask with O_EXCL, so the
+ * publisher never writes into a file it did not create, and is
+ * installed by rename from a same-directory temporary.  status reads
+ * it with O_NOFOLLOW (below), so a planted symlink can neither
+ * redirect the daemon's write nor status's read. */
+#define AC_PRIVSEP_STATE_PATH "/run/anticheat-daemon/privsep.state"
+static const char *g_privsep_state_path = AC_PRIVSEP_STATE_PATH;
 
 static int ac_privsep_state_publish(const char *mode_name,
                                     int consecutive_failures,
@@ -4206,10 +4213,21 @@ static int ac_privsep_state_publish(const char *mode_name,
     slash = strrchr(dir_path, '/');
     if (slash && slash != dir_path) {
         struct stat st;
+        mode_t old_umask;
+        int mk;
 
         *slash = '\0';
-        if (mkdir(dir_path, 0755) < 0 && errno != EEXIST)
+        /* Create it 0755 whatever the daemon's umask is: a 002 umask
+         * would otherwise yield a group-writable directory that the
+         * check below (correctly) refuses. */
+        old_umask = umask(022);
+        mk = mkdir(dir_path, 0755);
+        saved = errno;
+        (void)umask(old_umask);
+        if (mk < 0 && saved != EEXIST) {
+            errno = saved;
             return -1;
+        }
         if (lstat(dir_path, &st) < 0)
             return -1;
         if (S_ISLNK(st.st_mode)) {
@@ -4220,7 +4238,8 @@ static int ac_privsep_state_publish(const char *mode_name,
             errno = ENOTDIR;
             return -1;
         }
-        if (st.st_uid != geteuid()) {
+        if (st.st_uid != geteuid() ||
+            (st.st_mode & (S_IWGRP | S_IWOTH))) {
             errno = EPERM;
             return -1;
         }
@@ -4231,8 +4250,17 @@ static int ac_privsep_state_publish(const char *mode_name,
         errno = ENAMETOOLONG;
         return -1;
     }
-    fd = open(tmp_path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC |
+    /* O_EXCL, never O_TRUNC: write only into a file this call created.
+     * A leftover temporary (same pid reused after a crash) is removed
+     * once and recreated; anything else that still collides is an
+     * error rather than a file we would truncate. */
+    fd = open(tmp_path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC |
               O_NOFOLLOW, 0644);
+    if (fd < 0 && errno == EEXIST) {
+        (void)unlink(tmp_path);
+        fd = open(tmp_path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC |
+                  O_NOFOLLOW, 0644);
+    }
     if (fd < 0)
         return -1;
     if (fchmod(fd, 0644) < 0) {
@@ -6315,6 +6343,8 @@ static void implicit_layer_baseline_forget_stale(const struct ac_prot_list *pl)
 struct ac_periodic_manifest {
     char *path;
     int owner_home;     /* index into the pass's home list, -1 system */
+    unsigned int dir;   /* index of the source directory spec */
+    int io_failed;      /* set by the parser when reading it failed */
 };
 
 struct ac_periodic_dir_spec {
@@ -6324,9 +6354,20 @@ struct ac_periodic_dir_spec {
 };
 
 struct ac_periodic_dir_info {
-    unsigned int total_json;
+    unsigned int total_json;    /* every .json entry seen */
+    unsigned int taken;         /* entries merged into this pass */
     int flood;
+    int io_failed;              /* opendir/readdir failed (not "absent") */
 };
+
+/* A directory counts as fully observed only if every .json entry in it
+ * was merged into this pass and neither enumerating nor reading it hit
+ * an I/O error.  A missing directory is fully observed (it has nothing
+ * to examine); an unreadable one is not. */
+static int ac_periodic_dir_complete(const struct ac_periodic_dir_info *info)
+{
+    return !info->io_failed && info->taken == info->total_json;
+}
 
 /* Per-daemon rotation offset for capped manifest selection (see the
  * merge loop in ac_periodic_enumerate_manifests()). */
@@ -6365,8 +6406,14 @@ static int ac_periodic_enumerate_manifests(
         DIR *d = opendir(specs[i].dir);
         struct dirent *de;
 
-        if (!d)
-            continue;   /* missing directory is the common case */
+        if (!d) {
+            /* Absent is the common case; any other failure means this
+             * directory was not observed, which must not look like an
+             * empty one to the baseline gate. */
+            if (errno != ENOENT && errno != ENOTDIR)
+                infos[i].io_failed = 1;
+            continue;
+        }
         stored_paths[i] = calloc(AC_PERIODIC_PER_DIR_STORE,
                                  sizeof(char *));
         if (!stored_paths[i]) {
@@ -6374,9 +6421,18 @@ static int ac_periodic_enumerate_manifests(
             closedir(d);
             goto fail;
         }
-        while ((de = readdir(d)) != NULL) {
-            size_t namelen = strlen(de->d_name);
+        for (;;) {
+            size_t namelen;
             char path[PATH_MAX];
+
+            errno = 0;
+            de = readdir(d);
+            if (!de) {
+                if (errno != 0)
+                    infos[i].io_failed = 1;     /* truncated listing */
+                break;
+            }
+            namelen = strlen(de->d_name);
 
             if (namelen < 5 ||
                 strcmp(de->d_name + namelen - 5, ".json") != 0)
@@ -6436,6 +6492,9 @@ static int ac_periodic_enumerate_manifests(
                 continue;   /* this directory gave everything it had */
             merged[taken].path = stored_paths[i][cursors[i]];
             merged[taken].owner_home = specs[i].owner_home;
+            merged[taken].dir = i;
+            merged[taken].io_failed = 0;
+            infos[i].taken++;
             stored_paths[i][cursors[i]] = NULL;  /* taken: freed never twice */
             cursors[i] = (cursors[i] + 1) % stored_counts[i];
             taken++;
@@ -6481,7 +6540,11 @@ fail:
 /* Read one manifest under exactly the single-shot scan's rules
  * (ac_open_regular follow + regular-file gate, same 64 KiB read cap
  * and one-byte-past truncation probe).  Returns 1 when usable
- * content was read, 0 to skip this manifest. */
+ * content was read, 0 to skip this manifest (vanished, not a regular
+ * file, or empty: nothing to observe), or -1 when reading failed for
+ * a reason that means the manifest was NOT observed (I/O error, fd or
+ * memory exhaustion, permission): the caller must not count it as
+ * examined. */
 static int ac_periodic_read_manifest(const char *path, char *buf,
                                      size_t *len_out, int *truncated_out)
 {
@@ -6489,9 +6552,22 @@ static int ac_periodic_read_manifest(const char *path, char *buf,
     ssize_t n;
 
     *truncated_out = 0;
-    if (fd < 0)
-        return 0;
-    n = read(fd, buf, AC_MANIFEST_MAX_BYTES - 1);
+    if (fd < 0) {
+        if (errno == ENOENT || errno == ENOTDIR || errno == ELOOP ||
+            errno == EINVAL)
+            return 0;
+        return -1;
+    }
+    do {
+        n = read(fd, buf, AC_MANIFEST_MAX_BYTES - 1);
+    } while (n < 0 && errno == EINTR);
+    if (n < 0) {
+        int saved = errno;
+
+        close(fd);
+        errno = saved;
+        return -1;
+    }
     if (n > 0 && n == (ssize_t)(AC_MANIFEST_MAX_BYTES - 1)) {
         char extra;
         ssize_t extra_n;
@@ -6556,14 +6632,16 @@ static int ac_periodic_parsed_append(struct ac_periodic_parsed *p,
 /* Parse every enumerated manifest once, in batches of
  * AC_VKLAYER_BATCH_MAX_ITEMS.  Returns 0 on success, -1 on a worker
  * failure (split mode only; errno preserved), or -2 on ENOMEM.
- * Unreadable or empty manifests are skipped, as in the directory
- * scan this replaces.  *exchanged_out (when non-NULL) is set to 1
- * only if at least one real worker exchange completed: a pass with
- * nothing readable, or with every batch skipped, is "success" in the
- * sense that it has nothing to report, but proves nothing about the
- * worker. */
+ * Manifests that are gone, are not regular files, or are empty are
+ * skipped as in the directory scan this replaces; one that failed for
+ * any other reason also gets io_failed set, so the caller does not
+ * treat its directory as fully observed.  *exchanged_out (when
+ * non-NULL) is set to 1 only if at least one real worker exchange
+ * completed: a pass with nothing readable, or with every batch
+ * skipped, is "success" in the sense that it has nothing to report,
+ * but proves nothing about the worker. */
 static int ac_periodic_parse_manifests(
-    const struct ac_periodic_manifest *manifests, unsigned int nmanifests,
+    struct ac_periodic_manifest *manifests, unsigned int nmanifests,
     int use_split, struct ac_periodic_parsed *out, int *exchanged_out)
 {
     unsigned int cap = 0, base;
@@ -6597,10 +6675,16 @@ static int ac_periodic_parse_manifests(
                         free(bufs[k]);
                     return -2;
                 }
-                if (!ac_periodic_read_manifest(manifests[base + i].path,
-                                               buf, &len, &truncated)) {
-                    free(buf);
-                    continue;
+                {
+                    int rd = ac_periodic_read_manifest(
+                        manifests[base + i].path, buf, &len, &truncated);
+
+                    if (rd <= 0) {
+                        if (rd < 0)
+                            manifests[base + i].io_failed = 1;
+                        free(buf);
+                        continue;
+                    }
                 }
                 bufs[nitems] = buf;
                 items[nitems].json = buf;
@@ -6645,12 +6729,15 @@ static int ac_periodic_parse_manifests(
                 char *buf = malloc(AC_MANIFEST_MAX_BYTES + 1);
                 struct ac_implicit_layer layer;
                 size_t len;
-                int truncated;
+                int truncated, rd;
 
                 if (!buf)
                     return -2;
-                if (!ac_periodic_read_manifest(manifests[base + i].path,
-                                               buf, &len, &truncated)) {
+                rd = ac_periodic_read_manifest(manifests[base + i].path,
+                                               buf, &len, &truncated);
+                if (rd <= 0) {
+                    if (rd < 0)
+                        manifests[base + i].io_failed = 1;
                     free(buf);
                     continue;
                 }
@@ -6670,8 +6757,12 @@ static int ac_periodic_parse_manifests(
 
 static void ac_periodic_implicit_pass(const struct ac_prot_list *pl)
 {
-    char homes[AC_MAX_PROTS][PATH_MAX];
+    /* AC_MAX_PROTS * PATH_MAX is too large for the stack; heap it and
+     * release it on every exit path (see `out:`). */
+    char (*homes)[PATH_MAX] = NULL;
     int pid_home[AC_MAX_PROTS];
+    int home_complete[AC_MAX_PROTS];
+    int sys_complete = 1;
     unsigned int nhomes = 0, i;
     struct ac_periodic_dir_spec specs[2 * AC_MAX_PROTS + 4];
     unsigned int nspec = 0;
@@ -6679,7 +6770,7 @@ static void ac_periodic_implicit_pass(const struct ac_prot_list *pl)
     struct ac_periodic_dir_info *infos = NULL;
     unsigned int nmanifests = 0, total_present = 0;
     struct ac_periodic_parsed parsed;
-    int want_split, required, parse_rc, complete_coverage;
+    int want_split, required, parse_rc;
 
     memset(&parsed, 0, sizeof(parsed));
     /* Retry a publication that failed on an earlier pass (transient
@@ -6687,8 +6778,16 @@ static void ac_periodic_implicit_pass(const struct ac_prot_list *pl)
      * on-disk record lags behind -- do not re-log the recovery. */
     if (g_privsep_state_pending)
         ac_privsep_publish_state();
-    for (i = 0; i < AC_MAX_PROTS; i++)
+    homes = calloc(AC_MAX_PROTS, sizeof(*homes));
+    if (!homes) {
+        logmsg(LOG_WARNING, "periodic implicit-layer pass skipped (%s)",
+               strerror(ENOMEM));
+        return;
+    }
+    for (i = 0; i < AC_MAX_PROTS; i++) {
         pid_home[i] = -1;
+        home_complete[i] = 1;
+    }
     for (i = 0; i < pl->count && i < AC_MAX_PROTS; i++) {
         char home[PATH_MAX];
         unsigned int h;
@@ -6772,10 +6871,6 @@ static void ac_periodic_implicit_pass(const struct ac_prot_list *pl)
                "present but only %u examined this pass (bound reached); "
                "the remainder was not examined this pass",
                total_present, nmanifests);
-    /* Coverage for the baseline gate: a pass that examined every
-     * present manifest samples the whole set; a capped, rotated pass
-     * does not (see ac_implicit_layer_baseline_decide()). */
-    complete_coverage = total_present <= nmanifests;
 
     want_split = ac_privsep_use_worker();
     required = ac_privsep_required();
@@ -6849,8 +6944,28 @@ static void ac_periodic_implicit_pass(const struct ac_prot_list *pl)
             goto out;
     }
 
+    /* Coverage for the baseline gate is per directory, not global: a
+     * pass that capped or failed to read one flooded or broken home
+     * must not stop baselines for processes whose own directories were
+     * fully examined (see ac_implicit_layer_baseline_decide()).  A
+     * process's observation is complete only if the system directories
+     * and its own home's directories were each fully observed; a
+     * manifest that failed to read marks its directory incomplete. */
+    for (i = 0; i < nmanifests; i++)
+        if (manifests[i].io_failed)
+            infos[manifests[i].dir].io_failed = 1;
+    for (i = 0; i < nspec; i++) {
+        if (ac_periodic_dir_complete(&infos[i]))
+            continue;
+        if (specs[i].owner_home < 0)
+            sys_complete = 0;
+        else
+            home_complete[specs[i].owner_home] = 0;
+    }
+
     for (i = 0; i < pl->count && i < AC_MAX_PROTS; i++) {
         struct ac_implicit_layer layers[AC_MAX_IMPLICIT_LAYERS];
+        int pid_complete;
         struct ac_implicit_layer *found = NULL;
         unsigned int total_active = 0, unknown = 0, excess, j;
         unsigned int slot = AC_MAX_PROTS, free_slot = AC_MAX_PROTS;
@@ -6861,6 +6976,8 @@ static void ac_periodic_implicit_pass(const struct ac_prot_list *pl)
         names[0] = '\0';
         if (pid_home[i] == -2)
             continue;   /* target identity inconclusive this pass */
+        pid_complete = sys_complete &&
+                       (pid_home[i] < 0 || home_complete[pid_home[i]]);
         if (parsed.count > 0) {
             unsigned int nf = 0, k;
 
@@ -6926,7 +7043,7 @@ static void ac_periodic_implicit_pass(const struct ac_prot_list *pl)
                     slot != AC_MAX_PROTS,
                     slot != AC_MAX_PROTS
                         ? g_implicit_layer_baseline[slot].count : 0,
-                    unknown, complete_coverage);
+                    unknown, pid_complete);
 
             if (d.establish && free_slot != AC_MAX_PROTS) {
                 g_implicit_layer_baseline[free_slot].pid = pl->items[i].pid;
@@ -6957,6 +7074,7 @@ out:
     for (i = 0; i < nspec; i++)
         if (specs[i].owned)
             free((void *)specs[i].dir);
+    free(homes);
 }
 
 static void check_implicit_layers_periodic(void)

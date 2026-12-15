@@ -743,7 +743,7 @@ static void test_privsep_policy(void)
 
     {
         /* The publish directory must be owned by the publishing euid
-         * (root-owned /var/lib/anticheat for the daemon), so the test
+         * (root-owned /run/anticheat-daemon for the daemon), so the test
          * publishes into its own freshly created directory. */
         char state_dir[] = "/tmp/ac_privsep_state_test_XXXXXX";
         char state_path[256];
@@ -852,7 +852,7 @@ static void test_privsep_policy(void)
         }
         unlink(state_path);
         rmdir(state_dir);
-        g_privsep_state_path = "/var/lib/anticheat/privsep.state";
+        g_privsep_state_path = AC_PRIVSEP_STATE_PATH;
     }
 
     {
@@ -913,7 +913,7 @@ static void test_privsep_policy(void)
         unlink(path);
         rmdir(nested);
         rmdir(root);
-        g_privsep_state_path = "/var/lib/anticheat/privsep.state";
+        g_privsep_state_path = AC_PRIVSEP_STATE_PATH;
     }
 
     {
@@ -1012,6 +1012,119 @@ static void test_privsep_policy(void)
             }
             rmdir(dirs[k]);
         }
+        rmdir(root);
+    }
+
+    {
+        /* Coverage is judged per directory: a flooded directory (more
+         * entries than the per-directory store) is incomplete, while a
+         * small sibling and a missing directory stay complete, so one
+         * flooded home cannot stop baselines for another home's
+         * processes.  Manifests that are gone or not regular files are
+         * intentional skips; only a real read failure marks io_failed
+         * (checked only when unprivileged: root ignores mode 000). */
+        char root[] = "/tmp/ac_periodic_cov_XXXXXX";
+        char flood[300], small[300], gone[300];
+        struct ac_periodic_dir_spec specs[3];
+        struct ac_periodic_manifest *m = NULL;
+        struct ac_periodic_dir_info *inf = NULL;
+        unsigned int n = 0, f, k;
+        char p[700];
+
+        CHECK(mkdtemp(root) != NULL, "coverage test temp dir");
+        snprintf(flood, sizeof(flood), "%s/flood", root);
+        snprintf(small, sizeof(small), "%s/small", root);
+        snprintf(gone, sizeof(gone), "%s/absent", root);
+        CHECK(mkdir(flood, 0755) == 0 && mkdir(small, 0755) == 0,
+              "coverage test subdirs");
+        for (f = 0; f < AC_PERIODIC_PER_DIR_STORE + 1; f++) {
+            FILE *fp;
+
+            snprintf(p, sizeof(p), "%s/m%04u.json", flood, f);
+            fp = fopen(p, "w");
+            if (fp) {
+                fputs("{}", fp);
+                fclose(fp);
+            }
+        }
+        for (f = 0; f < 3; f++) {
+            FILE *fp;
+
+            snprintf(p, sizeof(p), "%s/s%u.json", small, f);
+            fp = fopen(p, "w");
+            if (fp) {
+                fputs("{}", fp);
+                fclose(fp);
+            }
+        }
+        specs[0].dir = flood; specs[0].owner_home = 0; specs[0].owned = 0;
+        specs[1].dir = small; specs[1].owner_home = 1; specs[1].owned = 0;
+        specs[2].dir = gone;  specs[2].owner_home = 2; specs[2].owned = 0;
+        CHECK(ac_periodic_enumerate_manifests(specs, 3, &m, &n, &inf) == 0,
+              "coverage enumeration succeeds");
+        CHECK(inf && !ac_periodic_dir_complete(&inf[0]) &&
+              inf[0].taken < inf[0].total_json,
+              "directory over the store cap is incomplete");
+        CHECK(inf && ac_periodic_dir_complete(&inf[1]) &&
+              inf[1].taken == 3,
+              "small sibling directory stays complete");
+        CHECK(inf && ac_periodic_dir_complete(&inf[2]) &&
+              !inf[2].io_failed,
+              "absent directory is complete, not an I/O failure");
+        for (k = 0; k < n; k++)
+            free(m[k].path);
+        free(m);
+        free(inf);
+
+        {
+            /* parse: vanished and non-regular manifests are skips. */
+            struct ac_periodic_manifest pm[2];
+            struct ac_periodic_parsed parsed;
+            char missing[400], asdir[400];
+
+            snprintf(missing, sizeof(missing), "%s/nope.json", small);
+            snprintf(asdir, sizeof(asdir), "%s", small);
+            memset(pm, 0, sizeof(pm));
+            memset(&parsed, 0, sizeof(parsed));
+            pm[0].path = missing; pm[0].owner_home = -1;
+            pm[1].path = asdir;   pm[1].owner_home = -1;
+            CHECK(ac_periodic_parse_manifests(pm, 2, 0, &parsed, NULL) == 0 &&
+                  !pm[0].io_failed && !pm[1].io_failed,
+                  "vanished / non-regular manifest is a skip, not io_failed");
+            ac_periodic_parsed_free(&parsed);
+        }
+        if (geteuid() != 0) {
+            struct ac_periodic_manifest pm[1];
+            struct ac_periodic_parsed parsed;
+            int ufd;
+
+            snprintf(p, sizeof(p), "%s/s0.json", small);
+            memset(pm, 0, sizeof(pm));
+            memset(&parsed, 0, sizeof(parsed));
+            pm[0].path = p;
+            pm[0].owner_home = -1;
+            /* Change the mode through an fd, not by path, so CodeQL's
+             * cpp/toctou-race-condition check stays clean. */
+            ufd = open(p, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+            CHECK(ufd >= 0 && fchmod(ufd, 0) == 0,
+                  "coverage test made unreadable via fd");
+            if (ufd >= 0)
+                close(ufd);
+            CHECK(ac_periodic_parse_manifests(pm, 1, 0, &parsed, NULL) == 0 &&
+                  pm[0].io_failed,
+                  "unreadable manifest marks io_failed");
+            ac_periodic_parsed_free(&parsed);
+        }
+        for (f = 0; f < AC_PERIODIC_PER_DIR_STORE + 1; f++) {
+            snprintf(p, sizeof(p), "%s/m%04u.json", flood, f);
+            unlink(p);
+        }
+        for (f = 0; f < 3; f++) {
+            snprintf(p, sizeof(p), "%s/s%u.json", small, f);
+            unlink(p);
+        }
+        rmdir(flood);
+        rmdir(small);
         rmdir(root);
     }
 
