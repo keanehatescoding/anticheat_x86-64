@@ -336,6 +336,14 @@ fi
 if [ "\$periodic_fixture_ok" -eq 1 ]; then
     AC_IMPLICIT_LAYER_CHECK_INTERVAL=1 AC_PRIVSEP=required ./anticheat start --foreground >"\$periodic_log" 2>&1 &
     periodic_pid=\$!
+    # One predicate for the whole proof: a single log line must name the
+    # protected sleep pid (\$V), the growth warning, and the fixture
+    # layer.  The daemon is itself protected and warns about its own
+    # pid too, so an "any warning line" grep could pass on the wrong
+    # process without the periodic path ever observing the fixture.
+    periodic_warned() {
+        grep -qE "^pid \${V} \(sleep\): [0-9]+ unrecognized implicit Vulkan layer\(s\) active \(.*VK_LAYER_AC_KASAN_PERIODIC_UNKNOWN" "\$periodic_log"
+    }
     if ! printf '%s\n' '{"name":"VK_LAYER_AC_KASAN_PERIODIC_UNKNOWN","library_path":"/tmp/ac_kasan_periodic.so"}' > /usr/local/share/vulkan/implicit_layer.d/ac-kasan-periodic.json; then
         periodic_fixture_ok=0
     fi
@@ -350,16 +358,16 @@ if [ "\$periodic_fixture_ok" -eq 1 ]; then
     # on the next pass.  Only a first pass later than the whole bound
     # would still miss it -- pathological, and reported as FAIL.
     periodic_waited=0
-    while [ "\$periodic_waited" -lt 30 ] && ! grep -q "unrecognized implicit Vulkan" "\$periodic_log"; do
+    while [ "\$periodic_waited" -lt 30 ] && ! periodic_warned; do
         sleep 1
         periodic_waited=\$((periodic_waited + 1))
     done
-    if ! grep -q "unrecognized implicit Vulkan" "\$periodic_log"; then
+    if ! periodic_warned; then
         if ! printf '%s\n' '{"name":"VK_LAYER_AC_KASAN_PERIODIC_SECOND","library_path":"/tmp/ac_kasan_periodic2.so"}' > /usr/local/share/vulkan/implicit_layer.d/ac-kasan-periodic2.json; then
             periodic_fixture_ok=0
         fi
         periodic_waited=0
-        while [ "\$periodic_waited" -lt 60 ] && ! grep -q "unrecognized implicit Vulkan" "\$periodic_log"; do
+        while [ "\$periodic_waited" -lt 60 ] && ! periodic_warned; do
             sleep 1
             periodic_waited=\$((periodic_waited + 1))
         done
@@ -373,7 +381,7 @@ fi
 cat "\$periodic_log"
 if [ "\$periodic_fixture_ok" -ne 1 ]; then
     echo "AC_KASAN_BOOT: privsep periodic fixture setup FAIL"
-elif grep -q "unrecognized implicit Vulkan" "\$periodic_log" && grep -q "VK_LAYER_AC_KASAN_PERIODIC_UNKNOWN" "\$periodic_log"; then
+elif periodic_warned; then
     echo "AC_KASAN_BOOT: privsep periodic ok"
 else
     echo "AC_KASAN_BOOT: privsep periodic FAIL"

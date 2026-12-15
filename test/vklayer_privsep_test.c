@@ -1434,7 +1434,7 @@ static void test_timing(void)
 
 enum fake_batch_mode {
     FAKE_BATCH_NEVER_REPLY,
-    FAKE_BATCH_MALFORMED_REPLY,
+    FAKE_BATCH_SHORT_REPLY,
     FAKE_BATCH_OVERSIZED_REPLY,
     FAKE_BATCH_ERROR_THEN_OK,
 };
@@ -1475,8 +1475,14 @@ static pid_t spawn_fake_batch_peer(enum fake_batch_mode mode, int *sock_out)
                 nanosleep(&req, NULL);
                 _exit(0);
             }
-            if (mode == FAKE_BATCH_MALFORMED_REPLY) {
+            if (mode == FAKE_BATCH_SHORT_REPLY) {
+                struct timespec req = { 5, 0 };
+
                 (void)!write(sv[1], "x", 1);
+                /* Stay alive with the socket open: the parent must
+                 * reject the one-byte packet as a framing error, not
+                 * fall through to a deadline once the peer closes. */
+                nanosleep(&req, NULL);
                 _exit(0);
             }
             if (mode == FAKE_BATCH_OVERSIZED_REPLY) {
@@ -1590,11 +1596,19 @@ static void test_batch_periodic(void)
         close(sock);
         reap_fake_peer(pid);
 
-        pid = spawn_fake_batch_peer(FAKE_BATCH_MALFORMED_REPLY, &sock);
-        CHECK(pid > 0, "spawn malformed-reply fake batch peer");
+        pid = spawn_fake_batch_peer(FAKE_BATCH_SHORT_REPLY, &sock);
+        CHECK(pid > 0, "spawn short-reply fake batch peer");
+        clock_gettime(CLOCK_MONOTONIC, &t0);
         errno = 0;
         rc = ac_vklayer_batch_exchange(sock, items, 2, fres, 2000);
-        CHECK(rc < 0, "batch malformed reply is a transport failure");
+        clock_gettime(CLOCK_MONOTONIC, &t1);
+        elapsed_ms = (t1.tv_sec - t0.tv_sec) * 1000L +
+                     (t1.tv_nsec - t0.tv_nsec) / 1000000L;
+        /* The peer keeps its end open, so a timeout here would mean the
+         * short packet was never judged: require the framing error and
+         * a prompt return, well inside the deadline. */
+        CHECK(rc < 0 && errno == EIO && elapsed_ms < 1500,
+              "batch short reply rejected as a framing error, not a timeout");
         close(sock);
         reap_fake_peer(pid);
 
