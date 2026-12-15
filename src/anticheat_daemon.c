@@ -5742,8 +5742,18 @@ static int ac_vklayer_batch_recv(int sock, void *buf, size_t len,
             continue;
         }
         n = recv(sock, buf, len, MSG_TRUNC | MSG_DONTWAIT);
-        if (n == (ssize_t)len)
+        if (n == (ssize_t)len) {
+            /* Readiness can arrive just as the budget expires: a reply
+             * accepted after the deadline must not count, or a late
+             * batch could report the worker as recovered.  A reply
+             * still within budget (including POLLIN|POLLHUP drained
+             * above) is accepted. */
+            if (ac_vklayer_batch_remaining_ms(start, deadline_ms) <= 0) {
+                errno = ETIMEDOUT;
+                return -1;
+            }
             return 0;
+        }
         if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK ||
                       errno == EINTR))
             continue;
@@ -6487,9 +6497,10 @@ static int ac_periodic_enumerate_manifests(
             closedir(d);
             goto fail;
         }
+        /* Count every .json entry first: the flood signal needs the
+         * true total, and so does the rotated storage window below. */
         for (;;) {
             size_t namelen;
-            char path[PATH_MAX];
 
             errno = 0;
             de = readdir(d);
@@ -6504,21 +6515,62 @@ static int ac_periodic_enumerate_manifests(
                 strcmp(de->d_name + namelen - 5, ".json") != 0)
                 continue;
             infos[i].total_json++;
-            if (stored_counts[i] >= AC_PERIODIC_PER_DIR_STORE)
-                continue;
-            if (snprintf(path, sizeof(path), "%s/%s", specs[i].dir,
-                         de->d_name) >= (int)sizeof(path))
-                continue;
-            stored_paths[i][stored_counts[i]] = strdup(path);
-            if (!stored_paths[i][stored_counts[i]]) {
-                /* Allocation failure, not a capacity limit: report it
-                 * as ENOMEM through the existing cleanup instead of
-                 * silently returning success with fewer manifests. */
-                saved = ENOMEM;
-                closedir(d);
-                goto fail;
+        }
+        /* Store a rotating window of at most AC_PERIODIC_PER_DIR_STORE
+         * entries instead of always the first ones.  The window starts
+         * further into the directory on each pass and wraps around the
+         * end, so entries past the first window are examined on later
+         * passes while the per-pass store cap and the flood warning
+         * stay as they are. */
+        if (infos[i].total_json > 0) {
+            unsigned int start = 0, k = 0;
+            unsigned long long skip;
+
+            if (infos[i].total_json > AC_PERIODIC_PER_DIR_STORE) {
+                skip = (unsigned long long)g_periodic_rotation *
+                       AC_PERIODIC_PER_DIR_STORE;
+                start = (unsigned int)(skip % infos[i].total_json);
             }
-            stored_counts[i]++;
+            rewinddir(d);
+            for (;;) {
+                size_t namelen;
+                char path[PATH_MAX];
+                unsigned int logical;
+
+                errno = 0;
+                de = readdir(d);
+                if (!de) {
+                    if (errno != 0)
+                        infos[i].io_failed = 1; /* truncated listing */
+                    break;
+                }
+                namelen = strlen(de->d_name);
+                if (namelen < 5 ||
+                    strcmp(de->d_name + namelen - 5, ".json") != 0)
+                    continue;
+                logical = (unsigned int)
+                    (((unsigned long long)k + infos[i].total_json - start) %
+                     infos[i].total_json);
+                k++;
+                if (logical >= AC_PERIODIC_PER_DIR_STORE)
+                    continue;   /* outside this pass's window */
+                if (stored_counts[i] >= AC_PERIODIC_PER_DIR_STORE)
+                    continue;   /* directory changed under the scan */
+                if (snprintf(path, sizeof(path), "%s/%s", specs[i].dir,
+                             de->d_name) >= (int)sizeof(path))
+                    continue;
+                stored_paths[i][stored_counts[i]] = strdup(path);
+                if (!stored_paths[i][stored_counts[i]]) {
+                    /* Allocation failure, not a capacity limit: report
+                     * it as ENOMEM through the existing cleanup instead
+                     * of silently returning success with fewer
+                     * manifests. */
+                    saved = ENOMEM;
+                    closedir(d);
+                    goto fail;
+                }
+                stored_counts[i]++;
+            }
         }
         closedir(d);
         infos[i].flood =
@@ -6763,6 +6815,11 @@ static int ac_periodic_parse_manifests(
                         continue;
                     }
                 }
+                /* Cut at the byte cap: a reliable prefix result may
+                 * still be posted, but the manifest as a whole was not
+                 * observed, so the directory is not complete. */
+                if (truncated)
+                    manifests[base + i].io_failed = 1;
                 bufs[nitems] = buf;
                 items[nitems].json = buf;
                 items[nitems].len = (uint32_t)len;
@@ -6818,6 +6875,11 @@ static int ac_periodic_parse_manifests(
                     free(buf);
                     continue;
                 }
+                /* Cut at the byte cap (see the split path above): keep
+                 * any reliable prefix result, but do not count the
+                 * manifest as fully observed. */
+                if (truncated)
+                    manifests[base + i].io_failed = 1;
                 if (ac_layer_from_manifest_monolithic(buf, len, &layer) &&
                     ac_periodic_parsed_append(
                         out, &cap, &layer,
@@ -6830,6 +6892,20 @@ static int ac_periodic_parse_manifests(
         }
     }
     return 0;
+}
+
+/* Clear per-manifest read marks left by an earlier parse attempt, so
+ * the coverage gate reflects the attempt that produced this pass's
+ * result (a manifest the first attempt failed on may read cleanly in
+ * the fallback).  Directory-enumeration errors live in
+ * ac_periodic_dir_info and are deliberately untouched. */
+static void ac_periodic_clear_read_marks(struct ac_periodic_manifest *m,
+                                         unsigned int n)
+{
+    unsigned int i;
+
+    for (i = 0; i < n; i++)
+        m[i].io_failed = 0;
 }
 
 static void ac_periodic_implicit_pass(const struct ac_prot_list *pl)
@@ -6963,6 +7039,7 @@ static void ac_periodic_implicit_pass(const struct ac_prot_list *pl)
         int before_fallback = g_privsep_policy.fallback_active;
         int exchanged = 0;
 
+        ac_periodic_clear_read_marks(manifests, nmanifests);
         parse_rc = ac_periodic_parse_manifests(manifests, nmanifests, 1,
                                                &parsed, &exchanged);
         if (parse_rc == 0) {
@@ -7014,6 +7091,7 @@ static void ac_periodic_implicit_pass(const struct ac_prot_list *pl)
             if (action == AC_PRIVSEP_POLICY_INCONCLUSIVE)
                 goto out;   /* baselines untouched, nothing reported */
             ac_periodic_parsed_free(&parsed);
+            ac_periodic_clear_read_marks(manifests, nmanifests);
             parse_rc = ac_periodic_parse_manifests(manifests, nmanifests,
                                                    0, &parsed, NULL);
             if (parse_rc != 0)
@@ -7022,6 +7100,7 @@ static void ac_periodic_implicit_pass(const struct ac_prot_list *pl)
             goto out;       /* ENOMEM: retry next interval */
         }
     } else {
+        ac_periodic_clear_read_marks(manifests, nmanifests);
         parse_rc = ac_periodic_parse_manifests(manifests, nmanifests, 0,
                                                &parsed, NULL);
         if (parse_rc != 0)

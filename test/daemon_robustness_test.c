@@ -1085,6 +1085,90 @@ static void test_privsep_policy(void)
         free(inf);
 
         {
+            /* The stored window rotates between passes: two more passes
+             * over the flooded directory must not select the identical
+             * set, so entries beyond the first window are reached
+             * eventually instead of never being examined. */
+            struct ac_periodic_manifest *m2 = NULL, *m3 = NULL;
+            struct ac_periodic_dir_info *inf2 = NULL, *inf3 = NULL;
+            struct ac_periodic_dir_spec one[1];
+            unsigned int n2 = 0, n3 = 0, a, b;
+            int differ = 0;
+
+            one[0] = specs[0];   /* the flooded directory */
+            CHECK(ac_periodic_enumerate_manifests(one, 1, &m2, &n2,
+                                                  &inf2) == 0 &&
+                  ac_periodic_enumerate_manifests(one, 1, &m3, &n3,
+                                                  &inf3) == 0,
+                  "rotated-window enumerations succeed");
+            for (a = 0; a < n2; a++) {
+                int same = 0;
+
+                for (b = 0; b < n3; b++)
+                    if (strcmp(m2[a].path, m3[b].path) == 0) {
+                        same = 1;
+                        break;
+                    }
+                if (!same)
+                    differ = 1;
+            }
+            CHECK(differ, "flooded directory window rotates between passes");
+            for (a = 0; a < n2; a++)
+                free(m2[a].path);
+            free(m2);
+            free(inf2);
+            for (a = 0; a < n3; a++)
+                free(m3[a].path);
+            free(m3);
+            free(inf3);
+        }
+
+        {
+            struct ac_periodic_manifest cm[2];
+
+            memset(cm, 0, sizeof(cm));
+            cm[0].io_failed = 1;
+            ac_periodic_clear_read_marks(cm, 2);
+            CHECK(!cm[0].io_failed && !cm[1].io_failed,
+                  "read marks cleared before the next parse attempt");
+        }
+
+        {
+            /* A manifest cut at the byte cap was not fully observed:
+             * its directory must not count as complete even though the
+             * prefix produced no parse error. */
+            struct ac_periodic_manifest tm[1];
+            struct ac_periodic_parsed parsed;
+            static char padbuf[4096];
+            char big[400];
+            FILE *fp;
+            size_t left = AC_MANIFEST_MAX_BYTES + 16;
+
+            snprintf(big, sizeof(big), "%s/big.json", small);
+            fp = fopen(big, "w");
+            CHECK(fp != NULL, "byte-cap fixture writable");
+            memset(padbuf, ' ', sizeof(padbuf));
+            while (fp && left > 0) {
+                size_t want = left < sizeof(padbuf) ? left : sizeof(padbuf);
+
+                if (fwrite(padbuf, 1, want, fp) != want)
+                    break;
+                left -= want;
+            }
+            if (fp)
+                fclose(fp);
+            memset(tm, 0, sizeof(tm));
+            memset(&parsed, 0, sizeof(parsed));
+            tm[0].path = big;
+            tm[0].owner_home = -1;
+            CHECK(ac_periodic_parse_manifests(tm, 1, 0, &parsed, NULL) == 0 &&
+                  tm[0].io_failed,
+                  "byte-capped manifest marks its directory incomplete");
+            ac_periodic_parsed_free(&parsed);
+            unlink(big);
+        }
+
+        {
             /* parse: vanished and non-regular manifests are skips. */
             struct ac_periodic_manifest pm[2];
             struct ac_periodic_parsed parsed;
