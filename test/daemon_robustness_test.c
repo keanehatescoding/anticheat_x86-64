@@ -938,7 +938,7 @@ static void test_privsep_policy(void)
         snprintf(found[1].name, sizeof(found[1].name),
                  "VK_LAYER_MANGOHUD_two");
         n = ac_filter_active_layers_counted(getpid(), found, 2, out, 1,
-                                            &total, &unknown);
+                                            &total, &unknown, NULL);
         CHECK(n == 1 && total == 2 && unknown == 0,
               "allowlisted layers beyond the cap are excess, not unknown");
 
@@ -946,7 +946,7 @@ static void test_privsep_policy(void)
         snprintf(found[0].name, sizeof(found[0].name), "VK_LAYER_TEST_UNKNOWN_A");
         snprintf(found[1].name, sizeof(found[1].name), "VK_LAYER_TEST_UNKNOWN_B");
         n = ac_filter_active_layers_counted(getpid(), found, 2, out, 1,
-                                            &total, &unknown);
+                                            &total, &unknown, NULL);
         CHECK(n == 1 && total == 2 && unknown == 2,
               "unknown layers are counted before the listing cap");
     }
@@ -1020,6 +1020,127 @@ static void test_privsep_policy(void)
             }
             rmdir(dirs[k]);
         }
+        rmdir(root);
+    }
+
+    {
+        /* Each directory resumes after the last manifest it actually
+         * supplied.  With 520 manifests and a 512-entry store window,
+         * pass 1 supplies the first 512 and pass 2 must supply the
+         * eight left out at the end (plus earlier entries), so every
+         * manifest is reached instead of the same window repeating. */
+        char root[] = "/tmp/ac_periodic_cursor_XXXXXX";
+        char many[300];
+        struct ac_periodic_dir_spec one[1];
+        struct ac_periodic_manifest *a = NULL, *b = NULL;
+        struct ac_periodic_dir_info *ia = NULL, *ib = NULL;
+        unsigned int na = 0, nb = 0, f, i, j;
+        unsigned int new_b = 0, missing_a = 0;
+        char p[700];
+
+        CHECK(mkdtemp(root) != NULL, "cursor test temp dir");
+        snprintf(many, sizeof(many), "%s/many", root);
+        CHECK(mkdir(many, 0755) == 0, "cursor test subdir");
+        for (f = 0; f < 520; f++) {
+            FILE *fp;
+
+            snprintf(p, sizeof(p), "%s/m%04u.json", many, f);
+            fp = fopen(p, "w");
+            if (fp) {
+                fputs("{}", fp);
+                fclose(fp);
+            }
+        }
+        one[0].dir = many;
+        one[0].owner_home = -1;
+        one[0].owned = 0;
+        CHECK(ac_periodic_enumerate_manifests(one, 1, &a, &na, &ia) == 0 &&
+              na == AC_PERIODIC_MAX_MANIFESTS,
+              "cursor pass 1 fills the cap");
+        CHECK(ac_periodic_enumerate_manifests(one, 1, &b, &nb, &ib) == 0 &&
+              nb == AC_PERIODIC_MAX_MANIFESTS,
+              "cursor pass 2 fills the cap");
+        for (i = 0; i < na; i++) {
+            int same = 0;
+
+            for (j = 0; j < nb; j++)
+                if (strcmp(a[i].path, b[j].path) == 0) {
+                    same = 1;
+                    break;
+                }
+            if (!same)
+                missing_a++;
+        }
+        for (j = 0; j < nb; j++) {
+            int same = 0;
+
+            for (i = 0; i < na; i++)
+                if (strcmp(b[j].path, a[i].path) == 0) {
+                    same = 1;
+                    break;
+                }
+            if (!same)
+                new_b++;
+        }
+        CHECK(new_b == 8 && missing_a == 8,
+              "second pass resumes after the entries actually supplied");
+        for (i = 0; i < na; i++)
+            free(a[i].path);
+        free(a);
+        free(ia);
+        for (j = 0; j < nb; j++)
+            free(b[j].path);
+        free(b);
+        free(ib);
+        for (f = 0; f < 520; f++) {
+            snprintf(p, sizeof(p), "%s/m%04u.json", many, f);
+            unlink(p);
+        }
+        rmdir(many);
+        rmdir(root);
+    }
+
+    {
+        /* A huge directory is visited only up to the per-pass
+         * enumeration budget: the count becomes a lower bound and the
+         * directory is incomplete rather than blocking the monitor. */
+        char root[] = "/tmp/ac_periodic_budget_XXXXXX";
+        char many[300];
+        struct ac_periodic_dir_spec one[1];
+        struct ac_periodic_manifest *m = NULL;
+        struct ac_periodic_dir_info *inf = NULL;
+        unsigned int n = 0, f;
+        char p[700];
+
+        CHECK(mkdtemp(root) != NULL, "budget test temp dir");
+        snprintf(many, sizeof(many), "%s/many", root);
+        CHECK(mkdir(many, 0755) == 0, "budget test subdir");
+        for (f = 0; f < AC_PERIODIC_ENUM_BUDGET; f++) {
+            FILE *fp;
+
+            snprintf(p, sizeof(p), "%s/m%04u.json", many, f);
+            fp = fopen(p, "w");
+            if (fp) {
+                fputs("{}", fp);
+                fclose(fp);
+            }
+        }
+        one[0].dir = many;
+        one[0].owner_home = -1;
+        one[0].owned = 0;
+        CHECK(ac_periodic_enumerate_manifests(one, 1, &m, &n, &inf) == 0 &&
+              inf && inf->partial_scan && !ac_periodic_dir_complete(&inf[0]) &&
+              inf->total_json < AC_PERIODIC_ENUM_BUDGET,
+              "bounded enumeration reports a lower bound and incomplete coverage");
+        for (f = 0; f < n; f++)
+            free(m[f].path);
+        free(m);
+        free(inf);
+        for (f = 0; f < AC_PERIODIC_ENUM_BUDGET; f++) {
+            snprintf(p, sizeof(p), "%s/m%04u.json", many, f);
+            unlink(p);
+        }
+        rmdir(many);
         rmdir(root);
     }
 
@@ -1143,10 +1264,22 @@ static void test_privsep_policy(void)
             char big[400];
             FILE *fp;
             size_t left = AC_MANIFEST_MAX_BYTES + 16;
+            static const char prefix[] =
+                "{\"name\":\"VK_LAYER_TEST_PARTIAL\","
+                "\"library_path\":\"/tmp/x.so\",\"padding\":\"";
+            static const char suffix[] =
+                "\",\"disable_environment\":{\"HIDE_PAST_CAP\":\"1\"}}";
 
             snprintf(big, sizeof(big), "%s/big.json", small);
             fp = fopen(big, "w");
             CHECK(fp != NULL, "byte-cap fixture writable");
+            if (fp) {
+                if (fwrite(prefix, 1, sizeof(prefix) - 1, fp) !=
+                    sizeof(prefix) - 1)
+                    left = 0;
+                else
+                    left -= sizeof(prefix) - 1;
+            }
             memset(padbuf, ' ', sizeof(padbuf));
             while (fp && left > 0) {
                 size_t want = left < sizeof(padbuf) ? left : sizeof(padbuf);
@@ -1156,14 +1289,18 @@ static void test_privsep_policy(void)
                 left -= want;
             }
             if (fp)
+                (void)fwrite(suffix, 1, sizeof(suffix) - 1, fp);
+            if (fp)
                 fclose(fp);
             memset(tm, 0, sizeof(tm));
             memset(&parsed, 0, sizeof(parsed));
             tm[0].path = big;
             tm[0].owner_home = -1;
             CHECK(ac_periodic_parse_manifests(tm, 1, 0, &parsed, NULL) == 0 &&
-                  tm[0].io_failed,
-                  "byte-capped manifest marks its directory incomplete");
+                  tm[0].io_failed && parsed.count == 1 &&
+                  (parsed.layers[0].flags & AC_LAYER_OBSERVATION_PARTIAL),
+                  "byte-capped manifest marks its directory incomplete and "
+                  "keeps its prefix observation partial");
             ac_periodic_parsed_free(&parsed);
             unlink(big);
         }
@@ -1228,24 +1365,30 @@ static void test_privsep_policy(void)
          * pass may raise it on real growth. */
         struct ac_layer_baseline_decision d;
 
-        d = ac_implicit_layer_baseline_decide(1, 1, 0, 0);
+        d = ac_implicit_layer_baseline_decide(1, 1, 0, 0, 0);
         CHECK(!d.establish && !d.warn && d.count == 1,
               "partial pass does not lower the baseline");
-        d = ac_implicit_layer_baseline_decide(1, 1, 1, 0);
+        d = ac_implicit_layer_baseline_decide(1, 1, 1, 1, 0);
         CHECK(!d.warn && d.count == 1,
               "partial pass re-seeing the baseline reports no growth");
-        d = ac_implicit_layer_baseline_decide(1, 0, 1, 0);
+        d = ac_implicit_layer_baseline_decide(1, 0, 1, 1, 0);
         CHECK(d.warn && d.count == 1,
               "partial pass warns on, and raises to, real growth");
-        d = ac_implicit_layer_baseline_decide(1, 1, 0, 1);
+        d = ac_implicit_layer_baseline_decide(1, 1, 0, 0, 1);
         CHECK(!d.warn && d.count == 0,
               "complete pass may lower the baseline");
-        d = ac_implicit_layer_baseline_decide(0, 0, 1, 0);
+        d = ac_implicit_layer_baseline_decide(0, 0, 1, 0, 0);
         CHECK(!d.establish && !d.warn,
               "partial pass does not establish a baseline");
-        d = ac_implicit_layer_baseline_decide(0, 0, 1, 1);
+        d = ac_implicit_layer_baseline_decide(0, 0, 1, 1, 1);
         CHECK(d.establish && !d.warn && d.count == 1,
               "complete pass establishes the baseline");
+        d = ac_implicit_layer_baseline_decide(1, 0, 1, 0, 0);
+        CHECK(!d.warn && d.count == 0,
+              "partial prefix-only active observation does not prove growth");
+        d = ac_implicit_layer_baseline_decide(1, 0, 2, 1, 0);
+        CHECK(d.warn && d.count == 1,
+              "confirmed active layer proves growth amid a partial observation");
     }
 
     {
@@ -1297,7 +1440,7 @@ static void test_privsep_policy(void)
             snprintf(found[1].disable_env, sizeof(found[1].disable_env),
                      "DISABLE_DUP_KEY");
             n = ac_filter_active_layers_counted(child, found, 2, out, 2,
-                                                &total, &unknown);
+                                                &total, &unknown, NULL);
             CHECK(n == 0 && total == 0,
                   "duplicate disable key: one environ read, both layers disabled");
 
@@ -1309,7 +1452,7 @@ static void test_privsep_policy(void)
             snprintf(found[1].name, sizeof(found[1].name),
                      "VK_LAYER_MANGOHUD_overlay");
             n = ac_filter_active_layers_counted(child, found, 2, out, 2,
-                                                &total, &unknown);
+                                                &total, &unknown, NULL);
             CHECK(n == 1 && total == 1 && unknown == 0 &&
                   strcmp(out[0].disable_env, "DISABLE_ABSENT_KEY") == 0,
                   "shared environ read: set key disables, absent key stays listed");
@@ -1326,7 +1469,12 @@ static void test_privsep_policy(void)
         static const char good_name[] =
             "{\"name\":\"VK_LAYER_MANGOHUD_overlay\",\"library_path\":\"/tmp/x.so\","
             "\"disable_environment\":{\"DISABLE_OK\":\"1\"}}";
+        static const char cut_name[] =
+            "{\"library_path\":\"/tmp/x.so\",\"name\":\"VK_LAYER_MANGOHUD_overlay";
+        static const char cut_after_name[] =
+            "{\"library_path\":\"/tmp/x.so\",\"name\":\"VK_LAYER_MANGOHUD_overlay\"";
         struct ac_implicit_layer layer;
+        struct ac_vklayer_wire_out out;
 
         memset(&layer, 0, sizeof(layer));
         CHECK(ac_layer_from_manifest_monolithic(
@@ -1341,6 +1489,31 @@ static void test_privsep_policy(void)
               ac_layer_counts_known(&layer) &&
               strcmp(layer.disable_env, "DISABLE_OK") == 0,
               "monolithic ordinary name and key stay trusted");
+        memset(&layer, 0, sizeof(layer));
+        CHECK(ac_layer_from_manifest_monolithic(
+                  cut_name, sizeof(cut_name) - 1, &layer) == 1 &&
+              (layer.flags & AC_LAYER_NAME_UNTRUSTED) &&
+              !ac_layer_counts_known(&layer),
+              "monolithic unterminated name never counts as known");
+        memset(&layer, 0, sizeof(layer));
+        CHECK(ac_layer_from_manifest_monolithic(
+                  cut_after_name, sizeof(cut_after_name) - 1, &layer) == 1 &&
+              !(layer.flags & AC_LAYER_NAME_UNTRUSTED) &&
+              ac_layer_counts_known(&layer),
+              "monolithic complete name stays trusted when cut later");
+        memset(&out, 0, sizeof(out));
+        ac_vklayer_worker_handle(cut_name, sizeof(cut_name) - 1, 1, &out);
+        CHECK(out.status == 1 &&
+              (out.reserved & AC_VKLAYER_FLAG_NAME_UNTRUSTED) &&
+              ac_vklayer_output_valid(&out, 1),
+              "worker flags an unterminated name untrusted, reply valid");
+        memset(&out, 0, sizeof(out));
+        ac_vklayer_worker_handle(cut_after_name, sizeof(cut_after_name) - 1,
+                                 1, &out);
+        CHECK(out.status == 1 &&
+              !(out.reserved & AC_VKLAYER_FLAG_NAME_UNTRUSTED) &&
+              ac_vklayer_output_valid(&out, 1),
+              "worker keeps a complete name trusted when cut later");
     }
 }
 

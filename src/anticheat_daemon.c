@@ -3727,6 +3727,11 @@ static int ac_vk_layer_check_interval(void)
  * must never match the known-layer allowlist, however benign its
  * visible prefix looks.  Mirrors the disable-key rule below. */
 #define AC_LAYER_NAME_UNTRUSTED 0x1U
+/* The layer came from a manifest read that was cut short (byte cap),
+ * so its "active" classification is a prefix observation: the loader
+ * may still find a disable_environment key past the cap.  Keep it as
+ * an observation, but do not count it as proof of baseline growth. */
+#define AC_LAYER_OBSERVATION_PARTIAL 0x2U
 
 struct ac_implicit_layer {
     char name[AC_MANIFEST_STR_LEN];
@@ -3786,13 +3791,16 @@ static int ac_layer_counts_known(const struct ac_implicit_layer *layer)
  * ASCII paths/names these manifests contain in practice; a value using
  * more exotic JSON escapes just won't match cleanly, a safe failure
  * mode (skip, not misread). */
-static int json_extract_string(const char *json, size_t json_len,
-                                const char *key, char *out, size_t outsz)
+static int json_extract_string_ex(const char *json, size_t json_len,
+                                   const char *key, char *out, size_t outsz,
+                                   int *saw_closing_quote)
 {
     char needle[64];
     int needle_len;
     const char *p = json, *end = json + json_len;
 
+    if (saw_closing_quote)
+        *saw_closing_quote = 0;
     needle_len = snprintf(needle, sizeof(needle), "\"%s\"", key);
     if (needle_len <= 0 || (size_t)needle_len >= sizeof(needle))
         return 0;
@@ -3827,10 +3835,19 @@ static int json_extract_string(const char *json, size_t json_len,
                 out[oi++] = *q;
             q++;
         }
+        if (saw_closing_quote)
+            *saw_closing_quote = (q < end && *q == '"') ? 1 : 0;
         out[oi < outsz ? oi : outsz - 1] = '\0';
         return 1;
     }
     return 0;
+}
+
+__attribute__((unused))
+static int json_extract_string(const char *json, size_t json_len,
+                                const char *key, char *out, size_t outsz)
+{
+    return json_extract_string_ex(json, json_len, key, out, outsz, NULL);
 }
 
 /* Same idea as json_extract_string(), but "disable_environment"'s JSON
@@ -3911,11 +3928,11 @@ static int ac_layer_from_manifest_monolithic(const char *json,
                                              size_t json_len,
                                              struct ac_implicit_layer *layer)
 {
-    int saw_closing_quote = 0;
+    int saw_closing_quote = 0, name_closed = 0;
 
     memset(layer, 0, sizeof(*layer));
-    if (!json_extract_string(json, json_len, "name", layer->name,
-                             sizeof(layer->name)) ||
+    if (!json_extract_string_ex(json, json_len, "name", layer->name,
+                                sizeof(layer->name), &name_closed) ||
         !json_extract_string(json, json_len, "library_path",
                              layer->library_path,
                              sizeof(layer->library_path)))
@@ -3949,10 +3966,13 @@ static int ac_layer_from_manifest_monolithic(const char *json,
     }
     {
         /* Name trust on this path: a field-filling name may have been
-         * truncated, and an invalid UTF-8 sequence means the raw
-         * bytes are not the name a strict reader sees.  Either way
-         * the name is display-only here and must not match the
-         * allowlist (ac_layer_counts_known). */
+         * truncated, an invalid UTF-8 sequence means the raw bytes
+         * are not the name a strict reader sees, and an unterminated
+         * value (input cut inside the name) is only a prefix that a
+         * full read may extend.  Any of these and the name is
+         * display-only: it must not match the allowlist
+         * (ac_layer_counts_known).  A complete name stays trusted
+         * even if the manifest is cut later in the file. */
         size_t nl = strlen(layer->name);
         size_t k = 0;
         int bad = (nl == sizeof(layer->name) - 1);
@@ -3967,7 +3987,7 @@ static int ac_layer_from_manifest_monolithic(const char *json,
             }
             k += n;
         }
-        if (bad)
+        if (bad || (!name_closed && layer->name[0]))
             layer->flags |= AC_LAYER_NAME_UNTRUSTED;
     }
     return 1;
@@ -4676,8 +4696,10 @@ static void ac_vklayer_worker_handle(const char *json, size_t json_len,
     out->errno_ = 0;
     out->status = 0;
 
-    if (json_extract_string(json, json_len, "name", out->name,
-                             sizeof(out->name)) &&
+    int name_closed = 0;
+
+    if (json_extract_string_ex(json, json_len, "name", out->name,
+                                sizeof(out->name), &name_closed) &&
         json_extract_string(json, json_len, "library_path", out->library_path,
                              sizeof(out->library_path))) {
         {
@@ -4724,12 +4746,15 @@ static void ac_vklayer_worker_handle(const char *json, size_t json_len,
                  out->disable_env_len == sizeof(out->disable_env) - 1))
                 out->reserved |= AC_VKLAYER_FLAG_DISABLE_ENV_UNTRUSTED;
             /* The name feeds the parent's allowlist comparison, so it
-             * is lookup identity too: substituted or possibly
-             * truncated (field-filling) names are flagged so the
-             * parent never counts them as known layers. */
+             * is lookup identity too: substituted, possibly truncated
+             * (field-filling), or unterminated (input cut inside the
+             * name, leaving only a prefix) names are flagged so the
+             * parent never counts them as known layers.  A complete
+             * name stays trusted even if the manifest is cut after it. */
             if (out->name_len &&
                 (name_changed ||
-                 out->name_len == sizeof(out->name) - 1))
+                 out->name_len == sizeof(out->name) - 1 ||
+                 !name_closed))
                 out->reserved |= AC_VKLAYER_FLAG_NAME_UNTRUSTED;
         }
         out->status = 1;
@@ -6133,17 +6158,22 @@ static enum ac_layer_verdict ac_layer_env_verdict(int rc, int err, int found)
  * of silently stopping at the storage cap; *unknown_out (when
  * non-NULL) receives the number of active layers whose name is not
  * allowlist-known, counted over every active layer -- before the
- * storage cap -- so listing-cap excess never inflates it.  Returns
- * the number stored, or -1 inconclusive. */
+ * storage cap -- so listing-cap excess never inflates it;
+ * *confirmed_unknown_out (when non-NULL) is the subset of those
+ * active unknown layers that came from a complete manifest read (not
+ * cut at the byte cap), so a partial prefix match cannot prove
+ * baseline growth.  Returns the number stored, or -1 inconclusive. */
 static int ac_filter_active_layers_counted(int pid,
                                            const struct ac_implicit_layer *found,
                                            unsigned int nfound,
                                            struct ac_implicit_layer *out,
                                            unsigned int outcap,
                                            unsigned int *total_out,
-                                           unsigned int *unknown_out)
+                                           unsigned int *unknown_out,
+                                           unsigned int *confirmed_unknown_out)
 {
-    unsigned int nactive = 0, total = 0, unknown = 0, i, nq = 0;
+    unsigned int nactive = 0, total = 0, unknown = 0;
+    unsigned int confirmed_unknown = 0, i, nq = 0;
     struct ac_environ_query *qs = NULL;
     unsigned int *qmap = NULL;   /* found[i] -> qs[] index */
     int env_rc = 0, env_err = 0;
@@ -6215,8 +6245,11 @@ static int ac_filter_active_layers_counted(int pid,
             }
         }
         total++;
-        if (!ac_layer_counts_known(&found[i]))
+        if (!ac_layer_counts_known(&found[i])) {
             unknown++;
+            if (!(found[i].flags & AC_LAYER_OBSERVATION_PARTIAL))
+                confirmed_unknown++;
+        }
         if (nactive < outcap)
             out[nactive++] = found[i];
     }
@@ -6226,6 +6259,8 @@ static int ac_filter_active_layers_counted(int pid,
         *total_out = total;
     if (unknown_out)
         *unknown_out = unknown;
+    if (confirmed_unknown_out)
+        *confirmed_unknown_out = confirmed_unknown;
     return (int)nactive;
 }
 
@@ -6236,7 +6271,7 @@ static int ac_filter_active_layers(int pid,
                                    unsigned int outcap)
 {
     return ac_filter_active_layers_counted(pid, found, nfound, out, outcap,
-                                           NULL, NULL);
+                                           NULL, NULL, NULL);
 }
 
 /* Enumerates every standard implicit_layer.d directory and returns the
@@ -6371,16 +6406,24 @@ struct ac_layer_baseline_decision {
 
 static struct ac_layer_baseline_decision
 ac_implicit_layer_baseline_decide(int have_baseline, unsigned int count,
-                                  unsigned int unknown, int complete)
+                                  unsigned int unknown,
+                                  unsigned int confirmed_unknown, int complete)
 {
     struct ac_layer_baseline_decision d;
 
     d.establish = !have_baseline && complete;
-    d.warn = have_baseline && unknown > count;
+    /* Growth is proven by active unknown layers from complete manifest
+     * reads; a prefix match from a byte-capped manifest stays an
+     * observation (listed) but cannot establish growth on its own.
+     * Confirmed layers still prove growth on a partial pass even when
+     * unrelated manifests or directories were omitted. */
+    d.warn = have_baseline && confirmed_unknown > count;
     if (complete)
         d.count = unknown;
-    else if (!have_baseline || d.warn)
-        d.count = unknown;      /* raise only; never lower on a partial pass */
+    else if (!have_baseline)
+        d.count = unknown;
+    else if (d.warn)
+        d.count = confirmed_unknown;   /* raise only to proven count */
     else
         d.count = count;
     return d;
@@ -6430,29 +6473,95 @@ struct ac_periodic_dir_spec {
 };
 
 struct ac_periodic_dir_info {
-    unsigned int total_json;    /* every .json entry seen */
+    unsigned int total_json;    /* .json entries seen (lower bound if partial_scan) */
     unsigned int taken;         /* entries merged into this pass */
     int flood;
     int io_failed;              /* opendir/readdir failed (not "absent") */
+    int partial_scan;           /* budget/instability stopped before a full
+                                 * traversal: total_json is a lower bound */
 };
 
 /* A directory counts as fully observed only if every .json entry in it
  * was merged into this pass and neither enumerating nor reading it hit
- * an I/O error.  A missing directory is fully observed (it has nothing
- * to examine); an unreadable one is not. */
+ * an I/O error or stopped at the enumeration budget.  A missing
+ * directory is fully observed (it has nothing to examine); an
+ * unreadable one is not. */
 static int ac_periodic_dir_complete(const struct ac_periodic_dir_info *info)
 {
-    return !info->io_failed && info->taken == info->total_json;
+    return !info->io_failed && !info->partial_scan &&
+           info->taken == info->total_json;
 }
 
-/* Per-daemon rotation offset for capped manifest selection (see the
- * merge loop in ac_periodic_enumerate_manifests()). */
-static unsigned int g_periodic_rotation;
+/* Per-directory enumeration is bounded so one huge directory cannot
+ * stall the monitor: each directory visits at most this many readdir
+ * entries per pass and resumes from its saved position next time. */
+#define AC_PERIODIC_ENUM_BUDGET 1024U
+#define AC_PERIODIC_DIR_STATE_MAX 256U
 
-/* Enumerate .json manifests across all directories, counting every
- * entry per directory (the flood signal) but storing at most
+struct ac_periodic_stored_manifest {
+    char *path;
+    long next_cookie;   /* directory position after this entry */
+};
+
+struct ac_periodic_dir_cursor {
+    char *path;
+    long cookie;
+    int has_cookie;     /* resume mid-directory at cookie; 0 = beginning */
+    unsigned long long last_use;
+};
+
+static struct ac_periodic_dir_cursor
+    g_periodic_dir_cursors[AC_PERIODIC_DIR_STATE_MAX];
+static unsigned long long g_periodic_dir_cursor_tick;
+
+static struct ac_periodic_dir_cursor *
+ac_periodic_dir_cursor_get(const char *path)
+{
+    unsigned int i, empty = AC_PERIODIC_DIR_STATE_MAX, lru = 0;
+    int lru_set = 0;
+    unsigned long long oldest = 0;
+    struct ac_periodic_dir_cursor *c;
+    char *copy;
+
+    for (i = 0; i < AC_PERIODIC_DIR_STATE_MAX; i++) {
+        c = &g_periodic_dir_cursors[i];
+        if (c->path && strcmp(c->path, path) == 0) {
+            c->last_use = ++g_periodic_dir_cursor_tick;
+            return c;
+        }
+        if (!c->path) {
+            if (empty == AC_PERIODIC_DIR_STATE_MAX)
+                empty = i;
+        } else if (!lru_set || c->last_use < oldest) {
+            oldest = c->last_use;
+            lru = i;
+            lru_set = 1;
+        }
+    }
+    i = empty != AC_PERIODIC_DIR_STATE_MAX ? empty : lru;
+    copy = strdup(path);
+    if (!copy) {
+        errno = ENOMEM;
+        return NULL;
+    }
+    c = &g_periodic_dir_cursors[i];
+    free(c->path);
+    memset(c, 0, sizeof(*c));
+    c->path = copy;
+    c->last_use = ++g_periodic_dir_cursor_tick;
+    return c;
+}
+
+/* Enumerate .json manifests across all directories, visiting at most
+ * AC_PERIODIC_ENUM_BUDGET readdir entries per directory this pass,
+ * counting every .json entry seen (the flood signal; a lower bound
+ * when partial_scan is set) while storing at most
  * AC_PERIODIC_PER_DIR_STORE paths per directory and merging
  * round-robin up to AC_PERIODIC_MAX_MANIFESTS examined this pass.
+ * Each directory's saved cursor advances only past the entries it
+ * actually supplied this pass (or past the entries visited when it
+ * supplied none), so every manifest in a stable directory reaches the
+ * parser eventually without rereading the whole directory each pass.
  * Returns 0 (possibly with zero manifests) or -1 on ENOMEM.
  * Caller frees manifest paths, the array, and infos. */
 static int ac_periodic_enumerate_manifests(
@@ -6461,27 +6570,35 @@ static int ac_periodic_enumerate_manifests(
     struct ac_periodic_dir_info **out_infos)
 {
     struct ac_periodic_dir_info *infos;
-    char ***stored_paths;
+    struct ac_periodic_stored_manifest **stored;
+    struct ac_periodic_dir_cursor **dir_cursors;
     unsigned int *stored_counts, *cursors;
     struct ac_periodic_manifest *merged;
-    unsigned int i, taken = 0, stored_total = 0, cap, left;
+    unsigned int i, taken = 0, stored_total = 0, cap;
     int saved = 0;
 
     *out_manifests = NULL;
     *out_count = 0;
     *out_infos = NULL;
     infos = calloc(nspec ? nspec : 1, sizeof(*infos));
-    stored_paths = calloc(nspec ? nspec : 1, sizeof(*stored_paths));
+    stored = calloc(nspec ? nspec : 1, sizeof(*stored));
+    dir_cursors = calloc(nspec ? nspec : 1, sizeof(*dir_cursors));
     stored_counts = calloc(nspec ? nspec : 1, sizeof(*stored_counts));
     cursors = calloc(nspec ? nspec : 1, sizeof(*cursors));
-    if (!infos || !stored_paths || !stored_counts || !cursors) {
+    if (!infos || !stored || !dir_cursors || !stored_counts || !cursors) {
         saved = ENOMEM;
         goto fail;
     }
     for (i = 0; i < nspec; i++) {
-        DIR *d = opendir(specs[i].dir);
+        DIR *d;
         struct dirent *de;
+        struct ac_periodic_dir_cursor *cursor;
+        int start_mid, wrapped = 0, scan_done = 0;
+        unsigned int visits = 0, pre_wrap_visits = 0;
+        long start_cookie = 0, last_visited_cookie = 0;
+        int have_last_visited = 0;
 
+        d = opendir(specs[i].dir);
         if (!d) {
             /* Absent is the common case; any other failure means this
              * directory was not observed, which must not look like an
@@ -6490,92 +6607,114 @@ static int ac_periodic_enumerate_manifests(
                 infos[i].io_failed = 1;
             continue;
         }
-        stored_paths[i] = calloc(AC_PERIODIC_PER_DIR_STORE,
-                                 sizeof(char *));
-        if (!stored_paths[i]) {
+        cursor = ac_periodic_dir_cursor_get(specs[i].dir);
+        if (!cursor) {
+            saved = errno ? errno : ENOMEM;
+            closedir(d);
+            goto fail;
+        }
+        dir_cursors[i] = cursor;
+        stored[i] = calloc(AC_PERIODIC_PER_DIR_STORE,
+                           sizeof(*stored[i]));
+        if (!stored[i]) {
             saved = ENOMEM;
             closedir(d);
             goto fail;
         }
-        /* Count every .json entry first: the flood signal needs the
-         * true total, and so does the rotated storage window below. */
+        start_mid = cursor->has_cookie;
+        if (start_mid) {
+            start_cookie = cursor->cookie;
+            seekdir(d, start_cookie);
+        } else {
+            rewinddir(d);
+        }
         for (;;) {
             size_t namelen;
 
+            if (visits >= AC_PERIODIC_ENUM_BUDGET)
+                break;      /* budget spent: stop before another visit */
             errno = 0;
             de = readdir(d);
             if (!de) {
-                if (errno != 0)
+                if (errno != 0) {
                     infos[i].io_failed = 1;     /* truncated listing */
-                break;
-            }
-            namelen = strlen(de->d_name);
-
-            if (namelen < 5 ||
-                strcmp(de->d_name + namelen - 5, ".json") != 0)
-                continue;
-            infos[i].total_json++;
-        }
-        /* Store a rotating window of at most AC_PERIODIC_PER_DIR_STORE
-         * entries instead of always the first ones.  The window starts
-         * further into the directory on each pass and wraps around the
-         * end, so entries past the first window are examined on later
-         * passes while the per-pass store cap and the flood warning
-         * stay as they are. */
-        if (infos[i].total_json > 0) {
-            unsigned int start = 0, k = 0;
-            unsigned long long skip;
-
-            if (infos[i].total_json > AC_PERIODIC_PER_DIR_STORE) {
-                skip = (unsigned long long)g_periodic_rotation *
-                       AC_PERIODIC_PER_DIR_STORE;
-                start = (unsigned int)(skip % infos[i].total_json);
-            }
-            rewinddir(d);
-            for (;;) {
-                size_t namelen;
-                char path[PATH_MAX];
-                unsigned int logical;
-
-                errno = 0;
-                de = readdir(d);
-                if (!de) {
-                    if (errno != 0)
-                        infos[i].io_failed = 1; /* truncated listing */
                     break;
                 }
-                namelen = strlen(de->d_name);
-                if (namelen < 5 ||
-                    strcmp(de->d_name + namelen - 5, ".json") != 0)
-                    continue;
-                logical = (unsigned int)
-                    (((unsigned long long)k + infos[i].total_json - start) %
-                     infos[i].total_json);
-                k++;
-                if (logical >= AC_PERIODIC_PER_DIR_STORE)
-                    continue;   /* outside this pass's window */
-                if (stored_counts[i] >= AC_PERIODIC_PER_DIR_STORE)
-                    continue;   /* directory changed under the scan */
-                if (snprintf(path, sizeof(path), "%s/%s", specs[i].dir,
-                             de->d_name) >= (int)sizeof(path))
-                    continue;
-                stored_paths[i][stored_counts[i]] = strdup(path);
-                if (!stored_paths[i][stored_counts[i]]) {
-                    /* Allocation failure, not a capacity limit: report
-                     * it as ENOMEM through the existing cleanup instead
-                     * of silently returning success with fewer
-                     * manifests. */
-                    saved = ENOMEM;
-                    closedir(d);
-                    goto fail;
+                if (!start_mid) {
+                    scan_done = 1;  /* beginning to EOF: full traversal */
+                    break;
                 }
-                stored_counts[i]++;
+                if (wrapped) {
+                    /* Directory changed under us (or the saved cookie
+                     * is no longer revisited).  Only exact when the
+                     * first leg was empty, i.e. the scan covered the
+                     * directory once from the beginning. */
+                    if (pre_wrap_visits == 0)
+                        scan_done = 1;
+                    break;
+                }
+                rewinddir(d);
+                wrapped = 1;
+                pre_wrap_visits = visits;
+                continue;
+            }
+            visits++;
+            last_visited_cookie = telldir(d);
+            have_last_visited = 1;
+            namelen = strlen(de->d_name);
+            if (namelen >= 5 &&
+                strcmp(de->d_name + namelen - 5, ".json") == 0) {
+                infos[i].total_json++;
+                if (stored_counts[i] < AC_PERIODIC_PER_DIR_STORE) {
+                    char path[PATH_MAX];
+                    char *copy;
+
+                    if (snprintf(path, sizeof(path), "%s/%s", specs[i].dir,
+                                 de->d_name) < (int)sizeof(path)) {
+                        copy = strdup(path);
+                        if (!copy) {
+                            /* Allocation failure, not a capacity
+                             * limit: report ENOMEM instead of
+                             * silently dropping a manifest. */
+                            saved = ENOMEM;
+                            closedir(d);
+                            goto fail;
+                        }
+                        stored[i][stored_counts[i]].path = copy;
+                        stored[i][stored_counts[i]].next_cookie =
+                            last_visited_cookie;
+                        stored_counts[i]++;
+                    }
+                }
+            }
+            if (wrapped) {
+                long cur = telldir(d);
+
+                if (cur == start_cookie) {
+                    scan_done = 1;  /* full circle back to start */
+                    break;
+                }
             }
         }
         closedir(d);
+        if (!scan_done)
+            infos[i].partial_scan = 1;
         infos[i].flood =
             infos[i].total_json > AC_PERIODIC_FLOOD_DIR_THRESHOLD;
         stored_total += stored_counts[i];
+        /* Default resume point when this directory supplies nothing
+         * this pass: past what was actually visited, so a run of
+         * non-manifest entries cannot pin the cursor forever (a
+         * completed traversal restarts at the beginning instead).
+         * The merge loop below overrides this when entries were
+         * actually supplied. */
+        if (scan_done) {
+            cursor->has_cookie = 0;
+            cursor->cookie = 0;
+        } else if (have_last_visited) {
+            cursor->has_cookie = 1;
+            cursor->cookie = last_visited_cookie;
+        }
     }
     cap = stored_total < AC_PERIODIC_MAX_MANIFESTS
               ? stored_total : AC_PERIODIC_MAX_MANIFESTS;
@@ -6584,50 +6723,58 @@ static int ac_periodic_enumerate_manifests(
         saved = ENOMEM;
         goto fail;
     }
-    /* Rotate each directory's starting cursor between passes.  With a
-     * stable set of directories the round-robin always began at the
-     * same offsets, so entries past the per-pass cap were never
-     * examined on any pass (a busy pair of directories could keep a
-     * third directory's tail out forever).  Selection wraps over the
-     * stored arrays with a pass-varying start, so every stored entry is
-     * reached eventually while the cap is kept. */
-    for (i = 0; i < nspec; i++)
-        cursors[i] = stored_counts[i]
-                         ? g_periodic_rotation % stored_counts[i] : 0;
-    left = stored_total;
-    while (taken < cap && left > 0) {
-        for (i = 0; i < nspec && taken < cap && left > 0; i++) {
-            unsigned int tries = 0;
+    /* Round-robin merge of the candidates, each directory starting at
+     * the head of its freshly scanned list.  After the merge each
+     * directory's saved cursor is moved to just after the last entry
+     * it actually supplied, so entries not selected this pass are
+     * re-read next pass rather than skipped. */
+    while (taken < cap) {
+        int progressed = 0;
 
-            if (stored_counts[i] == 0)
+        for (i = 0; i < nspec && taken < cap; i++) {
+            unsigned int idx;
+
+            if (cursors[i] >= stored_counts[i])
                 continue;
-            while (tries < stored_counts[i] &&
-                   stored_paths[i][cursors[i]] == NULL) {
-                cursors[i] = (cursors[i] + 1) % stored_counts[i];
-                tries++;
-            }
-            if (tries == stored_counts[i])
-                continue;   /* this directory gave everything it had */
-            merged[taken].path = stored_paths[i][cursors[i]];
+            idx = cursors[i]++;
+            merged[taken].path = stored[i][idx].path;
             merged[taken].owner_home = specs[i].owner_home;
             merged[taken].dir = i;
             merged[taken].io_failed = 0;
             infos[i].taken++;
-            stored_paths[i][cursors[i]] = NULL;  /* taken: freed never twice */
-            cursors[i] = (cursors[i] + 1) % stored_counts[i];
+            stored[i][idx].path = NULL; /* taken: freed once by caller */
             taken++;
-            left--;
+            progressed = 1;
+        }
+        if (!progressed)
+            break;
+    }
+    for (i = 0; i < nspec; i++) {
+        if (!dir_cursors[i])
+            continue;
+        if (!infos[i].io_failed && !infos[i].partial_scan &&
+            infos[i].taken == infos[i].total_json &&
+            infos[i].taken == stored_counts[i]) {
+            /* Whole directory traversed and every manifest selected:
+             * a complete directory can restart from the beginning. */
+            dir_cursors[i]->has_cookie = 0;
+            dir_cursors[i]->cookie = 0;
+        } else if (infos[i].taken > 0) {
+            /* Resume after the last entry actually supplied. */
+            dir_cursors[i]->has_cookie = 1;
+            dir_cursors[i]->cookie =
+                stored[i][infos[i].taken - 1].next_cookie;
         }
     }
     for (i = 0; i < nspec; i++) {
         unsigned int k;
 
         for (k = 0; k < stored_counts[i]; k++)
-            free(stored_paths[i][k]);
-        free(stored_paths[i]);
+            free(stored[i][k].path);
+        free(stored[i]);
     }
-    g_periodic_rotation++;
-    free(stored_paths);
+    free(stored);
+    free(dir_cursors);
     free(stored_counts);
     free(cursors);
     *out_manifests = merged;
@@ -6636,18 +6783,19 @@ static int ac_periodic_enumerate_manifests(
     return 0;
 
 fail:
-    if (stored_paths) {
+    if (stored) {
         for (i = 0; i < nspec; i++) {
             unsigned int k;
 
-            if (!stored_paths[i])
+            if (!stored[i])
                 continue;
             for (k = 0; k < stored_counts[i]; k++)
-                free(stored_paths[i][k]);
-            free(stored_paths[i]);
+                free(stored[i][k].path);
+            free(stored[i]);
         }
     }
-    free(stored_paths);
+    free(stored);
+    free(dir_cursors);
     free(stored_counts);
     free(cursors);
     free(infos);
@@ -6850,11 +6998,16 @@ static int ac_periodic_parse_manifests(
                     errno = EIO;
                     return -1;
                 }
-                if (results[i].status == 1 &&
-                    ac_periodic_parsed_append(
-                        out, &cap, &results[i].layer,
-                        manifests[item_manifest[i]].owner_home) < 0)
-                    return -2;
+                if (results[i].status == 1) {
+                    struct ac_implicit_layer layer = results[i].layer;
+
+                    if (items[i].truncated)
+                        layer.flags |= AC_LAYER_OBSERVATION_PARTIAL;
+                    if (ac_periodic_parsed_append(
+                            out, &cap, &layer,
+                            manifests[item_manifest[i]].owner_home) < 0)
+                        return -2;
+                }
             }
         } else {
             unsigned int i;
@@ -6880,12 +7033,15 @@ static int ac_periodic_parse_manifests(
                  * manifest as fully observed. */
                 if (truncated)
                     manifests[base + i].io_failed = 1;
-                if (ac_layer_from_manifest_monolithic(buf, len, &layer) &&
-                    ac_periodic_parsed_append(
-                        out, &cap, &layer,
-                        manifests[base + i].owner_home) < 0) {
-                    free(buf);
-                    return -2;
+                if (ac_layer_from_manifest_monolithic(buf, len, &layer)) {
+                    if (truncated)
+                        layer.flags |= AC_LAYER_OBSERVATION_PARTIAL;
+                    if (ac_periodic_parsed_append(
+                            out, &cap, &layer,
+                            manifests[base + i].owner_home) < 0) {
+                        free(buf);
+                        return -2;
+                    }
                 }
                 free(buf);
             }
@@ -6924,6 +7080,7 @@ static void ac_periodic_implicit_pass(const struct ac_prot_list *pl)
     unsigned int nmanifests = 0, total_present = 0;
     struct ac_periodic_parsed parsed;
     int want_split, required, parse_rc;
+    int any_partial = 0;
 
     memset(&parsed, 0, sizeof(parsed));
     /* Retry a publication that failed on an earlier pass (transient
@@ -7020,17 +7177,26 @@ static void ac_periodic_implicit_pass(const struct ac_prot_list *pl)
      * not) -- never a debug-only note. */
     for (i = 0; i < nspec; i++) {
         total_present += infos[i].total_json;
+        if (infos[i].partial_scan) {
+            any_partial = 1;
+            logmsg(LOG_WARNING, "periodic implicit-layer check: directory "
+                   "scan budget reached in %s; at least %u manifest(s) "
+                   "present, resuming next pass (directory not fully "
+                   "examined this pass)",
+                   specs[i].dir, infos[i].total_json);
+        }
         if (infos[i].flood)
             logmsg(LOG_WARNING, "periodic implicit-layer check: flood "
-                   "suspected: %u manifests in %s; checking the rest "
+                   "suspected: %s%u manifests in %s; checking the rest "
                    "within this pass's bound",
+                   infos[i].partial_scan ? "at least " : "",
                    infos[i].total_json, specs[i].dir);
     }
     if (total_present > nmanifests)
-        logmsg(LOG_WARNING, "periodic implicit-layer check: %u manifests "
+        logmsg(LOG_WARNING, "periodic implicit-layer check: %s%u manifests "
                "present but only %u examined this pass (bound reached); "
                "the remainder was not examined this pass",
-               total_present, nmanifests);
+               any_partial ? "at least " : "", total_present, nmanifests);
 
     want_split = ac_privsep_use_worker();
     required = ac_privsep_required();
@@ -7130,7 +7296,8 @@ static void ac_periodic_implicit_pass(const struct ac_prot_list *pl)
         struct ac_implicit_layer layers[AC_MAX_IMPLICIT_LAYERS];
         int pid_complete;
         struct ac_implicit_layer *found = NULL;
-        unsigned int total_active = 0, unknown = 0, excess, j;
+        unsigned int total_active = 0, unknown = 0;
+        unsigned int confirmed_unknown = 0, excess, j;
         unsigned int slot = AC_MAX_PROTS, free_slot = AC_MAX_PROTS;
         char names[512];
         size_t noff = 0;
@@ -7154,12 +7321,14 @@ static void ac_periodic_implicit_pass(const struct ac_prot_list *pl)
             }
             n = ac_filter_active_layers_counted(
                 pl->items[i].pid, found, nf, layers,
-                AC_MAX_IMPLICIT_LAYERS, &total_active, &unknown);
+                AC_MAX_IMPLICIT_LAYERS, &total_active, &unknown,
+                &confirmed_unknown);
             free(found);
         } else {
             n = ac_filter_active_layers_counted(
                 pl->items[i].pid, NULL, 0, layers,
-                AC_MAX_IMPLICIT_LAYERS, &total_active, &unknown);
+                AC_MAX_IMPLICIT_LAYERS, &total_active, &unknown,
+                &confirmed_unknown);
         }
         /* Inconclusive: the target exited or was replaced mid-scan, so
          * this observation says nothing.  Retry next interval and
@@ -7206,7 +7375,7 @@ static void ac_periodic_implicit_pass(const struct ac_prot_list *pl)
                     slot != AC_MAX_PROTS,
                     slot != AC_MAX_PROTS
                         ? g_implicit_layer_baseline[slot].count : 0,
-                    unknown, pid_complete);
+                    unknown, confirmed_unknown, pid_complete);
 
             if (d.establish && free_slot != AC_MAX_PROTS) {
                 g_implicit_layer_baseline[free_slot].pid = pl->items[i].pid;
