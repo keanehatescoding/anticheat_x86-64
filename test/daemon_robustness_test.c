@@ -938,7 +938,7 @@ static void test_privsep_policy(void)
         snprintf(found[1].name, sizeof(found[1].name),
                  "VK_LAYER_MANGOHUD_two");
         n = ac_filter_active_layers_counted(getpid(), found, 2, out, 1,
-                                            &total, &unknown, NULL);
+                                            &total, &unknown, NULL, NULL);
         CHECK(n == 1 && total == 2 && unknown == 0,
               "allowlisted layers beyond the cap are excess, not unknown");
 
@@ -946,7 +946,7 @@ static void test_privsep_policy(void)
         snprintf(found[0].name, sizeof(found[0].name), "VK_LAYER_TEST_UNKNOWN_A");
         snprintf(found[1].name, sizeof(found[1].name), "VK_LAYER_TEST_UNKNOWN_B");
         n = ac_filter_active_layers_counted(getpid(), found, 2, out, 1,
-                                            &total, &unknown, NULL);
+                                            &total, &unknown, NULL, NULL);
         CHECK(n == 1 && total == 2 && unknown == 2,
               "unknown layers are counted before the listing cap");
     }
@@ -985,13 +985,16 @@ static void test_privsep_policy(void)
             specs[k].owner_home = (int)k;
             specs[k].owned = 0;
         }
-        for (pass = 0; pass < 2; pass++)
+        for (pass = 0; pass < 2; pass++) {
             CHECK(ac_periodic_enumerate_manifests(specs, 2, &m[pass],
                                                   &counts[pass],
                                                   &inf[pass]) == 0 &&
                   counts[pass] == 512,
                   pass == 0 ? "rotation pass 1 fills the cap"
                             : "rotation pass 2 fills the cap");
+            /* Simulate a parsed pass: windows advance only on commit. */
+            ac_periodic_commit_dir_cursors();
+        }
         for (k = 0; k < counts[0] && !differs; k++) {
             int hit = 0;
 
@@ -1025,17 +1028,19 @@ static void test_privsep_policy(void)
 
     {
         /* Each directory resumes after the last manifest it actually
-         * supplied.  With 520 manifests and a 512-entry store window,
-         * pass 1 supplies the first 512 and pass 2 must supply the
-         * eight left out at the end (plus earlier entries), so every
-         * manifest is reached instead of the same window repeating. */
+         * supplied, and only once the selected slice was committed.
+         * With 520 manifests and a 512-entry store window, a pass that
+         * fails before parsing (no commit) must retry the same window;
+         * after commit the next pass supplies the eight left out at the
+         * end, so every manifest is reached instead of the same window
+         * repeating. */
         char root[] = "/tmp/ac_periodic_cursor_XXXXXX";
         char many[300];
         struct ac_periodic_dir_spec one[1];
-        struct ac_periodic_manifest *a = NULL, *b = NULL;
-        struct ac_periodic_dir_info *ia = NULL, *ib = NULL;
-        unsigned int na = 0, nb = 0, f, i, j;
-        unsigned int new_b = 0, missing_a = 0;
+        struct ac_periodic_manifest *a = NULL, *b = NULL, *c = NULL;
+        struct ac_periodic_dir_info *ia = NULL, *ib = NULL, *ic = NULL;
+        unsigned int na = 0, nb = 0, nc = 0, f, i, j;
+        unsigned int new_c = 0, missing_c = 0, retry_same = 1;
         char p[700];
 
         CHECK(mkdtemp(root) != NULL, "cursor test temp dir");
@@ -1057,9 +1062,10 @@ static void test_privsep_policy(void)
         CHECK(ac_periodic_enumerate_manifests(one, 1, &a, &na, &ia) == 0 &&
               na == AC_PERIODIC_MAX_MANIFESTS,
               "cursor pass 1 fills the cap");
+        /* No commit: this pass was not parsed, so it must retry. */
         CHECK(ac_periodic_enumerate_manifests(one, 1, &b, &nb, &ib) == 0 &&
               nb == AC_PERIODIC_MAX_MANIFESTS,
-              "cursor pass 2 fills the cap");
+              "uncommitted pass retries the same cap-sized window");
         for (i = 0; i < na; i++) {
             int same = 0;
 
@@ -1069,21 +1075,38 @@ static void test_privsep_policy(void)
                     break;
                 }
             if (!same)
-                missing_a++;
+                retry_same = 0;
         }
-        for (j = 0; j < nb; j++) {
+        CHECK(retry_same && na == nb,
+              "failed pass re-enumerates the identical slice");
+        ac_periodic_commit_dir_cursors();
+        CHECK(ac_periodic_enumerate_manifests(one, 1, &c, &nc, &ic) == 0 &&
+              nc == AC_PERIODIC_MAX_MANIFESTS,
+              "cursor pass after commit fills the cap");
+        for (i = 0; i < na; i++) {
             int same = 0;
 
-            for (i = 0; i < na; i++)
-                if (strcmp(b[j].path, a[i].path) == 0) {
+            for (j = 0; j < nc; j++)
+                if (strcmp(a[i].path, c[j].path) == 0) {
                     same = 1;
                     break;
                 }
             if (!same)
-                new_b++;
+                missing_c++;
         }
-        CHECK(new_b == 8 && missing_a == 8,
-              "second pass resumes after the entries actually supplied");
+        for (j = 0; j < nc; j++) {
+            int same = 0;
+
+            for (i = 0; i < na; i++)
+                if (strcmp(c[j].path, a[i].path) == 0) {
+                    same = 1;
+                    break;
+                }
+            if (!same)
+                new_c++;
+        }
+        CHECK(new_c == 8 && missing_c == 8,
+              "committed pass resumes after the entries actually supplied");
         for (i = 0; i < na; i++)
             free(a[i].path);
         free(a);
@@ -1092,6 +1115,10 @@ static void test_privsep_policy(void)
             free(b[j].path);
         free(b);
         free(ib);
+        for (j = 0; j < nc; j++)
+            free(c[j].path);
+        free(c);
+        free(ic);
         for (f = 0; f < 520; f++) {
             snprintf(p, sizeof(p), "%s/m%04u.json", many, f);
             unlink(p);
@@ -1218,10 +1245,12 @@ static void test_privsep_policy(void)
 
             one[0] = specs[0];   /* the flooded directory */
             CHECK(ac_periodic_enumerate_manifests(one, 1, &m2, &n2,
-                                                  &inf2) == 0 &&
-                  ac_periodic_enumerate_manifests(one, 1, &m3, &n3,
+                                                  &inf2) == 0,
+                  "rotated-window enumeration 1 succeeds");
+            ac_periodic_commit_dir_cursors();
+            CHECK(ac_periodic_enumerate_manifests(one, 1, &m3, &n3,
                                                   &inf3) == 0,
-                  "rotated-window enumerations succeed");
+                  "rotated-window enumeration 2 succeeds");
             for (a = 0; a < n2; a++) {
                 int same = 0;
 
@@ -1440,7 +1469,7 @@ static void test_privsep_policy(void)
             snprintf(found[1].disable_env, sizeof(found[1].disable_env),
                      "DISABLE_DUP_KEY");
             n = ac_filter_active_layers_counted(child, found, 2, out, 2,
-                                                &total, &unknown, NULL);
+                                                &total, &unknown, NULL, NULL);
             CHECK(n == 0 && total == 0,
                   "duplicate disable key: one environ read, both layers disabled");
 
@@ -1452,10 +1481,82 @@ static void test_privsep_policy(void)
             snprintf(found[1].name, sizeof(found[1].name),
                      "VK_LAYER_MANGOHUD_overlay");
             n = ac_filter_active_layers_counted(child, found, 2, out, 2,
-                                                &total, &unknown, NULL);
+                                                &total, &unknown, NULL, NULL);
             CHECK(n == 1 && total == 1 && unknown == 0 &&
                   strcmp(out[0].disable_env, "DISABLE_ABSENT_KEY") == 0,
                   "shared environ read: set key disables, absent key stays listed");
+        }
+        if (child > 0) {
+            kill(child, SIGKILL);
+            waitpid(child, NULL, 0);
+        }
+    }
+
+    {
+        /* A layer whose disable state cannot be proven (empty environ
+         * reads back ENODATA) is still listed, but its observation must
+         * not establish or overwrite the unknown-layer baseline. */
+        char *const target_argv[] = { (char *)"sleep", (char *)"10", NULL };
+        char *const empty_envp[] = { NULL };
+        pid_t child;
+        int ready = 0, tries;
+        struct ac_implicit_layer found[1], out[1];
+        unsigned int total = 0, unknown = 0, confirmed = 0;
+        int unproven = 0, n;
+
+        child = fork();
+        CHECK(child >= 0, "fork empty-environ target");
+        if (child == 0) {
+            execve("/bin/sleep", target_argv, empty_envp);
+            _exit(127);
+        }
+        for (tries = 0; child > 0 && tries < 200 && !ready; tries++) {
+            struct timespec req = { 0, 5000000L };
+            char path[64], buf[8], statbuf[256];
+            ssize_t got = -1, st = -1;
+            int fd, sfd;
+
+            snprintf(path, sizeof(path), "/proc/%d/environ", (int)child);
+            fd = open(path, O_RDONLY | O_CLOEXEC);
+            if (fd >= 0) {
+                got = read(fd, buf, sizeof(buf));
+                close(fd);
+            }
+            snprintf(path, sizeof(path), "/proc/%d/stat", (int)child);
+            sfd = open(path, O_RDONLY | O_CLOEXEC);
+            if (sfd >= 0) {
+                st = read(sfd, statbuf, sizeof(statbuf) - 1);
+                close(sfd);
+            }
+            if (got == 0 && st > 0) {
+                statbuf[st] = '\0';
+                if (strstr(statbuf, ") Z ") == NULL)
+                    ready = 1;
+            }
+            if (!ready)
+                nanosleep(&req, NULL);
+        }
+        CHECK(child > 0 && ready, "empty-environ target is running");
+        if (child > 0 && ready) {
+            memset(found, 0, sizeof(found));
+            snprintf(found[0].name, sizeof(found[0].name),
+                     "VK_LAYER_UNKNOWN_UNPROVEN");
+            snprintf(found[0].disable_env, sizeof(found[0].disable_env),
+                     "DISABLE_ABSENT_KEY");
+            n = ac_filter_active_layers_counted(child, found, 1, out, 1,
+                                                &total, &unknown, &confirmed,
+                                                &unproven);
+            CHECK(n == 1 && total == 1 && unknown == 1 &&
+                  confirmed == 0 && unproven,
+                  "unprovable disable state stays listed but unconfirmed");
+            {
+                struct ac_layer_baseline_decision d =
+                    ac_implicit_layer_baseline_decide(0, 0, unknown,
+                                                      confirmed, 0);
+
+                CHECK(!d.establish && !d.warn,
+                      "unconfirmed observation cannot establish a baseline");
+            }
         }
         if (child > 0) {
             kill(child, SIGKILL);

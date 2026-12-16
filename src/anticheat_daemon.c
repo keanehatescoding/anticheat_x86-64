@@ -6162,7 +6162,12 @@ static enum ac_layer_verdict ac_layer_env_verdict(int rc, int err, int found)
  * *confirmed_unknown_out (when non-NULL) is the subset of those
  * active unknown layers that came from a complete manifest read (not
  * cut at the byte cap), so a partial prefix match cannot prove
- * baseline growth.  Returns the number stored, or -1 inconclusive. */
+ * baseline growth.  *disable_unproven_out (when non-NULL) is set when
+ * at least one active layer had to be kept because its disable state
+ * could not be proven (environ unreadable/empty/truncated): the layer
+ * is still listed, but the observation is not complete enough to
+ * establish or lower a baseline.  Returns the number stored, or -1
+ * inconclusive. */
 static int ac_filter_active_layers_counted(int pid,
                                            const struct ac_implicit_layer *found,
                                            unsigned int nfound,
@@ -6170,10 +6175,12 @@ static int ac_filter_active_layers_counted(int pid,
                                            unsigned int outcap,
                                            unsigned int *total_out,
                                            unsigned int *unknown_out,
-                                           unsigned int *confirmed_unknown_out)
+                                           unsigned int *confirmed_unknown_out,
+                                           int *disable_unproven_out)
 {
     unsigned int nactive = 0, total = 0, unknown = 0;
     unsigned int confirmed_unknown = 0, i, nq = 0;
+    int disable_unproven = 0;
     struct ac_environ_query *qs = NULL;
     unsigned int *qmap = NULL;   /* found[i] -> qs[] index */
     int env_rc = 0, env_err = 0;
@@ -6217,6 +6224,8 @@ static int ac_filter_active_layers_counted(int pid,
         }
     }
     for (i = 0; i < nfound; i++) {
+        int disable_proven = 1;
+
         if (found[i].disable_env[0]) {
             int rc, err, is_found;
 
@@ -6241,13 +6250,22 @@ static int ac_filter_active_layers_counted(int pid,
                 free(qmap);
                 return -1;
             case AC_LAYER_ACTIVE:
+                /* Only a complete read proves the key is really absent;
+                 * an EMSGSIZE prefix or an unreadable/empty environ
+                 * leaves the disable state unprovable (the layer is
+                 * still listed, but cannot prove growth on its own). */
+                if (rc != 0) {
+                    disable_proven = 0;
+                    disable_unproven = 1;
+                }
                 break;
             }
         }
         total++;
         if (!ac_layer_counts_known(&found[i])) {
             unknown++;
-            if (!(found[i].flags & AC_LAYER_OBSERVATION_PARTIAL))
+            if (!(found[i].flags & AC_LAYER_OBSERVATION_PARTIAL) &&
+                disable_proven)
                 confirmed_unknown++;
         }
         if (nactive < outcap)
@@ -6261,6 +6279,8 @@ static int ac_filter_active_layers_counted(int pid,
         *unknown_out = unknown;
     if (confirmed_unknown_out)
         *confirmed_unknown_out = confirmed_unknown;
+    if (disable_unproven_out)
+        *disable_unproven_out = disable_unproven;
     return (int)nactive;
 }
 
@@ -6271,7 +6291,7 @@ static int ac_filter_active_layers(int pid,
                                    unsigned int outcap)
 {
     return ac_filter_active_layers_counted(pid, found, nfound, out, outcap,
-                                           NULL, NULL, NULL);
+                                           NULL, NULL, NULL, NULL);
 }
 
 /* Enumerates every standard implicit_layer.d directory and returns the
@@ -6507,6 +6527,13 @@ struct ac_periodic_dir_cursor {
     char *path;
     long cookie;
     int has_cookie;     /* resume mid-directory at cookie; 0 = beginning */
+    /* Staged by enumeration and applied only once the selected slice
+     * was actually parsed: an inconclusive pass retries the same
+     * window instead of skipping manifests that never contributed an
+     * observation.  0 = nothing staged, 1 = restart at beginning,
+     * 2 = resume at pending_cookie. */
+    int pending;
+    long pending_cookie;
     unsigned long long last_use;
 };
 
@@ -6552,16 +6579,54 @@ ac_periodic_dir_cursor_get(const char *path)
     return c;
 }
 
+/* Apply the cursor positions staged by the last enumeration.  Only a
+ * pass whose selected manifests were actually parsed may advance a
+ * directory's window: an inconclusive worker pass discards its split
+ * results and leaves baselines untouched, so it must retry the same
+ * slice rather than skip manifests that never contributed. */
+static void ac_periodic_commit_dir_cursors(void)
+{
+    unsigned int i;
+
+    for (i = 0; i < AC_PERIODIC_DIR_STATE_MAX; i++) {
+        struct ac_periodic_dir_cursor *c = &g_periodic_dir_cursors[i];
+
+        if (!c->path || !c->pending)
+            continue;
+        if (c->pending == 2) {
+            c->has_cookie = 1;
+            c->cookie = c->pending_cookie;
+        } else {
+            c->has_cookie = 0;
+            c->cookie = 0;
+        }
+        c->pending = 0;
+    }
+}
+
+/* Drop staged positions without applying them (the pass was
+ * inconclusive or failed before parsing).  The next pass re-enumerates
+ * the same window. */
+static void ac_periodic_discard_dir_cursors(void)
+{
+    unsigned int i;
+
+    for (i = 0; i < AC_PERIODIC_DIR_STATE_MAX; i++)
+        g_periodic_dir_cursors[i].pending = 0;
+}
+
 /* Enumerate .json manifests across all directories, visiting at most
  * AC_PERIODIC_ENUM_BUDGET readdir entries per directory this pass,
  * counting every .json entry seen (the flood signal; a lower bound
  * when partial_scan is set) while storing at most
  * AC_PERIODIC_PER_DIR_STORE paths per directory and merging
  * round-robin up to AC_PERIODIC_MAX_MANIFESTS examined this pass.
- * Each directory's saved cursor advances only past the entries it
- * actually supplied this pass (or past the entries visited when it
- * supplied none), so every manifest in a stable directory reaches the
- * parser eventually without rereading the whole directory each pass.
+ * Each directory's saved cursor is staged to advance only past the
+ * entries it actually supplied this pass (or past the entries visited
+ * when it supplied none), and the caller commits the staged positions
+ * after parsing succeeds, so every manifest in a stable directory
+ * reaches the parser eventually without rereading the whole directory
+ * each pass and a failed pass retries its slice.
  * Returns 0 (possibly with zero manifests) or -1 on ENOMEM.
  * Caller frees manifest paths, the array, and infos. */
 static int ac_periodic_enumerate_manifests(
@@ -6614,6 +6679,7 @@ static int ac_periodic_enumerate_manifests(
             goto fail;
         }
         dir_cursors[i] = cursor;
+        cursor->pending = 0;    /* stage fresh positions for this pass */
         stored[i] = calloc(AC_PERIODIC_PER_DIR_STORE,
                            sizeof(*stored[i]));
         if (!stored[i]) {
@@ -6709,11 +6775,11 @@ static int ac_periodic_enumerate_manifests(
          * The merge loop below overrides this when entries were
          * actually supplied. */
         if (scan_done) {
-            cursor->has_cookie = 0;
-            cursor->cookie = 0;
+            cursor->pending = 1;
+            cursor->pending_cookie = 0;
         } else if (have_last_visited) {
-            cursor->has_cookie = 1;
-            cursor->cookie = last_visited_cookie;
+            cursor->pending = 2;
+            cursor->pending_cookie = last_visited_cookie;
         }
     }
     cap = stored_total < AC_PERIODIC_MAX_MANIFESTS
@@ -6757,12 +6823,12 @@ static int ac_periodic_enumerate_manifests(
             infos[i].taken == stored_counts[i]) {
             /* Whole directory traversed and every manifest selected:
              * a complete directory can restart from the beginning. */
-            dir_cursors[i]->has_cookie = 0;
-            dir_cursors[i]->cookie = 0;
+            dir_cursors[i]->pending = 1;
+            dir_cursors[i]->pending_cookie = 0;
         } else if (infos[i].taken > 0) {
             /* Resume after the last entry actually supplied. */
-            dir_cursors[i]->has_cookie = 1;
-            dir_cursors[i]->cookie =
+            dir_cursors[i]->pending = 2;
+            dir_cursors[i]->pending_cookie =
                 stored[i][infos[i].taken - 1].next_cookie;
         }
     }
@@ -6815,7 +6881,8 @@ static int ac_periodic_read_manifest(const char *path, char *buf,
                                      size_t *len_out, int *truncated_out)
 {
     int fd = ac_open_regular(AT_FDCWD, path, O_RDONLY, AC_OPEN_FOLLOW);
-    ssize_t n;
+    size_t used = 0;
+    int truncated = 0;
 
     *truncated_out = 0;
     if (fd < 0) {
@@ -6824,42 +6891,55 @@ static int ac_periodic_read_manifest(const char *path, char *buf,
             return 0;
         return -1;
     }
-    do {
-        n = read(fd, buf, AC_MANIFEST_MAX_BYTES - 1);
-    } while (n < 0 && errno == EINTR);
-    if (n < 0) {
-        int saved = errno;
+    /* Accumulate until true EOF or the byte cap: a positive short read
+     * is not EOF, and treating it as one would mark a manifest complete
+     * from a prefix the parser never saw. */
+    for (;;) {
+        ssize_t n;
 
-        close(fd);
-        errno = saved;
-        return -1;
-    }
-    if (n > 0 && n == (ssize_t)(AC_MANIFEST_MAX_BYTES - 1)) {
-        char extra;
-        ssize_t extra_n;
+        if (used == AC_MANIFEST_MAX_BYTES - 1) {
+            char extra;
+            ssize_t extra_n;
 
-        do {
-            extra_n = read(fd, &extra, 1);
-        } while (extra_n < 0 && errno == EINTR);
-        if (extra_n > 0) {
-            *truncated_out = 1;
-        } else if (extra_n < 0) {
-            /* The probe itself failed: that is not EOF, so the
-             * manifest was not fully read.  Report it so the caller
-             * marks the directory incomplete instead of treating a
-             * failed probe as a clean end of data. */
-            int saved = errno;
+            do {
+                extra_n = read(fd, &extra, 1);
+            } while (extra_n < 0 && errno == EINTR);
+            if (extra_n > 0) {
+                truncated = 1;
+            } else if (extra_n < 0) {
+                /* The probe itself failed: that is not EOF, so the
+                 * manifest was not fully read.  Report it so the caller
+                 * marks the directory incomplete instead of treating a
+                 * failed probe as a clean end of data. */
+                int saved = errno;
 
+                close(fd);
+                errno = saved;
+                return -1;
+            }
+            break;
+        }
+        n = read(fd, buf + used, AC_MANIFEST_MAX_BYTES - 1 - used);
+        if (n < 0) {
+            int saved;
+
+            if (errno == EINTR)
+                continue;
+            saved = errno;
             close(fd);
             errno = saved;
             return -1;
         }
+        if (n == 0)
+            break;      /* true EOF: the file is complete */
+        used += (size_t)n;
     }
     close(fd);
-    if (n <= 0)
+    if (used == 0)
         return 0;
-    buf[n] = '\0';
-    *len_out = (size_t)n;
+    buf[used] = '\0';
+    *len_out = used;
+    *truncated_out = truncated;
     return 1;
 }
 
@@ -7273,6 +7353,12 @@ static void ac_periodic_implicit_pass(const struct ac_prot_list *pl)
             goto out;
     }
 
+    /* The selected slice was actually parsed (through the worker, or
+     * monolithically after an approved fallback): only now may the
+     * per-directory windows advance.  Any earlier failure discards the
+     * staged positions at out: so the same slice is retried. */
+    ac_periodic_commit_dir_cursors();
+
     /* Coverage for the baseline gate is per directory, not global: a
      * pass that capped or failed to read one flooded or broken home
      * must not stop baselines for processes whose own directories were
@@ -7301,7 +7387,7 @@ static void ac_periodic_implicit_pass(const struct ac_prot_list *pl)
         unsigned int slot = AC_MAX_PROTS, free_slot = AC_MAX_PROTS;
         char names[512];
         size_t noff = 0;
-        int n;
+        int n, disable_unproven = 0;
 
         names[0] = '\0';
         if (pid_home[i] == -2)
@@ -7322,19 +7408,24 @@ static void ac_periodic_implicit_pass(const struct ac_prot_list *pl)
             n = ac_filter_active_layers_counted(
                 pl->items[i].pid, found, nf, layers,
                 AC_MAX_IMPLICIT_LAYERS, &total_active, &unknown,
-                &confirmed_unknown);
+                &confirmed_unknown, &disable_unproven);
             free(found);
         } else {
             n = ac_filter_active_layers_counted(
                 pl->items[i].pid, NULL, 0, layers,
                 AC_MAX_IMPLICIT_LAYERS, &total_active, &unknown,
-                &confirmed_unknown);
+                &confirmed_unknown, &disable_unproven);
         }
         /* Inconclusive: the target exited or was replaced mid-scan, so
          * this observation says nothing.  Retry next interval and
          * leave the layer-count baseline untouched. */
         if (n < 0)
             continue;
+        /* A layer kept because its disable state could not be proven
+         * still counts as observed (listed), but it must not establish
+         * or lower a baseline: the unknown count is not fully known. */
+        if (disable_unproven)
+            pid_complete = 0;
         for (j = 0; j < (unsigned int)n; j++) {
             const char *nm;
 
@@ -7396,6 +7487,7 @@ static void ac_periodic_implicit_pass(const struct ac_prot_list *pl)
     }
 
 out:
+    ac_periodic_discard_dir_cursors();
     ac_periodic_parsed_free(&parsed);
     if (manifests) {
         for (i = 0; i < nmanifests; i++)
