@@ -3833,8 +3833,9 @@ static int ac_layer_from_manifest_monolithic(const char *json,
     if (json_extract_disable_env_ex(json, json_len, layer->disable_env,
                                     sizeof(layer->disable_env),
                                     &saw_closing_quote) &&
-        !saw_closing_quote)
-        layer->disable_env[0] = '\0';   /* unterminated: never look up */
+        (!saw_closing_quote ||
+         strlen(layer->disable_env) == sizeof(layer->disable_env) - 1))
+        layer->disable_env[0] = '\0';   /* unterminated/truncated: never look up */
     return 1;
 }
 

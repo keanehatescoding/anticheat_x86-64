@@ -240,6 +240,15 @@ static void test_vklayer_worker(void)
                    AC_VKLAYER_FLAG_DISABLE_ENV_UNTRUSTED) &&
                   ac_vklayer_output_valid(&out, 0),
                   "300-byte disable key truncated at cap-1 flagged untrusted");
+            {
+                struct ac_implicit_layer layer;
+
+                CHECK(ac_layer_from_manifest_monolithic(
+                          long_disable_json, (size_t)long_len, &layer) == 1 &&
+                      layer.disable_env[0] == '\0' &&
+                      strcmp(layer.name, "n") == 0,
+                      "300-byte disable key filling field discarded (monolithic)");
+            }
 
             ac_vklayer_worker_handle(empty_disable_json,
                                      sizeof(empty_disable_json) - 1,
