@@ -6522,6 +6522,7 @@ struct ac_periodic_manifest {
     int owner_home;     /* index into the pass's home list, -1 system */
     unsigned int dir;   /* index of the source directory spec */
     long self_cookie;   /* directory position at this entry */
+    long next_cookie;   /* directory position after this entry */
     int io_failed;      /* parser: read failed or byte-capped (coverage) */
     int read_failed;    /* parser: read error only (retryable, not a cap) */
 };
@@ -6575,9 +6576,10 @@ struct ac_periodic_dir_cursor {
      * 2 = resume at pending_cookie. */
     int pending;
     long pending_cookie;
-    /* Bounded retry state for a manifest whose read failed: the next
-     * pass resumes at retry_cookie (the failed entry's own position)
-     * up to AC_PERIODIC_READ_RETRY_LIMIT times, then skips past it so
+    /* Bounded retry state for the earliest manifest whose read failed:
+     * the next pass resumes at retry_cookie (that entry's own position)
+     * up to AC_PERIODIC_READ_RETRY_LIMIT times, then skips past just
+     * that entry so later failed entries still get retried in turn and
      * one persistently unreadable manifest cannot pin the directory. */
     long retry_cookie;
     unsigned int retry_count;
@@ -6641,7 +6643,10 @@ ac_periodic_dir_cursor_get(const char *path)
  * which was observed as a prefix and advances normally) is retried on
  * the next pass from its own position: the window resumes at the
  * first failed entry instead of passing it.  Retries are bounded so a
- * persistently unreadable file cannot pin the directory forever. */
+ * persistently unreadable file cannot pin the directory forever; once
+ * an entry's budget is exhausted the cursor moves just past that entry
+ * (not past the whole staged window), so later failed entries are
+ * retried in turn. */
 static void ac_periodic_commit_dir_cursors(
     const struct ac_periodic_manifest *manifests, unsigned int nmanifests)
 {
@@ -6683,6 +6688,13 @@ static void ac_periodic_commit_dir_cursors(
                    "skipping it", failed->path, c->retry_count);
             c->retry_count = 0;
             c->retry_cookie = 0;
+            /* Resume immediately after the exhausted entry, not after
+             * the whole staged window: a later entry that also failed
+             * this pass must still be retried, not wait for a wrap. */
+            c->has_cookie = 1;
+            c->cookie = failed->next_cookie;
+            c->pending = 0;
+            continue;
         }
         if (c->pending == 2) {
             c->has_cookie = 1;
@@ -6910,6 +6922,7 @@ static int ac_periodic_enumerate_manifests(
             merged[taken].owner_home = specs[i].owner_home;
             merged[taken].dir = i;
             merged[taken].self_cookie = stored[i][idx].self_cookie;
+            merged[taken].next_cookie = stored[i][idx].next_cookie;
             merged[taken].io_failed = 0;
             merged[taken].read_failed = 0;
             infos[i].taken++;

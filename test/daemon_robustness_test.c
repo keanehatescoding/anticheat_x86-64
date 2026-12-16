@@ -1153,6 +1153,7 @@ static void test_privsep_policy(void)
         struct ac_periodic_dir_cursor *ca, *cb;
         unsigned int n = 0, f, pass;
         int saw_failed;
+        long a1_next = 0;
 
         CHECK(mkdtemp(root) != NULL, "retry test temp dir");
         snprintf(da, sizeof(da), "%s/da", root);
@@ -1192,6 +1193,8 @@ static void test_privsep_policy(void)
                 if (strstr(m[k].path, "/da/a1.json") != NULL) {
                     m[k].read_failed = 1;
                     saw_failed = 1;
+                    if (pass == AC_PERIODIC_READ_RETRY_LIMIT + 1)
+                        a1_next = m[k].next_cookie;
                 }
             CHECK(saw_failed, "failed manifest selected for retry attempt");
             ac_periodic_commit_dir_cursors(m, n);
@@ -1201,8 +1204,9 @@ static void test_privsep_policy(void)
                       "failed-read dir retries its entry while sibling "
                       "directory advances");
             } else {
-                CHECK(ca && !ca->has_cookie && ca->retry_count == 0,
-                      "retry budget exhausted moves past the bad entry");
+                CHECK(ca && ca->has_cookie && ca->cookie == a1_next &&
+                      ca->retry_count == 0,
+                      "retry budget exhausted resumes just past the bad entry");
             }
             for (k = 0; k < n; k++)
                 free(m[k].path);
@@ -1233,6 +1237,108 @@ static void test_privsep_policy(void)
         rmdir(da);
         rmdir(db);
         rmdir(root);
+    }
+
+    {
+        /* Two failed reads in one directory larger than the pass
+         * limit: when the earliest failure exhausts its budget the
+         * cursor resumes just past that entry (not past the staged
+         * slice), so the later failure is still retried instead of
+         * waiting for the directory cursor to wrap. */
+        char root[] = "/tmp/ac_periodic_multi_XXXXXX";
+        char d[300], p[700];
+        struct ac_periodic_dir_spec one[1];
+        struct ac_periodic_manifest *m = NULL;
+        struct ac_periodic_dir_info *inf = NULL;
+        struct ac_periodic_dir_cursor *c;
+        unsigned int n = 0, f, pass;
+        char *f1 = NULL, *f2 = NULL;
+        long f1_next = 0, f2_self = 0;
+
+        CHECK(mkdtemp(root) != NULL, "multi-failure test temp dir");
+        snprintf(d, sizeof(d), "%s/d", root);
+        CHECK(mkdir(d, 0755) == 0, "multi-failure test subdir");
+        for (f = 0; f < AC_PERIODIC_MAX_MANIFESTS + 8; f++) {
+            FILE *fp;
+
+            snprintf(p, sizeof(p), "%s/m%04u.json", d, f);
+            fp = fopen(p, "w");
+            if (fp) {
+                fputs("{}", fp);
+                fclose(fp);
+            }
+        }
+        one[0].dir = d;
+        one[0].owner_home = -1;
+        one[0].owned = 0;
+        c = ac_periodic_dir_cursor_get(d);
+        CHECK(c != NULL, "multi-failure test cursor obtainable");
+
+        for (pass = 1; pass <= AC_PERIODIC_READ_RETRY_LIMIT + 1; pass++) {
+            CHECK(ac_periodic_enumerate_manifests(one, 1, &m, &n, &inf) == 0 &&
+                  n == AC_PERIODIC_MAX_MANIFESTS,
+                  "multi-failure pass selects the full slice");
+            if (pass == 1) {
+                f1 = strdup(m[0].path);
+                f2 = strdup(m[n - 1].path);
+                f1_next = m[0].next_cookie;
+                f2_self = m[n - 1].self_cookie;
+                CHECK(f1 && f2, "multi-failure paths recorded");
+            }
+            CHECK(strcmp(m[0].path, f1) == 0 &&
+                  strcmp(m[n - 1].path, f2) == 0,
+                  "retry window keeps both failed entries");
+            m[0].read_failed = 1;
+            m[n - 1].read_failed = 1;
+            ac_periodic_commit_dir_cursors(m, n);
+            if (pass <= AC_PERIODIC_READ_RETRY_LIMIT)
+                CHECK(c->has_cookie && c->retry_count == pass,
+                      "multi-failure earliest entry still retrying");
+            else
+                CHECK(c->has_cookie && c->cookie == f1_next &&
+                      c->retry_count == 0,
+                      "exhausted entry resumes just past itself, not past "
+                      "the whole slice");
+            for (f = 0; f < n; f++)
+                free(m[f].path);
+            free(m);
+            free(inf);
+            m = NULL;
+            inf = NULL;
+        }
+
+        CHECK(ac_periodic_enumerate_manifests(one, 1, &m, &n, &inf) == 0,
+              "pass after exhaustion enumerates");
+        {
+            int saw_f1 = 0, saw_f2 = 0;
+
+            for (f = 0; f < n; f++) {
+                if (strcmp(m[f].path, f1) == 0)
+                    saw_f1 = 1;
+                if (strcmp(m[f].path, f2) == 0) {
+                    saw_f2 = 1;
+                    m[f].read_failed = 1;
+                }
+            }
+            CHECK(!saw_f1 && saw_f2,
+                  "pass after exhaustion skips the dead entry and includes "
+                  "the later failed one");
+        }
+        ac_periodic_commit_dir_cursors(m, n);
+        CHECK(c->has_cookie && c->cookie == f2_self && c->retry_count == 1,
+              "later failed manifest retried from its own entry");
+        for (f = 0; f < n; f++)
+            free(m[f].path);
+        free(m);
+        free(inf);
+        for (f = 0; f < AC_PERIODIC_MAX_MANIFESTS + 8; f++) {
+            snprintf(p, sizeof(p), "%s/m%04u.json", d, f);
+            unlink(p);
+        }
+        rmdir(d);
+        rmdir(root);
+        free(f1);
+        free(f2);
     }
 
     {
