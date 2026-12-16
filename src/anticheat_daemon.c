@@ -3342,18 +3342,21 @@ static void ac_parse_environ_buf(const char *buf, size_t total,
             continue;
         }
         if (indexed) {
-            const char *eq = memchr(entry, '=', entry_len);
-
-            if (eq) {
-                size_t nlen = (size_t)(eq - entry);
-
-                for (i = first[(unsigned char)entry[0]];
-                     i < AC_ENVIRON_INDEX_MAX; i = next[i]) {
-                    if (klen[i] != nlen ||
-                        memcmp(entry, vars[i].name, nlen) != 0)
-                        continue;
-                    ac_environ_store(&vars[i], eq + 1);
-                }
+            /* Match the full query name and require '=' immediately
+             * after it, exactly like the linear path below: a query
+             * name may itself contain '=', so splitting the entry at
+             * its first '=' would reject valid keys with '=' and
+             * disagree with the linear path (used when there are more
+             * than AC_ENVIRON_INDEX_MAX queries).  The value starts
+             * after the name's terminating '=', including any later
+             * '=' characters. */
+            for (i = first[(unsigned char)entry[0]];
+                 i < AC_ENVIRON_INDEX_MAX; i = next[i]) {
+                if (entry_len <= klen[i] ||
+                    entry[klen[i]] != '=' ||
+                    memcmp(entry, vars[i].name, klen[i]) != 0)
+                    continue;
+                ac_environ_store(&vars[i], entry + klen[i] + 1);
             }
         } else {
             for (i = 0; i < nvars; i++) {
@@ -3732,6 +3735,12 @@ static int ac_vk_layer_check_interval(void)
  * may still find a disable_environment key past the cap.  Keep it as
  * an observation, but do not count it as proof of baseline growth. */
 #define AC_LAYER_OBSERVATION_PARTIAL 0x2U
+/* The manifest declares a disable_environment key, but its name could
+ * not be trusted for a lookup (sanitized/substituted, field-filling or
+ * unterminated, hence discarded by either parse path).  The layer must
+ * stay listed, but an absent key was never proven: its active state is
+ * unproven, so it cannot establish or overwrite a baseline. */
+#define AC_LAYER_DISABLE_UNPROVEN 0x4U
 
 struct ac_implicit_layer {
     char name[AC_MANIFEST_STR_LEN];
@@ -3940,8 +3949,12 @@ static int ac_layer_from_manifest_monolithic(const char *json,
     if (json_extract_disable_env_ex(json, json_len, layer->disable_env,
                                     sizeof(layer->disable_env),
                                     &saw_closing_quote) &&
-        !saw_closing_quote)
+        !saw_closing_quote) {
         layer->disable_env[0] = '\0';   /* unterminated: never look up */
+        /* A key was declared but its name is not usable: remember
+         * that this is unproven, not the same as "no key". */
+        layer->flags |= AC_LAYER_DISABLE_UNPROVEN;
+    }
     if (layer->disable_env[0]) {
         /* Same never-suppress rule as the split path, applied to the
          * raw bytes here: a field-filling key may be truncated and
@@ -3961,8 +3974,10 @@ static int ac_layer_from_manifest_monolithic(const char *json,
             }
             k += n;
         }
-        if (bad)
+        if (bad) {
             layer->disable_env[0] = '\0';
+            layer->flags |= AC_LAYER_DISABLE_UNPROVEN;
+        }
     }
     {
         /* Name trust on this path: a field-filling name may have been
@@ -5243,23 +5258,29 @@ static int ac_vklayer_worker_main(int sock_fd)
          * 570 ms, so the rounded-up alarm is the existing one); the
          * parent enforces the exact deadline and closes the socket
          * on expiry, which ends any blocked recv here. */
-        const struct ac_vklayer_batch_hdr *hdr =
-            (const struct ac_vklayer_batch_hdr *)&in;
+        struct ac_vklayer_batch_hdr hdr;
         struct ac_vklayer_batch_in item;
         struct ac_vklayer_batch_out bout;
         uint32_t total = 0;
         uint32_t i;
 
-        if (hdr->version != AC_VKLAYER_BATCH_VERSION ||
-            hdr->reserved != 0 || hdr->count == 0 ||
-            hdr->count > AC_VKLAYER_BATCH_MAX_ITEMS ||
-            hdr->deadline_ms !=
-                ac_vklayer_batch_deadline_ms(hdr->count) ||
-            hdr->total_bytes >
-                hdr->count * (uint32_t)AC_MANIFEST_MAX_BYTES ||
-            nread != (ssize_t)sizeof(*hdr))
+        /* Check the received length before touching any header field,
+         * then decode into an object of the header's own type: reading
+         * the wire_in storage through a batch_hdr pointer would be
+         * type punning (and could read past the packet). */
+        if (nread != (ssize_t)sizeof(hdr))
             _exit(1);
-        for (i = 0; i < hdr->count; i++) {
+        memset(&hdr, 0, sizeof(hdr));
+        memcpy(&hdr, &in, sizeof(hdr));
+        if (hdr.version != AC_VKLAYER_BATCH_VERSION ||
+            hdr.kind != AC_VKLAYER_BATCH_KIND_HDR ||
+            hdr.reserved != 0 || hdr.count == 0 ||
+            hdr.count > AC_VKLAYER_BATCH_MAX_ITEMS ||
+            hdr.deadline_ms != ac_vklayer_batch_deadline_ms(hdr.count) ||
+            hdr.total_bytes >
+                hdr.count * (uint32_t)AC_MANIFEST_MAX_BYTES)
+            _exit(1);
+        for (i = 0; i < hdr.count; i++) {
             struct ac_vklayer_wire_out out;
             ssize_t nitem;
 
@@ -5277,7 +5298,7 @@ static int ac_vklayer_worker_main(int sock_fd)
                                            json) + item.len)
                 _exit(1);
             total += item.len;
-            if (total > hdr->total_bytes)
+            if (total > hdr.total_bytes)
                 _exit(1);
             ac_vklayer_worker_handle(item.json, item.len,
                                      (int)item.truncated, &out);
@@ -5302,7 +5323,7 @@ static int ac_vklayer_worker_main(int sock_fd)
             if (nwritten != (ssize_t)sizeof(bout))
                 _exit(1);
         }
-        if (total != hdr->total_bytes)
+        if (total != hdr.total_bytes)
             _exit(1);
         (void)close(sock_fd);
         _exit(0);
@@ -5634,14 +5655,15 @@ static int ac_vklayer_worker_scan(const char *json, size_t json_len,
             !(out.reserved & AC_VKLAYER_FLAG_DISABLE_ENV_UNTRUSTED)) {
             memcpy(layer->disable_env, out.disable_env, out.disable_env_len);
             layer->disable_env[out.disable_env_len] = '\0';
+        } else if (out.reserved & AC_VKLAYER_FLAG_DISABLE_ENV_UNTRUSTED) {
+            /* Flagged key: sanitized or truncated, so its bytes are not
+             * the manifest's real disable_environment name.  Keep the
+             * layer listed (never suppress on an unusable key), but
+             * record that a key was declared and could not be checked:
+             * "unproven" is not the same as "no disable key", so this
+             * observation cannot establish or lower a baseline. */
+            layer->flags |= AC_LAYER_DISABLE_UNPROVEN;
         }
-        /* Flagged key: sanitized or truncated, so its bytes are not the
-         * manifest's real disable_environment name.  layer->disable_env
-         * stays empty (the memset above), i.e. "not provably disabled":
-         * the layer is listed as active.  This deliberately differs
-         * from the monolithic path, which compares the raw bytes --
-         * conservative in the split direction only, because a miss is
-         * an evasion while a spurious listing is merely noise. */
         result = 1;
     }
 
@@ -5897,6 +5919,11 @@ static int ac_vklayer_batch_exchange(int sock,
                 memcpy(layer->disable_env, out.disable_env,
                        out.disable_env_len);
                 layer->disable_env[out.disable_env_len] = '\0';
+            } else if (out.reserved &
+                       AC_VKLAYER_FLAG_DISABLE_ENV_UNTRUSTED) {
+                /* Keep the declared-but-unusable key distinct from an
+                 * absent one (see the single-shot decode above). */
+                layer->flags |= AC_LAYER_DISABLE_UNPROVEN;
             }
         }
     }
@@ -6260,6 +6287,16 @@ static int ac_filter_active_layers_counted(int pid,
                 }
                 break;
             }
+        } else if (found[i].flags & AC_LAYER_DISABLE_UNPROVEN) {
+            /* The manifest declared a disable_environment key whose
+             * name could not be trusted for lookup (sanitized,
+             * field-filling, or unterminated): its bytes were discarded
+             * so the layer stays listed, but the disable state was never
+             * checked.  Keep that distinct from a manifest with no key
+             * at all: this observation cannot establish or lower a
+             * baseline, and cannot prove growth on its own. */
+            disable_proven = 0;
+            disable_unproven = 1;
         }
         total++;
         if (!ac_layer_counts_known(&found[i])) {
@@ -6481,9 +6518,12 @@ static void implicit_layer_baseline_forget_stale(const struct ac_prot_list *pl)
 
 struct ac_periodic_manifest {
     char *path;
+    const char *dir_path;   /* source directory (for cursor retry matching) */
     int owner_home;     /* index into the pass's home list, -1 system */
     unsigned int dir;   /* index of the source directory spec */
-    int io_failed;      /* set by the parser when reading it failed */
+    long self_cookie;   /* directory position at this entry */
+    int io_failed;      /* parser: read failed or byte-capped (coverage) */
+    int read_failed;    /* parser: read error only (retryable, not a cap) */
 };
 
 struct ac_periodic_dir_spec {
@@ -6520,6 +6560,7 @@ static int ac_periodic_dir_complete(const struct ac_periodic_dir_info *info)
 
 struct ac_periodic_stored_manifest {
     char *path;
+    long self_cookie;   /* directory position at this entry (retry point) */
     long next_cookie;   /* directory position after this entry */
 };
 
@@ -6534,8 +6575,19 @@ struct ac_periodic_dir_cursor {
      * 2 = resume at pending_cookie. */
     int pending;
     long pending_cookie;
+    /* Bounded retry state for a manifest whose read failed: the next
+     * pass resumes at retry_cookie (the failed entry's own position)
+     * up to AC_PERIODIC_READ_RETRY_LIMIT times, then skips past it so
+     * one persistently unreadable manifest cannot pin the directory. */
+    long retry_cookie;
+    unsigned int retry_count;
     unsigned long long last_use;
 };
+
+/* A read failure is retried on this many following passes (three
+ * attempts total including the first failure) before the cursor moves
+ * past the entry. */
+#define AC_PERIODIC_READ_RETRY_LIMIT 2U
 
 static struct ac_periodic_dir_cursor
     g_periodic_dir_cursors[AC_PERIODIC_DIR_STATE_MAX];
@@ -6583,16 +6635,55 @@ ac_periodic_dir_cursor_get(const char *path)
  * pass whose selected manifests were actually parsed may advance a
  * directory's window: an inconclusive worker pass discards its split
  * results and leaves baselines untouched, so it must retry the same
- * slice rather than skip manifests that never contributed. */
-static void ac_periodic_commit_dir_cursors(void)
+ * slice rather than skip manifests that never contributed.
+ *
+ * A manifest whose read failed (distinct from a byte-capped manifest,
+ * which was observed as a prefix and advances normally) is retried on
+ * the next pass from its own position: the window resumes at the
+ * first failed entry instead of passing it.  Retries are bounded so a
+ * persistently unreadable file cannot pin the directory forever. */
+static void ac_periodic_commit_dir_cursors(
+    const struct ac_periodic_manifest *manifests, unsigned int nmanifests)
 {
-    unsigned int i;
+    unsigned int i, m;
 
     for (i = 0; i < AC_PERIODIC_DIR_STATE_MAX; i++) {
         struct ac_periodic_dir_cursor *c = &g_periodic_dir_cursors[i];
+        const struct ac_periodic_manifest *failed = NULL;
 
         if (!c->path || !c->pending)
             continue;
+        for (m = 0; m < nmanifests; m++) {
+            if (!manifests[m].read_failed || !manifests[m].dir_path)
+                continue;
+            if (strcmp(manifests[m].dir_path, c->path) == 0) {
+                failed = &manifests[m];
+                break;
+            }
+        }
+        if (!failed) {
+            c->retry_count = 0;
+            c->retry_cookie = 0;
+        } else {
+            if (c->retry_count > 0 &&
+                c->retry_cookie == failed->self_cookie)
+                c->retry_count++;
+            else {
+                c->retry_cookie = failed->self_cookie;
+                c->retry_count = 1;
+            }
+            if (c->retry_count <= AC_PERIODIC_READ_RETRY_LIMIT) {
+                c->has_cookie = 1;
+                c->cookie = c->retry_cookie;
+                c->pending = 0;
+                continue;
+            }
+            logmsg(LOG_WARNING, "periodic implicit-layer check: manifest "
+                   "%s could not be read on %u consecutive passes; "
+                   "skipping it", failed->path, c->retry_count);
+            c->retry_count = 0;
+            c->retry_cookie = 0;
+        }
         if (c->pending == 2) {
             c->has_cookie = 1;
             c->cookie = c->pending_cookie;
@@ -6661,6 +6752,7 @@ static int ac_periodic_enumerate_manifests(
         int start_mid, wrapped = 0, scan_done = 0;
         unsigned int visits = 0, pre_wrap_visits = 0;
         long start_cookie = 0, last_visited_cookie = 0;
+        long cur_cookie = 0;
         int have_last_visited = 0;
 
         d = opendir(specs[i].dir);
@@ -6691,11 +6783,14 @@ static int ac_periodic_enumerate_manifests(
         if (start_mid) {
             start_cookie = cursor->cookie;
             seekdir(d, start_cookie);
+            cur_cookie = start_cookie;
         } else {
             rewinddir(d);
+            cur_cookie = 0;
         }
         for (;;) {
             size_t namelen;
+            long self_cookie;
 
             if (visits >= AC_PERIODIC_ENUM_BUDGET)
                 break;      /* budget spent: stop before another visit */
@@ -6722,10 +6817,16 @@ static int ac_periodic_enumerate_manifests(
                 rewinddir(d);
                 wrapped = 1;
                 pre_wrap_visits = visits;
+                cur_cookie = 0;
                 continue;
             }
             visits++;
+            /* Position at this entry (for retrying a failed read) is
+             * where the previous step left the stream; after readdir,
+             * telldir() is the position of the next entry. */
+            self_cookie = cur_cookie;
             last_visited_cookie = telldir(d);
+            cur_cookie = last_visited_cookie;
             have_last_visited = 1;
             namelen = strlen(de->d_name);
             if (namelen >= 5 &&
@@ -6747,6 +6848,7 @@ static int ac_periodic_enumerate_manifests(
                             goto fail;
                         }
                         stored[i][stored_counts[i]].path = copy;
+                        stored[i][stored_counts[i]].self_cookie = self_cookie;
                         stored[i][stored_counts[i]].next_cookie =
                             last_visited_cookie;
                         stored_counts[i]++;
@@ -6804,9 +6906,12 @@ static int ac_periodic_enumerate_manifests(
                 continue;
             idx = cursors[i]++;
             merged[taken].path = stored[i][idx].path;
+            merged[taken].dir_path = specs[i].dir;
             merged[taken].owner_home = specs[i].owner_home;
             merged[taken].dir = i;
+            merged[taken].self_cookie = stored[i][idx].self_cookie;
             merged[taken].io_failed = 0;
+            merged[taken].read_failed = 0;
             infos[i].taken++;
             stored[i][idx].path = NULL; /* taken: freed once by caller */
             taken++;
@@ -7037,8 +7142,10 @@ static int ac_periodic_parse_manifests(
                         manifests[base + i].path, buf, &len, &truncated);
 
                     if (rd <= 0) {
-                        if (rd < 0)
+                        if (rd < 0) {
                             manifests[base + i].io_failed = 1;
+                            manifests[base + i].read_failed = 1;
+                        }
                         free(buf);
                         continue;
                     }
@@ -7103,8 +7210,10 @@ static int ac_periodic_parse_manifests(
                 rd = ac_periodic_read_manifest(manifests[base + i].path,
                                                buf, &len, &truncated);
                 if (rd <= 0) {
-                    if (rd < 0)
+                    if (rd < 0) {
                         manifests[base + i].io_failed = 1;
+                        manifests[base + i].read_failed = 1;
+                    }
                     free(buf);
                     continue;
                 }
@@ -7140,8 +7249,10 @@ static void ac_periodic_clear_read_marks(struct ac_periodic_manifest *m,
 {
     unsigned int i;
 
-    for (i = 0; i < n; i++)
+    for (i = 0; i < n; i++) {
         m[i].io_failed = 0;
+        m[i].read_failed = 0;
+    }
 }
 
 static void ac_periodic_implicit_pass(const struct ac_prot_list *pl)
@@ -7357,7 +7468,7 @@ static void ac_periodic_implicit_pass(const struct ac_prot_list *pl)
      * monolithically after an approved fallback): only now may the
      * per-directory windows advance.  Any earlier failure discards the
      * staged positions at out: so the same slice is retried. */
-    ac_periodic_commit_dir_cursors();
+    ac_periodic_commit_dir_cursors(manifests, nmanifests);
 
     /* Coverage for the baseline gate is per directory, not global: a
      * pass that capped or failed to read one flooded or broken home

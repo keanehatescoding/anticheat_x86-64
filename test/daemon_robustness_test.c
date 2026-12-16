@@ -240,6 +240,17 @@ static void test_vklayer_worker(void)
                    AC_VKLAYER_FLAG_DISABLE_ENV_UNTRUSTED) &&
                   ac_vklayer_output_valid(&out, 0),
                   "300-byte disable key truncated at cap-1 flagged untrusted");
+            {
+                struct ac_implicit_layer mlayer;
+
+                CHECK(ac_layer_from_manifest_monolithic(
+                          long_disable_json, (size_t)long_len,
+                          &mlayer) == 1 &&
+                      mlayer.disable_env[0] == '\0' &&
+                      (mlayer.flags & AC_LAYER_DISABLE_UNPROVEN),
+                      "field-filling disable key discarded and marked "
+                      "unproven (monolithic)");
+            }
 
             ac_vklayer_worker_handle(empty_disable_json,
                                      sizeof(empty_disable_json) - 1,
@@ -291,8 +302,10 @@ static void test_vklayer_worker(void)
                 CHECK(ac_layer_from_manifest_monolithic(
                           cut_json, AC_MANIFEST_MAX_BYTES, &layer) == 1 &&
                       layer.disable_env[0] == '\0' &&
+                      (layer.flags & AC_LAYER_DISABLE_UNPROVEN) &&
                       strcmp(layer.name, "VK_LAYER_cut") == 0,
-                      "cut mid-key disable prefix discarded (monolithic)");
+                      "cut mid-key disable prefix discarded and marked "
+                      "unproven (monolithic)");
 
                 n = snprintf(cut_after_json, sizeof(cut_after_json),
                              "{\"name\":\"VK_LAYER_cut2\","
@@ -993,7 +1006,7 @@ static void test_privsep_policy(void)
                   pass == 0 ? "rotation pass 1 fills the cap"
                             : "rotation pass 2 fills the cap");
             /* Simulate a parsed pass: windows advance only on commit. */
-            ac_periodic_commit_dir_cursors();
+            ac_periodic_commit_dir_cursors(m[pass], counts[pass]);
         }
         for (k = 0; k < counts[0] && !differs; k++) {
             int hit = 0;
@@ -1079,7 +1092,7 @@ static void test_privsep_policy(void)
         }
         CHECK(retry_same && na == nb,
               "failed pass re-enumerates the identical slice");
-        ac_periodic_commit_dir_cursors();
+        ac_periodic_commit_dir_cursors(b, nb);
         CHECK(ac_periodic_enumerate_manifests(one, 1, &c, &nc, &ic) == 0 &&
               nc == AC_PERIODIC_MAX_MANIFESTS,
               "cursor pass after commit fills the cap");
@@ -1124,6 +1137,101 @@ static void test_privsep_policy(void)
             unlink(p);
         }
         rmdir(many);
+        rmdir(root);
+    }
+
+    {
+        /* A manifest whose read failed is retried from its own entry on
+         * the next pass (bounded), while an unaffected directory keeps
+         * advancing; a byte-capped manifest (io_failed without
+         * read_failed) was observed as a prefix and does not pin. */
+        char root[] = "/tmp/ac_periodic_retry_XXXXXX";
+        char da[300], db[300], p[700];
+        struct ac_periodic_dir_spec specs[2];
+        struct ac_periodic_manifest *m = NULL;
+        struct ac_periodic_dir_info *inf = NULL;
+        struct ac_periodic_dir_cursor *ca, *cb;
+        unsigned int n = 0, f, pass;
+        int saw_failed;
+
+        CHECK(mkdtemp(root) != NULL, "retry test temp dir");
+        snprintf(da, sizeof(da), "%s/da", root);
+        snprintf(db, sizeof(db), "%s/db", root);
+        CHECK(mkdir(da, 0755) == 0 && mkdir(db, 0755) == 0,
+              "retry test subdirs");
+        for (f = 0; f < 3; f++) {
+            FILE *fp;
+
+            snprintf(p, sizeof(p), "%s/a%u.json", da, f);
+            fp = fopen(p, "w");
+            if (fp) {
+                fputs("{}", fp);
+                fclose(fp);
+            }
+            snprintf(p, sizeof(p), "%s/b%u.json", db, f);
+            fp = fopen(p, "w");
+            if (fp) {
+                fputs("{}", fp);
+                fclose(fp);
+            }
+        }
+        specs[0].dir = da; specs[0].owner_home = 0; specs[0].owned = 0;
+        specs[1].dir = db; specs[1].owner_home = 1; specs[1].owned = 0;
+        ca = ac_periodic_dir_cursor_get(da);
+        cb = ac_periodic_dir_cursor_get(db);
+        CHECK(ca && cb, "retry test cursors obtainable");
+
+        for (pass = 1; pass <= AC_PERIODIC_READ_RETRY_LIMIT + 1; pass++) {
+            unsigned int k;
+
+            CHECK(ac_periodic_enumerate_manifests(specs, 2, &m, &n,
+                                                  &inf) == 0,
+                  "retry enumeration succeeds");
+            saw_failed = 0;
+            for (k = 0; k < n; k++)
+                if (strstr(m[k].path, "/da/a1.json") != NULL) {
+                    m[k].read_failed = 1;
+                    saw_failed = 1;
+                }
+            CHECK(saw_failed, "failed manifest selected for retry attempt");
+            ac_periodic_commit_dir_cursors(m, n);
+            if (pass <= AC_PERIODIC_READ_RETRY_LIMIT) {
+                CHECK(ca && ca->has_cookie && ca->retry_count == pass &&
+                      cb && !cb->has_cookie,
+                      "failed-read dir retries its entry while sibling "
+                      "directory advances");
+            } else {
+                CHECK(ca && !ca->has_cookie && ca->retry_count == 0,
+                      "retry budget exhausted moves past the bad entry");
+            }
+            for (k = 0; k < n; k++)
+                free(m[k].path);
+            free(m);
+            free(inf);
+            m = NULL;
+            inf = NULL;
+        }
+        CHECK(ac_periodic_enumerate_manifests(specs, 2, &m, &n,
+                                              &inf) == 0,
+              "byte-cap enumeration succeeds");
+        for (f = 0; f < n; f++)
+            if (strstr(m[f].path, "/da/") != NULL)
+                m[f].io_failed = 1;
+        ac_periodic_commit_dir_cursors(m, n);
+        CHECK(ca && !ca->has_cookie,
+              "byte-capped manifest does not pin the directory cursor");
+        for (f = 0; f < n; f++)
+            free(m[f].path);
+        free(m);
+        free(inf);
+        for (f = 0; f < 3; f++) {
+            snprintf(p, sizeof(p), "%s/a%u.json", da, f);
+            unlink(p);
+            snprintf(p, sizeof(p), "%s/b%u.json", db, f);
+            unlink(p);
+        }
+        rmdir(da);
+        rmdir(db);
         rmdir(root);
     }
 
@@ -1247,7 +1355,7 @@ static void test_privsep_policy(void)
             CHECK(ac_periodic_enumerate_manifests(one, 1, &m2, &n2,
                                                   &inf2) == 0,
                   "rotated-window enumeration 1 succeeds");
-            ac_periodic_commit_dir_cursors();
+            ac_periodic_commit_dir_cursors(m2, n2);
             CHECK(ac_periodic_enumerate_manifests(one, 1, &m3, &n3,
                                                   &inf3) == 0,
                   "rotated-window enumeration 2 succeeds");
@@ -1418,6 +1526,28 @@ static void test_privsep_policy(void)
         d = ac_implicit_layer_baseline_decide(1, 0, 2, 1, 0);
         CHECK(d.warn && d.count == 1,
               "confirmed active layer proves growth amid a partial observation");
+    }
+
+    {
+        /* A declared disable key that could not be used for lookup
+         * (sanitized/field-filling/unterminated) is not the same as no
+         * key: the layer stays listed, but is unconfirmed and cannot
+         * establish or lower a baseline. */
+        struct ac_implicit_layer found[1], out[1];
+        unsigned int total = 0, unknown = 0, confirmed = 0;
+        int unproven = 0, n;
+
+        memset(found, 0, sizeof(found));
+        snprintf(found[0].name, sizeof(found[0].name),
+                 "VK_LAYER_UNKNOWN_UNUSABLE_KEY");
+        found[0].flags = AC_LAYER_DISABLE_UNPROVEN;
+        n = ac_filter_active_layers_counted(getpid(), found, 1, out, 1,
+                                            &total, &unknown, &confirmed,
+                                            &unproven);
+        CHECK(n == 1 && total == 1 && unknown == 1 && confirmed == 0 &&
+              unproven,
+              "declared-but-unusable disable key stays listed but "
+              "unconfirmed");
     }
 
     {
@@ -1953,6 +2083,48 @@ int main(int argc, char **argv)
         CHECK(!q[2].found, "a variable that isn't there is not found");
         CHECK(!q[0].truncated && !q[1].truncated,
               "values that fit are not flagged truncated");
+    }
+
+    /* --- environ: keys containing '=' match the same in both paths --- */
+    {
+        static const char env[] =
+            "SAMPLE=VALUE=tail\0SAMPLEX=1\0";
+        static const char env_prefix[] = "SAMPLEX=1\0";
+        struct ac_environ_query qi[1];
+        struct ac_environ_query ql[AC_ENVIRON_INDEX_MAX + 1];
+        unsigned int k;
+
+        /* Indexed path (<= 32 queries): a key containing '=' must match
+         * the full name and take the value after its terminating '='. */
+        memset(qi, 0, sizeof(qi));
+        qi[0].name = "SAMPLE=VALUE";
+        ac_parse_environ_buf(env, sizeof(env) - 1, qi, 1);
+        CHECK(qi[0].found && strcmp(qi[0].value, "tail") == 0,
+              "indexed lookup matches a query key containing '=' and keeps "
+              "a later '=' in the value");
+
+        /* Linear path (> 32 queries) must agree on the same input. */
+        memset(ql, 0, sizeof(ql));
+        for (k = 0; k < AC_ENVIRON_INDEX_MAX; k++)
+            ql[k].name = "FILLER";
+        ql[AC_ENVIRON_INDEX_MAX].name = "SAMPLE=VALUE";
+        ac_parse_environ_buf(env, sizeof(env) - 1, ql,
+                             AC_ENVIRON_INDEX_MAX + 1);
+        CHECK(ql[AC_ENVIRON_INDEX_MAX].found &&
+              strcmp(ql[AC_ENVIRON_INDEX_MAX].value, "tail") == 0,
+              "linear lookup matches the same '='-containing key");
+
+        memset(qi, 0, sizeof(qi));
+        qi[0].name = "SAMPLE";
+        ac_parse_environ_buf(env_prefix, sizeof(env_prefix) - 1, qi, 1);
+        CHECK(!qi[0].found,
+              "prefix query SAMPLE does not match SAMPLEX=1");
+
+        memset(qi, 0, sizeof(qi));
+        qi[0].name = "SAMPLEX";
+        ac_parse_environ_buf(env, sizeof(env) - 1, qi, 1);
+        CHECK(qi[0].found && strcmp(qi[0].value, "1") == 0,
+              "plain full-name match still works beside '='-containing keys");
     }
 
     /* --- environ: every LD_AUDIT= entry is a loader input --- */
