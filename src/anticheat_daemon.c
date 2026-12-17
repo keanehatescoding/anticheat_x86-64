@@ -3725,10 +3725,12 @@ static int ac_vk_layer_check_interval(void)
 #define AC_MAX_IMPLICIT_LAYERS 64
 
 /* Parent-side trust flags for one parsed layer.  A name whose bytes
- * were substituted by worker sanitization, or that filled its whole
- * field (and may therefore have been truncated), is display-only: it
- * must never match the known-layer allowlist, however benign its
- * visible prefix looks.  Mirrors the disable-key rule below. */
+ * were substituted by worker sanitization, or that overflowed its
+ * field (bytes discarded, so it may have been truncated), is
+ * display-only: it must never match the known-layer allowlist,
+ * however benign its visible prefix looks.  A complete name that
+ * exactly fills the field with its closing quote seen stays trusted.
+ * Mirrors the disable-key rule below. */
 #define AC_LAYER_NAME_UNTRUSTED 0x1U
 /* The layer came from a manifest read that was cut short (byte cap),
  * so its "active" classification is a prefix observation: the loader
@@ -3742,6 +3744,14 @@ static int ac_vk_layer_check_interval(void)
  * active state is unproven, so it cannot establish or overwrite a
  * baseline. */
 #define AC_LAYER_DISABLE_UNPROVEN 0x4U
+/* Set on the retained observation when its active classification is
+ * unconfirmed even though the manifest itself was read whole: the
+ * disable-key lookup could not be completed (unreadable/empty/truncated
+ * environ), so an absent key was never proven.  Kept separate from
+ * AC_LAYER_OBSERVATION_PARTIAL so the periodic report can name both
+ * kinds of unconfirmed observation without inflating the confirmed
+ * growth count. */
+#define AC_LAYER_OBSERVATION_UNCERTAIN 0x8U
 
 struct ac_implicit_layer {
     char name[AC_MANIFEST_STR_LEN];
@@ -3803,7 +3813,8 @@ static int ac_layer_counts_known(const struct ac_implicit_layer *layer)
  * mode (skip, not misread). */
 static int json_extract_string_ex(const char *json, size_t json_len,
                                    const char *key, char *out, size_t outsz,
-                                   int *saw_closing_quote)
+                                   int *saw_closing_quote,
+                                   int *overflowed)
 {
     char needle[64];
     int needle_len;
@@ -3811,6 +3822,8 @@ static int json_extract_string_ex(const char *json, size_t json_len,
 
     if (saw_closing_quote)
         *saw_closing_quote = 0;
+    if (overflowed)
+        *overflowed = 0;
     needle_len = snprintf(needle, sizeof(needle), "\"%s\"", key);
     if (needle_len <= 0 || (size_t)needle_len >= sizeof(needle))
         return 0;
@@ -3843,6 +3856,8 @@ static int json_extract_string_ex(const char *json, size_t json_len,
                 q++;
             if (oi + 1 < outsz)
                 out[oi++] = *q;
+            else if (overflowed)
+                *overflowed = 1;
             q++;
         }
         if (saw_closing_quote)
@@ -3857,7 +3872,8 @@ __attribute__((unused))
 static int json_extract_string(const char *json, size_t json_len,
                                 const char *key, char *out, size_t outsz)
 {
-    return json_extract_string_ex(json, json_len, key, out, outsz, NULL);
+    return json_extract_string_ex(json, json_len, key, out, outsz,
+                                  NULL, NULL);
 }
 
 /* Same idea as json_extract_string(), but "disable_environment"'s JSON
@@ -3949,11 +3965,13 @@ static int ac_layer_from_manifest_monolithic(const char *json,
                                              size_t json_len,
                                              struct ac_implicit_layer *layer)
 {
-    int saw_closing_quote = 0, name_closed = 0, disable_overflow = 0;
+    int saw_closing_quote = 0, name_closed = 0;
+    int name_overflow = 0, disable_overflow = 0;
 
     memset(layer, 0, sizeof(*layer));
     if (!json_extract_string_ex(json, json_len, "name", layer->name,
-                                sizeof(layer->name), &name_closed) ||
+                                sizeof(layer->name), &name_closed,
+                                &name_overflow) ||
         !json_extract_string(json, json_len, "library_path",
                              layer->library_path,
                              sizeof(layer->library_path)))
@@ -3994,17 +4012,19 @@ static int ac_layer_from_manifest_monolithic(const char *json,
         }
     }
     {
-        /* Name trust on this path: a field-filling name may have been
+        /* Name trust on this path: an overflowing name may have been
          * truncated, an invalid UTF-8 sequence means the raw bytes
          * are not the name a strict reader sees, and an unterminated
          * value (input cut inside the name) is only a prefix that a
          * full read may extend.  Any of these and the name is
          * display-only: it must not match the allowlist
          * (ac_layer_counts_known).  A complete name stays trusted
-         * even if the manifest is cut later in the file. */
+         * even if the manifest is cut later in the file, including a
+         * name that exactly fills the field with its closing quote
+         * seen and no bytes discarded. */
         size_t nl = strlen(layer->name);
         size_t k = 0;
-        int bad = (nl == sizeof(layer->name) - 1);
+        int bad = name_overflow;
 
         while (!bad && k < nl) {
             size_t n = ac_vklayer_utf8_seq_len(
@@ -4758,10 +4778,11 @@ static void ac_vklayer_worker_handle(const char *json, size_t json_len,
     out->errno_ = 0;
     out->status = 0;
 
-    int name_closed = 0;
+    int name_closed = 0, name_overflow = 0;
 
     if (json_extract_string_ex(json, json_len, "name", out->name,
-                                sizeof(out->name), &name_closed) &&
+                                sizeof(out->name), &name_closed,
+                                &name_overflow) &&
         json_extract_string(json, json_len, "library_path", out->library_path,
                              sizeof(out->library_path))) {
         {
@@ -4808,15 +4829,16 @@ static void ac_vklayer_worker_handle(const char *json, size_t json_len,
             if (out->disable_env_len && disable_changed)
                 out->reserved |= AC_VKLAYER_FLAG_DISABLE_ENV_UNTRUSTED;
             /* The name feeds the parent's allowlist comparison, so it
-             * is lookup identity too: substituted, possibly truncated
-             * (field-filling), or unterminated (input cut inside the
-             * name, leaving only a prefix) names are flagged so the
-             * parent never counts them as known layers.  A complete
-             * name stays trusted even if the manifest is cut after it. */
+             * is lookup identity too: substituted, overflowing (bytes
+             * discarded at the field cap), or unterminated (input cut
+             * inside the name, leaving only a prefix) names are
+             * flagged so the parent never counts them as known
+             * layers.  A complete name stays trusted even if the
+             * manifest is cut after it, including a name that exactly
+             * fills the field with its closing quote seen and no
+             * bytes discarded. */
             if (out->name_len &&
-                (name_changed ||
-                 out->name_len == sizeof(out->name) - 1 ||
-                 !name_closed))
+                (name_changed || name_overflow || !name_closed))
                 out->reserved |= AC_VKLAYER_FLAG_NAME_UNTRUSTED;
         }
         out->status = 1;
@@ -6355,8 +6377,12 @@ static int ac_filter_active_layers_counted(int pid,
                 disable_proven)
                 confirmed_unknown++;
         }
-        if (nactive < outcap)
-            out[nactive++] = found[i];
+        if (nactive < outcap) {
+            out[nactive] = found[i];
+            if (!disable_proven)
+                out[nactive].flags |= AC_LAYER_OBSERVATION_UNCERTAIN;
+            nactive++;
+        }
     }
     free(qs);
     free(qmap);
@@ -7579,11 +7605,12 @@ static void ac_periodic_implicit_pass(const struct ac_prot_list *pl)
         unsigned int total_active = 0, unknown = 0;
         unsigned int confirmed_unknown = 0, excess, j;
         unsigned int slot = AC_MAX_PROTS, free_slot = AC_MAX_PROTS;
-        char names[512];
-        size_t noff = 0;
+        char names[512], unconfirmed_names[512];
+        size_t noff = 0, uoff = 0;
         int n, disable_unproven = 0;
 
         names[0] = '\0';
+        unconfirmed_names[0] = '\0';
         if (pid_home[i] == -2)
             continue;   /* target identity inconclusive this pass */
         pid_complete = sys_complete &&
@@ -7622,19 +7649,29 @@ static void ac_periodic_implicit_pass(const struct ac_prot_list *pl)
             pid_complete = 0;
         for (j = 0; j < (unsigned int)n; j++) {
             const char *nm;
+            char *nbuf;
+            size_t *no;
 
             if (ac_layer_counts_known(&layers[j]))
                 continue;
             nm = layers[j].name[0] ? layers[j].name : "(unnamed)";
-            noff += (size_t)snprintf(names + noff,
-                                     noff < sizeof(names) ? sizeof(names) - noff : 0,
-                                     "%s%s", names[0] ? ", " : "", nm);
+            if (layers[j].flags & (AC_LAYER_OBSERVATION_PARTIAL |
+                                   AC_LAYER_OBSERVATION_UNCERTAIN)) {
+                nbuf = unconfirmed_names;
+                no = &uoff;
+            } else {
+                nbuf = names;
+                no = &noff;
+            }
+            *no += (size_t)snprintf(nbuf + *no,
+                                    *no < sizeof(names) ? sizeof(names) - *no : 0,
+                                    "%s%s", nbuf[0] ? ", " : "", nm);
             /* snprintf() returns the length it would have written, not
-             * the length actually written -- clamp so noff never grows
-             * past sizeof(names) (see the identical guard in the CLI
-             * scan's history). */
-            if (noff > sizeof(names))
-                noff = sizeof(names);
+             * the length actually written -- clamp so offsets never
+             * grow past sizeof(names) (see the identical guard in the
+             * CLI scan's history). */
+            if (*no > sizeof(names))
+                *no = sizeof(names);
         }
         excess = total_active > (unsigned int)n
                      ? total_active - (unsigned int)n : 0;
@@ -7668,13 +7705,27 @@ static void ac_periodic_implicit_pass(const struct ac_prot_list *pl)
                 g_implicit_layer_baseline[free_slot].in_use = 1;
                 continue;
             }
+            /* Uncertain observations (unproven disable state or a
+             * byte-capped manifest read) stay visible even though they
+             * cannot prove growth or move the baseline: report them
+             * separately so uncertainty does not silently drop the
+             * periodic signal. */
+            if (unknown > confirmed_unknown)
+                logmsg(LOG_WARNING, "pid %d (%s): %u unconfirmed implicit "
+                       "Vulkan layer observation(s) (%s) -- disable state "
+                       "or manifest read incomplete; not counted as active "
+                       "growth",
+                       pl->items[i].pid, pl->items[i].comm,
+                       unknown - confirmed_unknown,
+                       unconfirmed_names[0] ? unconfirmed_names
+                                            : "beyond the listing cap");
             if (slot == AC_MAX_PROTS)
                 continue;   /* no baseline yet and no free slot */
             if (d.warn)
                 logmsg(LOG_WARNING, "pid %d (%s): %u unrecognized implicit "
                        "Vulkan layer(s) active (%s) -- not in the known-overlay "
                        "allowlist; informational only, not a verdict on its own",
-                       pl->items[i].pid, pl->items[i].comm, unknown,
+                       pl->items[i].pid, pl->items[i].comm, confirmed_unknown,
                        names[0] ? names : "beyond the listing cap");
             g_implicit_layer_baseline[slot].count = d.count;
         }

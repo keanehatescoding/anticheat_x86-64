@@ -312,6 +312,38 @@ static void test_vklayer_worker(void)
                       "(monolithic)");
             }
 
+            /* One byte past the field cap with its closing quote seen:
+             * the first discarded byte must flip the key untrusted, so
+             * the 255/256/300 boundary is pinned independently of the
+             * extractor's own overflow flag. */
+            {
+                char over_json[600];
+                struct ac_implicit_layer mlayer;
+                int n;
+
+                n = snprintf(over_json, sizeof(over_json),
+                             "{\"name\":\"n\",\"library_path\":\"/tmp/x.so\","
+                             "\"disable_environment\":{\"");
+                memset(over_json + n, 'C', 256);
+                n += 256;
+                n += snprintf(over_json + n, sizeof(over_json) - (size_t)n,
+                              "\":\"1\"}}");
+                ac_vklayer_worker_handle(over_json, (size_t)n, 0, &out);
+                CHECK(out.status == 1 && out.disable_env_len == 255 &&
+                      out.disable_env[254] == 'C' &&
+                      (out.reserved &
+                       AC_VKLAYER_FLAG_DISABLE_ENV_UNTRUSTED) &&
+                      ac_vklayer_output_valid(&out, 0),
+                      "256-byte complete disable key flagged untrusted "
+                      "(worker)");
+                CHECK(ac_layer_from_manifest_monolithic(over_json, (size_t)n,
+                                                        &mlayer) == 1 &&
+                      mlayer.disable_env[0] == '\0' &&
+                      (mlayer.flags & AC_LAYER_DISABLE_UNPROVEN),
+                      "256-byte complete disable key marked unproven "
+                      "(monolithic)");
+            }
+
             ac_vklayer_worker_handle(empty_disable_json,
                                      sizeof(empty_disable_json) - 1,
                                      0, &out);
@@ -1823,6 +1855,8 @@ static void test_privsep_policy(void)
               unproven,
               "declared-but-unusable disable key stays listed but "
               "unconfirmed");
+        CHECK(out[0].flags & AC_LAYER_OBSERVATION_UNCERTAIN,
+              "unconfirmed retained layer carries the uncertain flag");
     }
 
     {
@@ -2020,6 +2054,62 @@ static void test_privsep_policy(void)
               !(out.reserved & AC_VKLAYER_FLAG_NAME_UNTRUSTED) &&
               ac_vklayer_output_valid(&out, 1),
               "worker keeps a complete name trusted when cut later");
+        /* Exact field fill vs overflow: a complete 255-byte known-prefix
+         * name with its closing quote stays trusted; one byte more
+         * (256 bytes, closing quote seen) discards a byte and must be
+         * flagged untrusted in both paths. */
+        {
+            static const char prefix[] = "VK_LAYER_MANGOHUD_";
+            char exact_name_json[600], over_name_json[600];
+            int n;
+
+            n = snprintf(exact_name_json, sizeof(exact_name_json),
+                         "{\"name\":\"");
+            memcpy(exact_name_json + n, prefix, sizeof(prefix) - 1);
+            n += (int)sizeof(prefix) - 1;
+            memset(exact_name_json + n, 'N',
+                   255 - ((int)sizeof(prefix) - 1));
+            n += 255 - ((int)sizeof(prefix) - 1);
+            n += snprintf(exact_name_json + n,
+                          sizeof(exact_name_json) - (size_t)n,
+                          "\",\"library_path\":\"/tmp/x.so\"}");
+            memset(&layer, 0, sizeof(layer));
+            CHECK(ac_layer_from_manifest_monolithic(
+                      exact_name_json, (size_t)n, &layer) == 1 &&
+                  strlen(layer.name) == 255 &&
+                  !(layer.flags & AC_LAYER_NAME_UNTRUSTED) &&
+                  ac_layer_counts_known(&layer),
+                  "monolithic exactly 255-byte complete name stays trusted");
+            memset(&out, 0, sizeof(out));
+            ac_vklayer_worker_handle(exact_name_json, (size_t)n, 0, &out);
+            CHECK(out.status == 1 && out.name_len == 255 &&
+                  !(out.reserved & AC_VKLAYER_FLAG_NAME_UNTRUSTED) &&
+                  ac_vklayer_output_valid(&out, 0),
+                  "worker exactly 255-byte complete name stays trusted");
+
+            n = snprintf(over_name_json, sizeof(over_name_json),
+                         "{\"name\":\"");
+            memcpy(over_name_json + n, prefix, sizeof(prefix) - 1);
+            n += (int)sizeof(prefix) - 1;
+            memset(over_name_json + n, 'N',
+                   256 - ((int)sizeof(prefix) - 1));
+            n += 256 - ((int)sizeof(prefix) - 1);
+            n += snprintf(over_name_json + n,
+                          sizeof(over_name_json) - (size_t)n,
+                          "\",\"library_path\":\"/tmp/x.so\"}");
+            memset(&layer, 0, sizeof(layer));
+            CHECK(ac_layer_from_manifest_monolithic(
+                      over_name_json, (size_t)n, &layer) == 1 &&
+                  (layer.flags & AC_LAYER_NAME_UNTRUSTED) &&
+                  !ac_layer_counts_known(&layer),
+                  "monolithic 256-byte overflowing name counts as unknown");
+            memset(&out, 0, sizeof(out));
+            ac_vklayer_worker_handle(over_name_json, (size_t)n, 0, &out);
+            CHECK(out.status == 1 && out.name_len == 255 &&
+                  (out.reserved & AC_VKLAYER_FLAG_NAME_UNTRUSTED) &&
+                  ac_vklayer_output_valid(&out, 0),
+                  "worker 256-byte overflowing name flagged untrusted");
+        }
     }
 }
 
