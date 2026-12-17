@@ -248,19 +248,84 @@ static void test_vklayer_worker(void)
                           &mlayer) == 1 &&
                       mlayer.disable_env[0] == '\0' &&
                       (mlayer.flags & AC_LAYER_DISABLE_UNPROVEN),
-                      "field-filling disable key discarded and marked "
+                      "overflowing disable key discarded and marked "
                       "unproven (monolithic)");
+            }
+
+            /* EOF immediately after the opening quote: a declared but
+             * unusable key with an empty prefix.  The worker must flag
+             * it (so it is not mistaken for "no key") and the parent
+             * must accept that flag; the monolithic path discards it
+             * and marks the observation unproven. */
+            {
+                static const char unclosed_empty_json[] =
+                    "{\"name\":\"VK_LAYER_e\",\"library_path\":\"/tmp/x.so\","
+                    "\"disable_environment\":{\"";
+                struct ac_implicit_layer mlayer;
+
+                ac_vklayer_worker_handle(unclosed_empty_json,
+                                         sizeof(unclosed_empty_json) - 1,
+                                         1, &out);
+                CHECK(out.status == 1 && out.disable_environment == 1 &&
+                      !out.disable_env_len &&
+                      (out.reserved &
+                       AC_VKLAYER_FLAG_DISABLE_ENV_UNTRUSTED) &&
+                      ac_vklayer_output_valid(&out, 1),
+                      "empty unclosed disable key flagged untrusted (worker)");
+                CHECK(ac_layer_from_manifest_monolithic(
+                          unclosed_empty_json,
+                          sizeof(unclosed_empty_json) - 1, &mlayer) == 1 &&
+                      mlayer.disable_env[0] == '\0' &&
+                      (mlayer.flags & AC_LAYER_DISABLE_UNPROVEN),
+                      "empty unclosed disable key marked unproven "
+                      "(monolithic)");
+            }
+
+            /* A complete key that exactly fills the field (255 bytes,
+             * closing quote seen, no discarded bytes) is not truncated
+             * and must stay trusted in both paths -- unlike the
+             * overflowing key above. */
+            {
+                char exact_json[600];
+                struct ac_implicit_layer mlayer;
+                int n;
+
+                n = snprintf(exact_json, sizeof(exact_json),
+                             "{\"name\":\"n\",\"library_path\":\"/tmp/x.so\","
+                             "\"disable_environment\":{\"");
+                memset(exact_json + n, 'B', 255);
+                n += 255;
+                n += snprintf(exact_json + n, sizeof(exact_json) - (size_t)n,
+                              "\":\"1\"}}");
+                ac_vklayer_worker_handle(exact_json, (size_t)n, 0, &out);
+                CHECK(out.status == 1 && out.disable_env_len == 255 &&
+                      out.disable_env[254] == 'B' && !out.reserved &&
+                      ac_vklayer_output_valid(&out, 0),
+                      "exactly 255-byte complete disable key stays trusted "
+                      "(worker)");
+                CHECK(ac_layer_from_manifest_monolithic(exact_json,
+                                                        (size_t)n,
+                                                        &mlayer) == 1 &&
+                      strlen(mlayer.disable_env) == 255 &&
+                      !(mlayer.flags & AC_LAYER_DISABLE_UNPROVEN),
+                      "exactly 255-byte complete disable key stays trusted "
+                      "(monolithic)");
             }
 
             ac_vklayer_worker_handle(empty_disable_json,
                                      sizeof(empty_disable_json) - 1,
                                      0, &out);
-            CHECK(out.status == 1 && !out.disable_env_len && !out.reserved &&
+            CHECK(out.status == 1 && out.disable_environment == 1 &&
+                  !out.disable_env_len && !out.reserved &&
                   ac_vklayer_output_valid(&out, 0),
-                  "empty disable key carries no untrusted flag");
+                  "complete empty disable key carries no untrusted flag");
+            /* An unclosed declaration can legitimately produce an empty
+             * key carrying the untrusted flag, so the flag is valid
+             * whenever disable_environment is declared; only a reply
+             * with no declared key at all is malformed (checked below). */
             out.reserved = AC_VKLAYER_FLAG_DISABLE_ENV_UNTRUSTED;
-            CHECK(!ac_vklayer_output_valid(&out, 0),
-                  "untrusted flag with an empty disable key rejected");
+            CHECK(ac_vklayer_output_valid(&out, 0),
+                  "untrusted flag with a declared empty key accepted");
 
             /* Cut mid-key by the 64 KiB read limit: short ASCII
              * prefix, no closing quote, far below the field cap --
@@ -491,6 +556,66 @@ static void test_close_range_enosys_fallback(void)
         CHECK(reaped == pid && WIFEXITED(status) &&
               WEXITSTATUS(status) == 0,
               "ENOSYS fallback closes fds above the soft RLIMIT_NOFILE");
+    }
+}
+
+/* ac_privsep_state_publish(): a soft RLIMIT_FSIZE below the state
+ * record size makes write() fail with EFBIG and raises SIGXFSZ, whose
+ * default action kills the process.  The advisory state write must
+ * absorb only the signal it generated, restore the previous mask, and
+ * report failure so the caller retries later -- without terminating the
+ * daemon.  Runs in a forked child because a regression kills it. */
+static void test_privsep_state_publish_xfsz(void)
+{
+    pid_t pid = fork();
+    int status = 0;
+
+    if (pid == 0) {
+        struct rlimit rl;
+        struct sigaction act;
+        char dir[] = "/tmp/ac_xfsz_state_XXXXXX";
+        char path[256], tmp_path[320];
+        sigset_t mask;
+
+        memset(&act, 0, sizeof(act));
+        act.sa_handler = SIG_DFL;
+        if (sigaction(SIGXFSZ, &act, NULL) < 0)
+            _exit(2);
+        if (mkdtemp(dir) == NULL)
+            _exit(2);
+        snprintf(path, sizeof(path), "%s/privsep.state", dir);
+        snprintf(tmp_path, sizeof(tmp_path), "%s.tmp%ld", path,
+                 (long)getpid());
+        g_privsep_state_path = path;
+        if (getrlimit(RLIMIT_FSIZE, &rl) < 0)
+            _exit(3);
+        rl.rlim_cur = 8;
+        if (setrlimit(RLIMIT_FSIZE, &rl) < 0)
+            _exit(3);
+        errno = 0;
+        if (ac_privsep_state_publish("split", 1, 0, getpid()) != -1 ||
+            errno != EFBIG)
+            _exit(4);
+        if (access(path, F_OK) == 0 || access(tmp_path, F_OK) == 0)
+            _exit(5);   /* failed publish must install/leave nothing */
+        if (sigprocmask(SIG_SETMASK, NULL, &mask) < 0)
+            _exit(6);
+        if (sigismember(&mask, SIGXFSZ))
+            _exit(6);   /* previous mask not restored */
+        rmdir(dir);
+        _exit(0);
+    }
+    CHECK(pid > 0, "fork SIGXFSZ state publish test child");
+    if (pid <= 0)
+        return;
+    {
+        pid_t reaped;
+
+        while ((reaped = waitpid(pid, &status, 0)) < 0 && errno == EINTR)
+            ;
+        CHECK(reaped == pid && WIFEXITED(status) &&
+              WEXITSTATUS(status) == 0,
+              "state publish EFBIG survives SIGXFSZ and restores the mask");
     }
 }
 
@@ -874,6 +999,50 @@ static void test_privsep_policy(void)
         unlink(state_path);
         rmdir(state_dir);
         g_privsep_state_path = AC_PRIVSEP_STATE_PATH;
+    }
+
+    {
+        /* A Unix socket named *.json makes open(2) fail with ENXIO before
+         * ac_open_regular()'s S_ISREG gate.  The periodic reader must
+         * treat a verified non-regular entry as a skip (0), not a read
+         * failure (-1) that would pin the directory's coverage as
+         * incomplete; a regular manifest still reads normally. */
+        char tdir[] = "/tmp/ac_sock_skip_XXXXXX";
+        char sock_path[96], reg_path[96];
+        char *mbuf = malloc(AC_MANIFEST_MAX_BYTES + 1);
+        size_t mlen = 0;
+        int mtrunc = 0;
+        struct sockaddr_un sa;
+        int sfd;
+
+        CHECK(mbuf != NULL, "manifest buffer allocated");
+        CHECK(mkdtemp(tdir) != NULL, "socket fixture dir created");
+        snprintf(sock_path, sizeof(sock_path), "%s/s.json", tdir);
+        snprintf(reg_path, sizeof(reg_path), "%s/r.json", tdir);
+        memset(&sa, 0, sizeof(sa));
+        sa.sun_family = AF_UNIX;
+        snprintf(sa.sun_path, sizeof(sa.sun_path), "%s", sock_path);
+        sfd = socket(AF_UNIX, SOCK_STREAM, 0);
+        CHECK(sfd >= 0 && bind(sfd, (struct sockaddr *)&sa, sizeof(sa)) == 0,
+              "unix socket fixture bound");
+        CHECK(ac_periodic_read_manifest(sock_path, mbuf, &mlen, &mtrunc) == 0,
+              "unix socket manifest is a skip, not a read failure");
+        {
+            FILE *fp = fopen(reg_path, "w");
+
+            CHECK(fp != NULL, "regular manifest fixture created");
+            if (fp) {
+                fputs("{}", fp);
+                fclose(fp);
+            }
+        }
+        CHECK(ac_periodic_read_manifest(reg_path, mbuf, &mlen, &mtrunc) == 1,
+              "regular manifest still reads");
+        close(sfd);
+        unlink(sock_path);
+        unlink(reg_path);
+        rmdir(tdir);
+        free(mbuf);
     }
 
     {
@@ -1886,6 +2055,7 @@ int main(int argc, char **argv)
     test_vklayer_worker();
     test_move_fd_above_2();
     test_close_range_enosys_fallback();
+    test_privsep_state_publish_xfsz();
     test_vklayer_seccomp();
     test_privsep_mode();
     test_vklayer_reap_slots();

@@ -3736,10 +3736,11 @@ static int ac_vk_layer_check_interval(void)
  * an observation, but do not count it as proof of baseline growth. */
 #define AC_LAYER_OBSERVATION_PARTIAL 0x2U
 /* The manifest declares a disable_environment key, but its name could
- * not be trusted for a lookup (sanitized/substituted, field-filling or
- * unterminated, hence discarded by either parse path).  The layer must
- * stay listed, but an absent key was never proven: its active state is
- * unproven, so it cannot establish or overwrite a baseline. */
+ * not be trusted for a lookup (sanitized/substituted, overflowed the
+ * field cap, or unterminated, hence discarded by either parse path).
+ * The layer must stay listed, but an absent key was never proven: its
+ * active state is unproven, so it cannot establish or overwrite a
+ * baseline. */
 #define AC_LAYER_DISABLE_UNPROVEN 0x4U
 
 struct ac_implicit_layer {
@@ -3868,13 +3869,19 @@ static int json_extract_string(const char *json, size_t json_len,
  * closing quote was seen before the input ended.  That distinction
  * matters when the manifest read was capped at AC_MANIFEST_MAX_BYTES
  * mid-key: the extractor then returns a short ASCII prefix that is
- * neither sanitized nor field-filling, so the caller's other
+ * neither sanitized nor overflowed, so the caller's other
  * untrusted-key checks do not fire -- but the real loader reads the
  * whole file and sees a different, full key, so the prefix must never
- * be used for an environment lookup. */
+ * be used for an environment lookup.
+ *
+ * When overflowed is non-NULL it is set to 1 if any key byte did not
+ * fit in out (beyond outsz-1 bytes).  A complete key that exactly
+ * fills the buffer with its closing quote seen is therefore not
+ * truncated, while any longer key is distinguishable from it. */
 static int json_extract_disable_env_ex(const char *json, size_t json_len,
                                        char *out, size_t outsz,
-                                       int *saw_closing_quote)
+                                       int *saw_closing_quote,
+                                       int *overflowed)
 {
     static const char needle[] = "\"disable_environment\"";
     const char *hit, *end = json + json_len;
@@ -3883,6 +3890,8 @@ static int json_extract_disable_env_ex(const char *json, size_t json_len,
 
     if (saw_closing_quote)
         *saw_closing_quote = 0;
+    if (overflowed)
+        *overflowed = 0;
     hit = memmem(json, json_len, needle, sizeof(needle) - 1);
     if (!hit)
         return 0;
@@ -3908,6 +3917,8 @@ static int json_extract_disable_env_ex(const char *json, size_t json_len,
             q++;
         if (oi + 1 < outsz)
             out[oi++] = *q;
+        else if (overflowed)
+            *overflowed = 1;
         q++;
     }
     if (saw_closing_quote)
@@ -3920,7 +3931,8 @@ __attribute__((unused))
 static int json_extract_disable_env(const char *json, size_t json_len,
                                      char *out, size_t outsz)
 {
-    return json_extract_disable_env_ex(json, json_len, out, outsz, NULL);
+    return json_extract_disable_env_ex(json, json_len, out, outsz,
+                                       NULL, NULL);
 }
 
 static size_t ac_vklayer_utf8_seq_len(const unsigned char *s);
@@ -3937,7 +3949,7 @@ static int ac_layer_from_manifest_monolithic(const char *json,
                                              size_t json_len,
                                              struct ac_implicit_layer *layer)
 {
-    int saw_closing_quote = 0, name_closed = 0;
+    int saw_closing_quote = 0, name_closed = 0, disable_overflow = 0;
 
     memset(layer, 0, sizeof(*layer));
     if (!json_extract_string_ex(json, json_len, "name", layer->name,
@@ -3948,7 +3960,7 @@ static int ac_layer_from_manifest_monolithic(const char *json,
         return 0;
     if (json_extract_disable_env_ex(json, json_len, layer->disable_env,
                                     sizeof(layer->disable_env),
-                                    &saw_closing_quote) &&
+                                    &saw_closing_quote, &disable_overflow) &&
         !saw_closing_quote) {
         layer->disable_env[0] = '\0';   /* unterminated: never look up */
         /* A key was declared but its name is not usable: remember
@@ -3957,12 +3969,14 @@ static int ac_layer_from_manifest_monolithic(const char *json,
     }
     if (layer->disable_env[0]) {
         /* Same never-suppress rule as the split path, applied to the
-         * raw bytes here: a field-filling key may be truncated and
+         * raw bytes here: an overflowing key may be truncated and
          * an invalid-UTF-8 key is not the loader's real variable
-         * name, so neither may hide this layer. */
+         * name, so neither may hide this layer.  A complete key that
+         * exactly fills the field (closing quote seen, no bytes
+         * discarded) stays trusted. */
         size_t dl = strlen(layer->disable_env);
         size_t k = 0;
-        int bad = (dl == sizeof(layer->disable_env) - 1);
+        int bad = disable_overflow;
 
         while (!bad && k < dl) {
             size_t n = ac_vklayer_utf8_seq_len(
@@ -4375,20 +4389,53 @@ static int ac_privsep_state_publish(const char *mode_name,
                            mode_name, consecutive_failures,
                            fallback_active, (long)pid);
         ssize_t written = 0;
+        sigset_t xfsz_set, old_set, pending_set;
+        int had_pending = 0, write_errno = 0;
 
+        /* A soft RLIMIT_FSIZE below the record size makes write() fail
+         * with EFBIG and raises SIGXFSZ, whose default action would
+         * terminate the daemon (the state record is advisory; startup
+         * must continue monitoring).  Block only this signal around
+         * this write, consume the pending signal generated here, and
+         * restore the previous mask -- never change the process-wide
+         * disposition for unrelated writes. */
+        sigemptyset(&xfsz_set);
+        sigaddset(&xfsz_set, SIGXFSZ);
+        if (sigprocmask(SIG_BLOCK, &xfsz_set, &old_set) < 0) {
+            saved = errno;
+            close(fd);
+            unlink(tmp_path);
+            errno = saved;
+            return -1;
+        }
+        if (sigpending(&pending_set) == 0)
+            had_pending = sigismember(&pending_set, SIGXFSZ) ? 1 : -1;
         while (len > 0 && written < len) {
             ssize_t n = write(fd, buf + written, (size_t)(len - written));
 
             if (n < 0) {
                 if (errno == EINTR)
                     continue;
-                saved = errno;
-                close(fd);
-                unlink(tmp_path);
-                errno = saved;
-                return -1;
+                write_errno = errno;
+                break;
             }
             written += n;
+        }
+        if (sigpending(&pending_set) == 0 &&
+            sigismember(&pending_set, SIGXFSZ) && had_pending != 1) {
+            struct timespec zero = { 0, 0 };
+
+            while (sigtimedwait(&xfsz_set, NULL, &zero) < 0 &&
+                   errno == EINTR)
+                ;
+        }
+        if (sigprocmask(SIG_SETMASK, &old_set, NULL) < 0 && !write_errno)
+            write_errno = errno;
+        if (write_errno) {
+            close(fd);
+            unlink(tmp_path);
+            errno = write_errno;
+            return -1;
         }
         if (close(fd) < 0) {
             saved = errno;
@@ -4718,20 +4765,22 @@ static void ac_vklayer_worker_handle(const char *json, size_t json_len,
         json_extract_string(json, json_len, "library_path", out->library_path,
                              sizeof(out->library_path))) {
         {
-            int saw_closing_quote = 0;
+            int saw_closing_quote = 0, disable_overflow = 0;
 
             out->disable_environment =
                 json_extract_disable_env_ex(json, json_len, out->disable_env,
                                             sizeof(out->disable_env),
-                                            &saw_closing_quote) ? 1U : 0U;
-            /* Unterminated key (input capped mid-key): the prefix is
-             * valid ASCII and far from the field cap, so only the
-             * missing closing quote reveals it is not the loader's
-             * real key.  Flag it like the sanitized/truncated cases
-             * below (non-empty keys only: an empty prefix needs no
-             * flag, the parent looks up nothing for it anyway). */
-            if (out->disable_environment && !saw_closing_quote &&
-                out->disable_env[0] != '\0')
+                                            &saw_closing_quote,
+                                            &disable_overflow) ? 1U : 0U;
+            /* Declared key is unusable for lookup if its closing quote
+             * was never seen (input capped mid-key, including EOF right
+             * after the opening quote leaves an empty prefix), or key
+             * bytes were discarded at the field cap.  Flag it so the
+             * parent keeps "declared but unproven" distinct from "no
+             * key" for baseline decisions -- an empty unclosed key must
+             * not look like an absent one. */
+            if (out->disable_environment &&
+                (!saw_closing_quote || disable_overflow))
                 out->reserved |= AC_VKLAYER_FLAG_DISABLE_ENV_UNTRUSTED;
         }
         {
@@ -4750,15 +4799,13 @@ static void ac_vklayer_worker_handle(const char *json, size_t json_len,
                                           &disable_changed);
             /* The disable key feeds the parent's environment lookup, so
              * it is lookup identity, not just display: if sanitization
-             * substituted a byte, or the key filled the whole field
-             * (cap-1: it may have been truncated -- an exactly-cap-1
-             * key is conservatively treated the same), flag it so the
-             * parent discards it instead of looking up the sanitized
-             * or truncated bytes.  Display fields above keep the '?'
-             * substitution without any such consequence. */
-            if (out->disable_env_len &&
-                (disable_changed ||
-                 out->disable_env_len == sizeof(out->disable_env) - 1))
+             * substituted a byte, flag it so the parent discards it
+             * instead of looking up the sanitized bytes.  Truncation
+             * was already detected at extraction (overflowed field),
+             * so a complete key that exactly fills the field is
+             * trusted; display fields above keep the '?' substitution
+             * without any such consequence. */
+            if (out->disable_env_len && disable_changed)
                 out->reserved |= AC_VKLAYER_FLAG_DISABLE_ENV_UNTRUSTED;
             /* The name feeds the parent's allowlist comparison, so it
              * is lookup identity too: substituted, possibly truncated
@@ -5459,13 +5506,15 @@ static int ac_vklayer_output_valid(const struct ac_vklayer_wire_out *r,
          * the legacy scan listed such a layer (as "(unnamed)"), so the
          * parent must accept a zero length here -- only errno_ rejects
          * a match.  Length/terminator/UTF-8 checks already ran above.
-         * The untrusted-disable-key flag is only meaningful on a match
-         * with a non-empty key: flag set with an empty key is a
-         * malformed reply, caught here rather than silently trusted. */
+         * The untrusted-disable-key flag means the manifest declared
+         * disable_environment but its key was unusable; that includes
+         * an unclosed declaration with an empty key, so the flag is
+         * valid whenever disable_environment is set (and malformed
+         * when no key was declared at all). */
         if (r->errno_ != 0)
             return 0;
         if ((r->reserved & AC_VKLAYER_FLAG_DISABLE_ENV_UNTRUSTED) &&
-            !r->disable_env_len)
+            !r->disable_environment)
             return 0;
         if ((r->reserved & AC_VKLAYER_FLAG_NAME_UNTRUSTED) &&
             !r->name_len)
@@ -6290,11 +6339,12 @@ static int ac_filter_active_layers_counted(int pid,
         } else if (found[i].flags & AC_LAYER_DISABLE_UNPROVEN) {
             /* The manifest declared a disable_environment key whose
              * name could not be trusted for lookup (sanitized,
-             * field-filling, or unterminated): its bytes were discarded
-             * so the layer stays listed, but the disable state was never
-             * checked.  Keep that distinct from a manifest with no key
-             * at all: this observation cannot establish or lower a
-             * baseline, and cannot prove growth on its own. */
+             * overflowing the field cap, or unterminated): its bytes
+             * were discarded so the layer stays listed, but the disable
+             * state was never checked.  Keep that distinct from a
+             * manifest with no key at all: this observation cannot
+             * establish or lower a baseline, and cannot prove growth on
+             * its own. */
             disable_proven = 0;
             disable_unproven = 1;
         }
@@ -6991,7 +7041,8 @@ fail:
  * (ac_open_regular follow + regular-file gate, same 64 KiB read cap
  * and one-byte-past truncation probe).  Returns 1 when usable
  * content was read, 0 to skip this manifest (vanished, not a regular
- * file, or empty: nothing to observe), or -1 when reading failed for
+ * file (including a Unix socket, which open(2) rejects with ENXIO),
+ * or empty: nothing to observe), or -1 when reading failed for
  * a reason that means the manifest was NOT observed (I/O error, fd or
  * memory exhaustion, permission): the caller must not count it as
  * examined. */
@@ -7004,9 +7055,28 @@ static int ac_periodic_read_manifest(const char *path, char *buf,
 
     *truncated_out = 0;
     if (fd < 0) {
-        if (errno == ENOENT || errno == ENOTDIR || errno == ELOOP ||
-            errno == EINVAL)
+        int open_errno = errno;
+
+        if (open_errno == ENOENT || open_errno == ENOTDIR ||
+            open_errno == ELOOP || open_errno == EINVAL)
             return 0;
+        if (open_errno == ENXIO) {
+            /* open(2) on a Unix-domain socket (or a device node with no
+             * backing device) fails with ENXIO before ac_open_regular()
+             * reaches its fstat()/S_ISREG gate, so it never gets the
+             * EINVAL "not a regular file" skip.  Confirm the entry really
+             * is non-regular (stat follows symlinks, like the open did)
+             * and skip it; a regular file that fails with ENXIO is a
+             * genuine open error and must still leave coverage
+             * incomplete. */
+            struct stat st;
+
+            if (stat(path, &st) == 0)
+                return S_ISREG(st.st_mode) ? -1 : 0;
+            if (errno == ENOENT || errno == ENOTDIR || errno == ELOOP)
+                return 0;
+        }
+        errno = open_errno;
         return -1;
     }
     /* Accumulate until true EOF or the byte cap: a positive short read
