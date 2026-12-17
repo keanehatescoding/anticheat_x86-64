@@ -1939,7 +1939,7 @@ static void test_privsep_policy(void)
         char *const empty_envp[] = { NULL };
         pid_t child;
         int ready = 0, tries;
-        struct ac_implicit_layer found[1], out[1];
+        struct ac_implicit_layer found[2], out[2];
         unsigned int total = 0, unknown = 0, confirmed = 0;
         int unproven = 0, n;
 
@@ -1995,6 +1995,35 @@ static void test_privsep_policy(void)
 
                 CHECK(!d.establish && !d.warn,
                       "unconfirmed observation cannot establish a baseline");
+            }
+
+            /* Uncertainty confined to an allowlisted layer cannot change
+             * the unknown count, so it must not block baseline
+             * establishment for a confirmed unknown sibling. */
+            memset(found, 0, sizeof(found));
+            snprintf(found[0].name, sizeof(found[0].name),
+                     "VK_LAYER_MANGOHUD_overlay");
+            snprintf(found[0].disable_env, sizeof(found[0].disable_env),
+                     "DISABLE_ABSENT_KEY");
+            snprintf(found[1].name, sizeof(found[1].name),
+                     "VK_LAYER_UNKNOWN_CONFIRMED");
+            total = unknown = confirmed = 0;
+            unproven = 0;
+            n = ac_filter_active_layers_counted(child, found, 2, out, 2,
+                                                &total, &unknown, &confirmed,
+                                                &unproven);
+            CHECK(n == 2 && total == 2 && unknown == 1 &&
+                  confirmed == 1 && !unproven,
+                  "known-layer uncertainty does not mark the unknown count "
+                  "unproven");
+            {
+                struct ac_layer_baseline_decision d =
+                    ac_implicit_layer_baseline_decide(0, 0, unknown,
+                                                      confirmed, 1);
+
+                CHECK(d.establish && !d.warn && d.count == 1,
+                      "known-layer uncertainty does not block baseline "
+                      "establishment");
             }
         }
         if (child > 0) {
@@ -2807,6 +2836,65 @@ int main(int argc, char **argv)
         }
         for (k = 0; k < 3; k++)
             free(pad[k]);
+    }
+
+    {
+        /* Wrapped-scan dedup: a resumed directory traversal that revisits
+         * an entry already stored in the same pass must not count or
+         * store it twice. */
+        struct ac_periodic_stored_manifest stored[2];
+        char pa[] = "/etc/vulkan/implicit_layer.d/a.json";
+        char pb[] = "/etc/vulkan/implicit_layer.d/b.json";
+
+        memset(stored, 0, sizeof(stored));
+        stored[0].path = pa;
+        stored[1].path = pb;
+        CHECK(ac_periodic_scan_seen(stored, 2,
+                                    "/etc/vulkan/implicit_layer.d",
+                                    "a.json") == 1,
+              "scan dedup finds an already-stored manifest name");
+        CHECK(ac_periodic_scan_seen(stored, 2,
+                                    "/etc/vulkan/implicit_layer.d",
+                                    "b.json") == 1,
+              "scan dedup finds a later stored manifest name");
+        CHECK(ac_periodic_scan_seen(stored, 2,
+                                    "/etc/vulkan/implicit_layer.d",
+                                    "c.json") == 0,
+              "scan dedup admits an unseen manifest name");
+        CHECK(ac_periodic_scan_seen(stored, 0,
+                                    "/etc/vulkan/implicit_layer.d",
+                                    "a.json") == 0,
+              "scan dedup on an empty list admits every name");
+        CHECK(ac_periodic_scan_seen(stored, 2, "/etc/vulkan", "a.json") == 0,
+              "scan dedup matches the full directory path, not a prefix");
+    }
+
+    {
+        /* Log display escaping: control bytes in attacker-controlled
+         * manifest names never reach the line-oriented log raw, while
+         * ordinary name bytes are unchanged. */
+        char buf[64];
+        size_t off = 0;
+        char small[8];
+        size_t soff = 0;
+
+        buf[0] = '\0';
+        ac_periodic_append_layer_name(buf, sizeof(buf), &off,
+                                      "evil\nname\x01\x7f");
+        CHECK(strchr(buf, '\n') == NULL && strchr(buf, '\x01') == NULL &&
+              strchr(buf, '\x7f') == NULL &&
+              strcmp(buf, "evil?name??") == 0,
+              "display escaping replaces control bytes with '?'");
+        ac_periodic_append_layer_name(buf, sizeof(buf), &off, "utf8-\xc3\xa9");
+        CHECK(strcmp(buf, "evil?name??, utf8-\xc3\xa9") == 0,
+              "display escaping keeps the comma separator and UTF-8 bytes");
+        memset(small, 'X', sizeof(small));
+        small[0] = '\0';
+        ac_periodic_append_layer_name(small, sizeof(small), &soff,
+                                      "abcdefghij");
+        CHECK(strlen(small) == sizeof(small) - 1 &&
+              small[sizeof(small) - 1] == '\0',
+              "display escaping stays NUL-terminated at the buffer cap");
     }
 
     if (failures) {

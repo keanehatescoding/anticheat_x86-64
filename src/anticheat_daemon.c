@@ -6261,11 +6261,13 @@ static enum ac_layer_verdict ac_layer_env_verdict(int rc, int err, int found)
  * active unknown layers that came from a complete manifest read (not
  * cut at the byte cap), so a partial prefix match cannot prove
  * baseline growth.  *disable_unproven_out (when non-NULL) is set when
- * at least one active layer had to be kept because its disable state
- * could not be proven (environ unreadable/empty/truncated): the layer
- * is still listed, but the observation is not complete enough to
- * establish or lower a baseline.  Returns the number stored, or -1
- * inconclusive. */
+ * at least one active UNKNOWN layer had to be kept because its disable
+ * state could not be proven (environ unreadable/empty/truncated): the
+ * layer is still listed, and the unknown count is uncertain, so the
+ * observation cannot establish or lower a baseline.  An allowlisted
+ * layer's unproven disable state does not set it, because that
+ * uncertainty cannot change the unknown count.  Returns the number
+ * stored, or -1 inconclusive. */
 static int ac_filter_active_layers_counted(int pid,
                                            const struct ac_implicit_layer *found,
                                            unsigned int nfound,
@@ -6352,10 +6354,8 @@ static int ac_filter_active_layers_counted(int pid,
                  * an EMSGSIZE prefix or an unreadable/empty environ
                  * leaves the disable state unprovable (the layer is
                  * still listed, but cannot prove growth on its own). */
-                if (rc != 0) {
+                if (rc != 0)
                     disable_proven = 0;
-                    disable_unproven = 1;
-                }
                 break;
             }
         } else if (found[i].flags & AC_LAYER_DISABLE_UNPROVEN) {
@@ -6364,11 +6364,10 @@ static int ac_filter_active_layers_counted(int pid,
              * overflowing the field cap, or unterminated): its bytes
              * were discarded so the layer stays listed, but the disable
              * state was never checked.  Keep that distinct from a
-             * manifest with no key at all: this observation cannot
-             * establish or lower a baseline, and cannot prove growth on
-             * its own. */
+             * manifest with no key at all: an unknown layer in this
+             * state cannot establish or lower a baseline, and cannot
+             * prove growth on its own. */
             disable_proven = 0;
-            disable_unproven = 1;
         }
         total++;
         if (!ac_layer_counts_known(&found[i])) {
@@ -6376,6 +6375,13 @@ static int ac_filter_active_layers_counted(int pid,
             if (!(found[i].flags & AC_LAYER_OBSERVATION_PARTIAL) &&
                 disable_proven)
                 confirmed_unknown++;
+            else if (!disable_proven)
+                /* Uncertainty matters to the baseline gate only where
+                 * it can change the unknown count: an allowlisted
+                 * layer's disable state never affects that count, so
+                 * its uncertainty must not block establishing a
+                 * baseline for the target. */
+                disable_unproven = 1;
         }
         if (nactive < outcap) {
             out[nactive] = found[i];
@@ -6794,6 +6800,29 @@ static void ac_periodic_discard_dir_cursors(void)
         g_periodic_dir_cursors[i].pending = 0;
 }
 
+/* Whether this pass already stored a manifest with this name for this
+ * directory.  A resumed scan whose saved cookie was invalidated (an
+ * entry before the saved position disappeared) wraps through the
+ * directory and can revisit an entry stored on the first leg; without
+ * this check the same path would be merged twice, double-counting its
+ * layers and potentially faking baseline growth. */
+static int ac_periodic_scan_seen(
+    const struct ac_periodic_stored_manifest *stored, unsigned int count,
+    const char *dir, const char *name)
+{
+    size_t dirlen = strlen(dir);
+    unsigned int k;
+
+    for (k = 0; k < count; k++) {
+        const char *p = stored[k].path;
+
+        if (strncmp(p, dir, dirlen) == 0 && p[dirlen] == '/' &&
+            strcmp(p + dirlen + 1, name) == 0)
+            return 1;
+    }
+    return 0;
+}
+
 /* Enumerate .json manifests across all directories, visiting at most
  * AC_PERIODIC_ENUM_BUDGET readdir entries per directory this pass,
  * counting every .json entry seen (the flood signal; a lower bound
@@ -6918,7 +6947,9 @@ static int ac_periodic_enumerate_manifests(
             have_last_visited = 1;
             namelen = strlen(de->d_name);
             if (namelen >= 5 &&
-                strcmp(de->d_name + namelen - 5, ".json") == 0) {
+                strcmp(de->d_name + namelen - 5, ".json") == 0 &&
+                !ac_periodic_scan_seen(stored[i], stored_counts[i],
+                                       specs[i].dir, de->d_name)) {
                 infos[i].total_json++;
                 if (stored_counts[i] < AC_PERIODIC_PER_DIR_STORE) {
                     char path[PATH_MAX];
@@ -7364,6 +7395,35 @@ static void ac_periodic_clear_read_marks(struct ac_periodic_manifest *m,
     }
 }
 
+/* Append one layer name to a comma-separated display list for a log
+ * line, replacing C0 control bytes (including newlines) and DEL with
+ * '?' so attacker-controlled manifest names cannot break the
+ * line-oriented log framing.  Display only: parser identity and the
+ * trust flags are untouched, and ordinary name bytes are preserved. */
+static void ac_periodic_append_layer_name(char *buf, size_t bufsz,
+                                          size_t *off, const char *name)
+{
+    size_t o = *off;
+    const char *p;
+
+    if (o < bufsz && buf[0] != '\0') {
+        if (o + 1 < bufsz)
+            buf[o++] = ',';
+        if (o + 1 < bufsz)
+            buf[o++] = ' ';
+    }
+    for (p = name; *p; p++) {
+        unsigned char c = (unsigned char)*p;
+
+        if (c < 0x20 || c == 0x7f)
+            c = '?';
+        if (o + 1 < bufsz)
+            buf[o++] = (char)c;
+    }
+    buf[o < bufsz ? o : bufsz - 1] = '\0';
+    *off = o;
+}
+
 static void ac_periodic_implicit_pass(const struct ac_prot_list *pl)
 {
     /* AC_MAX_PROTS * PATH_MAX is too large for the stack; heap it and
@@ -7642,36 +7702,28 @@ static void ac_periodic_implicit_pass(const struct ac_prot_list *pl)
          * leave the layer-count baseline untouched. */
         if (n < 0)
             continue;
-        /* A layer kept because its disable state could not be proven
-         * still counts as observed (listed), but it must not establish
-         * or lower a baseline: the unknown count is not fully known. */
+        /* An unknown layer kept because its disable state could not be
+         * proven still counts as observed (listed), but it must not
+         * establish or lower a baseline: the unknown count is not fully
+         * known.  Uncertainty confined to an allowlisted layer does not
+         * set disable_unproven, so it cannot block the baseline gate. */
         if (disable_unproven)
             pid_complete = 0;
         for (j = 0; j < (unsigned int)n; j++) {
             const char *nm;
-            char *nbuf;
-            size_t *no;
 
             if (ac_layer_counts_known(&layers[j]))
                 continue;
             nm = layers[j].name[0] ? layers[j].name : "(unnamed)";
             if (layers[j].flags & (AC_LAYER_OBSERVATION_PARTIAL |
                                    AC_LAYER_OBSERVATION_UNCERTAIN)) {
-                nbuf = unconfirmed_names;
-                no = &uoff;
+                ac_periodic_append_layer_name(unconfirmed_names,
+                                              sizeof(unconfirmed_names),
+                                              &uoff, nm);
             } else {
-                nbuf = names;
-                no = &noff;
+                ac_periodic_append_layer_name(names, sizeof(names),
+                                              &noff, nm);
             }
-            *no += (size_t)snprintf(nbuf + *no,
-                                    *no < sizeof(names) ? sizeof(names) - *no : 0,
-                                    "%s%s", nbuf[0] ? ", " : "", nm);
-            /* snprintf() returns the length it would have written, not
-             * the length actually written -- clamp so offsets never
-             * grow past sizeof(names) (see the identical guard in the
-             * CLI scan's history). */
-            if (*no > sizeof(names))
-                *no = sizeof(names);
         }
         excess = total_active > (unsigned int)n
                      ? total_active - (unsigned int)n : 0;
