@@ -1048,33 +1048,37 @@ static void test_privsep_policy(void)
         int sfd;
 
         CHECK(mbuf != NULL, "manifest buffer allocated");
-        CHECK(mkdtemp(tdir) != NULL, "socket fixture dir created");
-        snprintf(sock_path, sizeof(sock_path), "%s/s.json", tdir);
-        snprintf(reg_path, sizeof(reg_path), "%s/r.json", tdir);
-        memset(&sa, 0, sizeof(sa));
-        sa.sun_family = AF_UNIX;
-        snprintf(sa.sun_path, sizeof(sa.sun_path), "%s", sock_path);
-        sfd = socket(AF_UNIX, SOCK_STREAM, 0);
-        CHECK(sfd >= 0 && bind(sfd, (struct sockaddr *)&sa, sizeof(sa)) == 0,
-              "unix socket fixture bound");
-        CHECK(ac_periodic_read_manifest(sock_path, mbuf, &mlen, &mtrunc) == 0,
-              "unix socket manifest is a skip, not a read failure");
-        {
-            FILE *fp = fopen(reg_path, "w");
+        if (mbuf) {
+            CHECK(mkdtemp(tdir) != NULL, "socket fixture dir created");
+            snprintf(sock_path, sizeof(sock_path), "%s/s.json", tdir);
+            snprintf(reg_path, sizeof(reg_path), "%s/r.json", tdir);
+            memset(&sa, 0, sizeof(sa));
+            sa.sun_family = AF_UNIX;
+            snprintf(sa.sun_path, sizeof(sa.sun_path), "%s", sock_path);
+            sfd = socket(AF_UNIX, SOCK_STREAM, 0);
+            CHECK(sfd >= 0 && bind(sfd, (struct sockaddr *)&sa, sizeof(sa)) == 0,
+                  "unix socket fixture bound");
+            if (sfd >= 0) {
+                CHECK(ac_periodic_read_manifest(sock_path, mbuf, &mlen, &mtrunc) == 0,
+                      "unix socket manifest is a skip, not a read failure");
+                {
+                    FILE *fp = fopen(reg_path, "w");
 
-            CHECK(fp != NULL, "regular manifest fixture created");
-            if (fp) {
-                fputs("{}", fp);
-                fclose(fp);
+                    CHECK(fp != NULL, "regular manifest fixture created");
+                    if (fp) {
+                        fputs("{}", fp);
+                        fclose(fp);
+                    }
+                }
+                CHECK(ac_periodic_read_manifest(reg_path, mbuf, &mlen, &mtrunc) == 1,
+                      "regular manifest still reads");
+                close(sfd);
             }
+            unlink(sock_path);
+            unlink(reg_path);
+            rmdir(tdir);
+            free(mbuf);
         }
-        CHECK(ac_periodic_read_manifest(reg_path, mbuf, &mlen, &mtrunc) == 1,
-              "regular manifest still reads");
-        close(sfd);
-        unlink(sock_path);
-        unlink(reg_path);
-        rmdir(tdir);
-        free(mbuf);
     }
 
     {
@@ -1425,9 +1429,11 @@ static void test_privsep_policy(void)
         ac_periodic_commit_dir_cursors(m, n);
         CHECK(ca && !ca->has_cookie,
               "byte-capped manifest does not pin the directory cursor");
-        for (f = 0; f < n; f++)
-            free(m[f].path);
-        free(m);
+        if (m) {
+            for (f = 0; f < n; f++)
+                free(m[f].path);
+            free(m);
+        }
         free(inf);
         for (f = 0; f < 3; f++) {
             snprintf(p, sizeof(p), "%s/a%u.json", da, f);
@@ -1479,38 +1485,50 @@ static void test_privsep_policy(void)
             CHECK(ac_periodic_enumerate_manifests(one, 1, &m, &n, &inf) == 0 &&
                   n == AC_PERIODIC_MAX_MANIFESTS,
                   "multi-failure pass selects the full slice");
+            if (!m || n != AC_PERIODIC_MAX_MANIFESTS) {
+                free(m);
+                free(inf);
+                m = NULL;
+                inf = NULL;
+                break;
+            }
             if (pass == 1) {
                 f1 = strdup(m[0].path);
                 f2 = strdup(m[n - 1].path);
                 f1_next = m[0].next_cookie;
                 f2_self = m[n - 1].self_cookie;
                 CHECK(f1 && f2, "multi-failure paths recorded");
+                if (!f1 || !f2)
+                    goto multi_fail_cleanup;
             }
-            CHECK(strcmp(m[0].path, f1) == 0 &&
+            CHECK(f1 && f2 && strcmp(m[0].path, f1) == 0 &&
                   strcmp(m[n - 1].path, f2) == 0,
                   "retry window keeps both failed entries");
             m[0].read_failed = 1;
             m[n - 1].read_failed = 1;
             ac_periodic_commit_dir_cursors(m, n);
             if (pass <= AC_PERIODIC_READ_RETRY_LIMIT)
-                CHECK(c->has_cookie && c->retry_count == pass,
+                CHECK(c && c->has_cookie && c->retry_count == pass,
                       "multi-failure earliest entry still retrying");
             else
-                CHECK(c->has_cookie && c->cookie == f1_next &&
+                CHECK(c && c->has_cookie && c->cookie == f1_next &&
                       c->retry_count == 0,
                       "exhausted entry resumes just past itself, not past "
                       "the whole slice");
+multi_fail_cleanup:
             for (f = 0; f < n; f++)
                 free(m[f].path);
             free(m);
             free(inf);
             m = NULL;
             inf = NULL;
+            if (!f1 || !f2)
+                break;
         }
 
         CHECK(ac_periodic_enumerate_manifests(one, 1, &m, &n, &inf) == 0,
               "pass after exhaustion enumerates");
-        {
+        if (m && f1 && f2) {
             int saw_f1 = 0, saw_f2 = 0;
 
             for (f = 0; f < n; f++) {
@@ -1524,10 +1542,10 @@ static void test_privsep_policy(void)
             CHECK(!saw_f1 && saw_f2,
                   "pass after exhaustion skips the dead entry and includes "
                   "the later failed one");
+            ac_periodic_commit_dir_cursors(m, n);
+            CHECK(c && c->has_cookie && c->cookie == f2_self && c->retry_count == 1,
+                  "later failed manifest retried from its own entry");
         }
-        ac_periodic_commit_dir_cursors(m, n);
-        CHECK(c->has_cookie && c->cookie == f2_self && c->retry_count == 1,
-              "later failed manifest retried from its own entry");
         for (f = 0; f < n; f++)
             free(m[f].path);
         free(m);
@@ -1855,8 +1873,9 @@ static void test_privsep_policy(void)
               unproven,
               "declared-but-unusable disable key stays listed but "
               "unconfirmed");
-        CHECK(out[0].flags & AC_LAYER_OBSERVATION_UNCERTAIN,
-              "unconfirmed retained layer carries the uncertain flag");
+        if (n == 1)
+            CHECK(out[0].flags & AC_LAYER_OBSERVATION_UNCERTAIN,
+                  "unconfirmed retained layer carries the uncertain flag");
     }
 
     {

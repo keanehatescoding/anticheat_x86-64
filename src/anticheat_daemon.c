@@ -307,6 +307,27 @@ static void print_event(const struct ac_event *e)
     fflush(stdout);
 }
 
+static int ac_pid_is_unreaped_zombie(pid_t pid)
+{
+    char path[64], buf[256];
+    FILE *f;
+    char *rparen;
+
+    snprintf(path, sizeof(path), "/proc/%d/stat", (int)pid);
+    f = fopen(path, "r");
+    if (!f)
+        return 0;
+    if (!fgets(buf, sizeof(buf), f)) {
+        fclose(f);
+        return 0;
+    }
+    fclose(f);
+    rparen = strrchr(buf, ')');
+    if (!rparen || rparen[1] != ' ' || !rparen[2])
+        return 0;
+    return rparen[2] == 'Z' || rparen[2] == 'X';
+}
+
 /* ------------------------------------------------------------------ */
 /* command: status                                                     */
 /* ------------------------------------------------------------------ */
@@ -338,7 +359,8 @@ static int cmd_status(void)
                                   &daemon_consec, &daemon_fallback,
                                   &daemon_pid) == 0 &&
             daemon_pid > 0 &&
-            (kill(daemon_pid, 0) == 0 || errno == EPERM)) {
+            (kill(daemon_pid, 0) == 0 || errno == EPERM) &&
+            !ac_pid_is_unreaped_zombie(daemon_pid)) {
             printf("  privsep (vulkan json): %s (daemon pid %ld, "
                    "consecutive worker failures %d%s)\n",
                    daemon_mode, (long)daemon_pid, daemon_consec,
@@ -6016,8 +6038,14 @@ static int ac_vklayer_worker_batch_scan(
         return -1;
     rc = ac_vklayer_batch_exchange(sock, items, count, results,
                                    ac_vklayer_batch_deadline_ms(count));
-    close(sock);
-    ac_vklayer_reap_worker(pid);
+    {
+        int saved = errno;
+
+        close(sock);
+        ac_vklayer_reap_worker(pid);
+        if (rc < 0)
+            errno = saved;
+    }
     return rc;
 }
 
@@ -6715,6 +6743,35 @@ ac_periodic_dir_cursor_get(const char *path)
     return c;
 }
 
+
+/* Append one layer name to a comma-separated display list for a log
+ * line, replacing C0 control bytes (including newlines) and DEL with
+ * '?' so attacker-controlled manifest names cannot break the
+ * line-oriented log framing.  Display only: parser identity and the
+ * trust flags are untouched, and ordinary name bytes are preserved. */
+static void ac_periodic_append_layer_name(char *buf, size_t bufsz,
+                                          size_t *off, const char *name)
+{
+    size_t o = *off;
+    const char *p;
+
+    if (o < bufsz && buf[0] != '\0') {
+        if (o + 1 < bufsz)
+            buf[o++] = ',';
+        if (o + 1 < bufsz)
+            buf[o++] = ' ';
+    }
+    for (p = name; *p; p++) {
+        unsigned char c = (unsigned char)*p;
+
+        if (c < 0x20 || c == 0x7f)
+            c = '?';
+        if (o + 1 < bufsz)
+            buf[o++] = (char)c;
+    }
+    buf[o < bufsz ? o : bufsz - 1] = '\0';
+    *off = o;
+}
 /* Apply the cursor positions staged by the last enumeration.  Only a
  * pass whose selected manifests were actually parsed may advance a
  * directory's window: an inconclusive worker pass discards its split
@@ -6765,9 +6822,17 @@ static void ac_periodic_commit_dir_cursors(
                 c->pending = 0;
                 continue;
             }
-            logmsg(LOG_WARNING, "periodic implicit-layer check: manifest "
-                   "%s could not be read on %u consecutive passes; "
-                   "skipping it", failed->path, c->retry_count);
+            {
+                char esc_path[PATH_MAX];
+                size_t eoff = 0;
+
+                esc_path[0] = '\0';
+                ac_periodic_append_layer_name(esc_path, sizeof(esc_path),
+                                              &eoff, failed->path);
+                logmsg(LOG_WARNING, "periodic implicit-layer check: manifest "
+                       "%s could not be read on %u consecutive passes; "
+                       "skipping it", esc_path, c->retry_count);
+            }
             c->retry_count = 0;
             c->retry_cookie = 0;
             /* Resume immediately after the exhausted entry, not after
@@ -7334,6 +7399,18 @@ static int ac_periodic_parse_manifests(
                             out, &cap, &layer,
                             manifests[item_manifest[i]].owner_home) < 0)
                         return -2;
+                } else if (items[i].truncated) {
+                    char esc_path[PATH_MAX];
+                    size_t eoff = 0;
+
+                    esc_path[0] = '\0';
+                    ac_periodic_append_layer_name(esc_path, sizeof(esc_path),
+                                                  &eoff,
+                                                  manifests[item_manifest[i]].path);
+                    logmsg(LOG_WARNING, "periodic implicit-layer check: "
+                           "manifest %s was byte-capped and produced no "
+                           "observation; coverage incomplete for this pass",
+                           esc_path);
                 }
             }
         } else {
@@ -7371,6 +7448,18 @@ static int ac_periodic_parse_manifests(
                         free(buf);
                         return -2;
                     }
+                } else if (truncated) {
+                    char esc_path[PATH_MAX];
+                    size_t eoff = 0;
+
+                    esc_path[0] = '\0';
+                    ac_periodic_append_layer_name(esc_path, sizeof(esc_path),
+                                                  &eoff,
+                                                  manifests[base + i].path);
+                    logmsg(LOG_WARNING, "periodic implicit-layer check: "
+                           "manifest %s was byte-capped and produced no "
+                           "observation; coverage incomplete for this pass",
+                           esc_path);
                 }
                 free(buf);
             }
@@ -7393,35 +7482,6 @@ static void ac_periodic_clear_read_marks(struct ac_periodic_manifest *m,
         m[i].io_failed = 0;
         m[i].read_failed = 0;
     }
-}
-
-/* Append one layer name to a comma-separated display list for a log
- * line, replacing C0 control bytes (including newlines) and DEL with
- * '?' so attacker-controlled manifest names cannot break the
- * line-oriented log framing.  Display only: parser identity and the
- * trust flags are untouched, and ordinary name bytes are preserved. */
-static void ac_periodic_append_layer_name(char *buf, size_t bufsz,
-                                          size_t *off, const char *name)
-{
-    size_t o = *off;
-    const char *p;
-
-    if (o < bufsz && buf[0] != '\0') {
-        if (o + 1 < bufsz)
-            buf[o++] = ',';
-        if (o + 1 < bufsz)
-            buf[o++] = ' ';
-    }
-    for (p = name; *p; p++) {
-        unsigned char c = (unsigned char)*p;
-
-        if (c < 0x20 || c == 0x7f)
-            c = '?';
-        if (o + 1 < bufsz)
-            buf[o++] = (char)c;
-    }
-    buf[o < bufsz ? o : bufsz - 1] = '\0';
-    *off = o;
 }
 
 static void ac_periodic_implicit_pass(const struct ac_prot_list *pl)
@@ -7554,8 +7614,8 @@ static void ac_periodic_implicit_pass(const struct ac_prot_list *pl)
     }
     if (total_present > nmanifests)
         logmsg(LOG_WARNING, "periodic implicit-layer check: %s%u manifests "
-               "present but only %u examined this pass (bound reached); "
-               "the remainder was not examined this pass",
+               "present but only %u selected for this pass (bound reached); "
+               "the remainder was not selected this pass",
                any_partial ? "at least " : "", total_present, nmanifests);
 
     want_split = ac_privsep_use_worker();
@@ -7620,17 +7680,25 @@ static void ac_periodic_implicit_pass(const struct ac_prot_list *pl)
             ac_periodic_clear_read_marks(manifests, nmanifests);
             parse_rc = ac_periodic_parse_manifests(manifests, nmanifests,
                                                    0, &parsed, NULL);
-            if (parse_rc != 0)
+            if (parse_rc != 0) {
+                logmsg(LOG_WARNING, "periodic implicit-layer check: "
+                       "parse skipped (allocation failure); retrying next pass");
                 goto out;
+            }
         } else {
+            logmsg(LOG_WARNING, "periodic implicit-layer check: "
+                   "parse skipped (allocation failure); retrying next pass");
             goto out;       /* ENOMEM: retry next interval */
         }
     } else {
         ac_periodic_clear_read_marks(manifests, nmanifests);
         parse_rc = ac_periodic_parse_manifests(manifests, nmanifests, 0,
                                                &parsed, NULL);
-        if (parse_rc != 0)
+        if (parse_rc != 0) {
+            logmsg(LOG_WARNING, "periodic implicit-layer check: "
+                   "parse skipped (allocation failure); retrying next pass");
             goto out;
+        }
     }
 
     /* The selected slice was actually parsed (through the worker, or
@@ -7728,9 +7796,9 @@ static void ac_periodic_implicit_pass(const struct ac_prot_list *pl)
         excess = total_active > (unsigned int)n
                      ? total_active - (unsigned int)n : 0;
         if (excess > 0) {
-            logmsg(LOG_WARNING, "pid %d (%s): %u active implicit Vulkan "
-                   "layer(s) beyond the %d-layer listing cap are not "
-                   "listed individually",
+            logmsg(LOG_WARNING, "pid %d (%s): %u implicit Vulkan "
+                   "layer observation(s) beyond the %d-layer listing cap are "
+                   "not listed individually (some may be unconfirmed)",
                    pl->items[i].pid, pl->items[i].comm, excess,
                    AC_MAX_IMPLICIT_LAYERS);
         }

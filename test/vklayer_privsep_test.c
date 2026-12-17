@@ -1585,50 +1585,58 @@ static void test_batch_periodic(void)
         memset(fres, 0, sizeof(fres));
         pid = spawn_fake_batch_peer(FAKE_BATCH_NEVER_REPLY, &sock);
         CHECK(pid > 0, "spawn never-replying fake batch peer");
-        clock_gettime(CLOCK_MONOTONIC, &t0);
-        errno = 0;
-        rc = ac_vklayer_batch_exchange(sock, items, 2, fres, 300);
-        clock_gettime(CLOCK_MONOTONIC, &t1);
-        elapsed_ms = (t1.tv_sec - t0.tv_sec) * 1000L +
-                     (t1.tv_nsec - t0.tv_nsec) / 1000000L;
-        CHECK(rc < 0 && errno == ETIMEDOUT && elapsed_ms < 3000,
-              "batch deadline cuts off a never-replying peer");
-        close(sock);
-        reap_fake_peer(pid);
+        if (pid > 0) {
+            clock_gettime(CLOCK_MONOTONIC, &t0);
+            errno = 0;
+            rc = ac_vklayer_batch_exchange(sock, items, 2, fres, 300);
+            clock_gettime(CLOCK_MONOTONIC, &t1);
+            elapsed_ms = (t1.tv_sec - t0.tv_sec) * 1000L +
+                         (t1.tv_nsec - t0.tv_nsec) / 1000000L;
+            CHECK(rc < 0 && errno == ETIMEDOUT && elapsed_ms < 3000,
+                  "batch deadline cuts off a never-replying peer");
+            close(sock);
+            reap_fake_peer(pid);
+        }
 
         pid = spawn_fake_batch_peer(FAKE_BATCH_SHORT_REPLY, &sock);
         CHECK(pid > 0, "spawn short-reply fake batch peer");
-        clock_gettime(CLOCK_MONOTONIC, &t0);
-        errno = 0;
-        rc = ac_vklayer_batch_exchange(sock, items, 2, fres, 2000);
-        clock_gettime(CLOCK_MONOTONIC, &t1);
-        elapsed_ms = (t1.tv_sec - t0.tv_sec) * 1000L +
-                     (t1.tv_nsec - t0.tv_nsec) / 1000000L;
-        /* The peer keeps its end open, so a timeout here would mean the
-         * short packet was never judged: require the framing error and
-         * a prompt return, well inside the deadline. */
-        CHECK(rc < 0 && errno == EIO && elapsed_ms < 1500,
-              "batch short reply rejected as a framing error, not a timeout");
-        close(sock);
-        reap_fake_peer(pid);
+        if (pid > 0) {
+            clock_gettime(CLOCK_MONOTONIC, &t0);
+            errno = 0;
+            rc = ac_vklayer_batch_exchange(sock, items, 2, fres, 2000);
+            clock_gettime(CLOCK_MONOTONIC, &t1);
+            elapsed_ms = (t1.tv_sec - t0.tv_sec) * 1000L +
+                         (t1.tv_nsec - t0.tv_nsec) / 1000000L;
+            /* The peer keeps its end open, so a timeout here would mean the
+             * short packet was never judged: require the framing error and
+             * a prompt return, well inside the deadline. */
+            CHECK(rc < 0 && errno == EIO && elapsed_ms < 1500,
+                  "batch short reply rejected as a framing error, not a timeout");
+            close(sock);
+            reap_fake_peer(pid);
+        }
 
         pid = spawn_fake_batch_peer(FAKE_BATCH_OVERSIZED_REPLY, &sock);
         CHECK(pid > 0, "spawn oversized-reply fake batch peer");
-        errno = 0;
-        rc = ac_vklayer_batch_exchange(sock, items, 2, fres, 2000);
-        CHECK(rc < 0 && errno == EMSGSIZE,
-              "batch oversized reply rejected, never truncated");
-        close(sock);
-        reap_fake_peer(pid);
+        if (pid > 0) {
+            errno = 0;
+            rc = ac_vklayer_batch_exchange(sock, items, 2, fres, 2000);
+            CHECK(rc < 0 && errno == EMSGSIZE,
+                  "batch oversized reply rejected, never truncated");
+            close(sock);
+            reap_fake_peer(pid);
+        }
 
         pid = spawn_fake_batch_peer(FAKE_BATCH_ERROR_THEN_OK, &sock);
         CHECK(pid > 0, "spawn error-status fake batch peer");
-        errno = 0;
-        rc = ac_vklayer_batch_exchange(sock, items, 2, fres, 2000);
-        CHECK(rc == 0 && fres[0].status == -1 && fres[1].status == 0,
-              "batch aligned error reply stays per-item");
-        close(sock);
-        reap_fake_peer(pid);
+        if (pid > 0) {
+            errno = 0;
+            rc = ac_vklayer_batch_exchange(sock, items, 2, fres, 2000);
+            CHECK(rc == 0 && fres[0].status == -1 && fres[1].status == 0,
+                  "batch aligned error reply stays per-item");
+            close(sock);
+            reap_fake_peer(pid);
+        }
     }
 
     /* Flood enumeration: 300 junk manifests in one directory must
