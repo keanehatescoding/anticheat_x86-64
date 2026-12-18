@@ -7573,6 +7573,7 @@ static void ac_periodic_implicit_pass(const struct ac_prot_list *pl)
     struct ac_periodic_dir_info *infos = NULL;
     unsigned int nmanifests = 0, total_present = 0;
     struct ac_periodic_parsed parsed;
+    struct ac_implicit_layer *filter_buf = NULL;
     int want_split, required, parse_rc;
     int any_partial = 0;
 
@@ -7782,6 +7783,18 @@ static void ac_periodic_implicit_pass(const struct ac_prot_list *pl)
         }
     }
 
+    /* Allocate the per-PID filter buffer before advancing cursors: a
+     * rotating scan must not commit past observations that a later
+     * per-process allocation failure would skip. */
+    if (parsed.count > 0) {
+        filter_buf = malloc((size_t)parsed.count * sizeof(*filter_buf));
+        if (!filter_buf) {
+            logmsg(LOG_WARNING, "periodic implicit-layer check: "
+                   "parse skipped (allocation failure); retrying next pass");
+            goto out;
+        }
+    }
+
     /* The selected slice was actually parsed (through the worker, or
      * monolithically after an approved fallback): only now may the
      * per-directory windows advance.  Any earlier failure discards the
@@ -7810,7 +7823,6 @@ static void ac_periodic_implicit_pass(const struct ac_prot_list *pl)
     for (i = 0; i < pl->count && i < AC_MAX_PROTS; i++) {
         struct ac_implicit_layer layers[AC_MAX_IMPLICIT_LAYERS];
         int pid_complete;
-        struct ac_implicit_layer *found = NULL;
         unsigned int total_active = 0, unknown = 0;
         unsigned int confirmed_unknown = 0, excess, j;
         unsigned int slot = AC_MAX_PROTS, free_slot = AC_MAX_PROTS;
@@ -7827,19 +7839,15 @@ static void ac_periodic_implicit_pass(const struct ac_prot_list *pl)
         if (parsed.count > 0) {
             unsigned int nf = 0, k;
 
-            found = malloc((size_t)parsed.count * sizeof(*found));
-            if (!found)
-                continue;
             for (k = 0; k < parsed.count; k++) {
                 if (parsed.owners[k] == -1 ||
                     parsed.owners[k] == pid_home[i])
-                    found[nf++] = parsed.layers[k];
+                    filter_buf[nf++] = parsed.layers[k];
             }
             n = ac_filter_active_layers_counted(
-                pl->items[i].pid, found, nf, layers,
+                pl->items[i].pid, filter_buf, nf, layers,
                 AC_MAX_IMPLICIT_LAYERS, &total_active, &unknown,
                 &confirmed_unknown, &disable_unproven);
-            free(found);
         } else {
             n = ac_filter_active_layers_counted(
                 pl->items[i].pid, NULL, 0, layers,
@@ -7935,6 +7943,7 @@ static void ac_periodic_implicit_pass(const struct ac_prot_list *pl)
 out:
     ac_periodic_discard_dir_cursors();
     ac_periodic_parsed_free(&parsed);
+    free(filter_buf);
     if (manifests) {
         for (i = 0; i < nmanifests; i++)
             free(manifests[i].path);

@@ -1023,18 +1023,58 @@ static void test_privsep_policy(void)
         /* A FIFO at the state path must be rejected without blocking:
          * the reader opens O_NONBLOCK, then the regular-file check
          * rejects it.  Without O_NONBLOCK this open would block until a
-         * writer appeared, hanging status forever. */
+         * writer appeared, hanging status forever.  Run in a child so a
+         * regression cannot hang the whole test. */
         {
             char fifo_path[256];
+            pid_t cpid;
+            int cstatus = 0;
 
             snprintf(fifo_path, sizeof(fifo_path), "%s/fifo.state",
                      state_dir);
             CHECK(mkfifo(fifo_path, 0600) == 0,
                   "state file FIFO fixture");
-            g_privsep_state_path = fifo_path;
-            CHECK(ac_privsep_state_read(mode, sizeof(mode), &consec,
-                                        &fallback, &pid_seen) < 0,
-                  "state file read refuses a FIFO without blocking");
+            cpid = fork();
+            if (cpid == 0) {
+                char cmode[64];
+                int cconsec = -1, cfallback = -1;
+                pid_t cpid_seen = -1;
+
+                g_privsep_state_path = fifo_path;
+                _exit(ac_privsep_state_read(cmode, sizeof(cmode), &cconsec,
+                                            &cfallback, &cpid_seen) < 0 ? 0 : 1);
+            }
+            CHECK(cpid > 0, "fork FIFO state read test child");
+            if (cpid > 0) {
+                int waited = 0;
+                pid_t r;
+
+                for (;;) {
+                    r = waitpid(cpid, &cstatus, WNOHANG);
+                    if (r == cpid)
+                        break;
+                    if (r < 0 && errno == EINTR)
+                        continue;
+                    if (r < 0 || waited >= 200) {
+                        if (r == 0) {
+                            kill(cpid, SIGKILL);
+                            while (waitpid(cpid, &cstatus, 0) < 0 && errno == EINTR)
+                                ;
+                        }
+                        CHECK(0, "state file read refuses a FIFO without blocking");
+                        break;
+                    }
+                    {
+                        struct timespec ts = { 0, 50000000L };
+
+                        nanosleep(&ts, NULL);
+                    }
+                    waited++;
+                }
+                if (r == cpid)
+                    CHECK(WIFEXITED(cstatus) && WEXITSTATUS(cstatus) == 0,
+                          "state file read refuses a FIFO without blocking");
+            }
             unlink(fifo_path);
             g_privsep_state_path = state_path;
         }

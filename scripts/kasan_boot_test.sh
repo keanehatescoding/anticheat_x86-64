@@ -342,7 +342,8 @@ if [ "\$periodic_fixture_ok" -eq 1 ]; then
     # pid too, so an "any warning line" grep could pass on the wrong
     # process without the periodic path ever observing the fixture.
     periodic_warned() {
-        grep -qE "^pid \${V} \(sleep\): [0-9]+ unrecognized implicit Vulkan layer\(s\) active \(.*VK_LAYER_AC_KASAN_PERIODIC_UNKNOWN" "\$periodic_log"
+        grep -qE "^pid \${V} \(sleep\): [0-9]+ unrecognized implicit Vulkan layer\(s\) active \(.*VK_LAYER_AC_KASAN_PERIODIC_UNKNOWN" "\$periodic_log" &&
+            ! grep -q "falling back to monolithic" "\$periodic_log"
     }
     if ! printf '%s\n' '{"name":"VK_LAYER_AC_KASAN_PERIODIC_UNKNOWN","library_path":"/tmp/ac_kasan_periodic.so"}' > /usr/local/share/vulkan/implicit_layer.d/ac-kasan-periodic.json; then
         periodic_fixture_ok=0
@@ -382,7 +383,18 @@ if [ "\$periodic_fixture_ok" -eq 1 ]; then
         done
     fi
     if kill -0 \$periodic_pid 2>/dev/null; then
-        kill \$periodic_pid 2>/dev/null
+        if ! kill -TERM \$periodic_pid 2>/dev/null; then
+            periodic_died_early=1
+        fi
+        periodic_shutdown_waited=0
+        while kill -0 \$periodic_pid 2>/dev/null && [ "\$periodic_shutdown_waited" -lt 10 ]; do
+            sleep 1
+            periodic_shutdown_waited=\$((periodic_shutdown_waited + 1))
+        done
+        if kill -0 \$periodic_pid 2>/dev/null; then
+            kill -KILL \$periodic_pid 2>/dev/null || true
+            periodic_died_early=1
+        fi
     else
         periodic_died_early=1
     fi
@@ -397,6 +409,8 @@ if [ "\$periodic_fixture_ok" -ne 1 ]; then
     echo "AC_KASAN_BOOT: privsep periodic fixture setup FAIL"
 elif [ "\${periodic_died_early:-0}" -eq 1 ]; then
     echo "AC_KASAN_BOOT: privsep periodic FAIL (daemon exited early, rc=\${periodic_rc:-1})"
+elif [ "\${periodic_rc:-1}" -ne 0 ]; then
+    echo "AC_KASAN_BOOT: privsep periodic FAIL (daemon exit rc=\${periodic_rc:-1})"
 elif periodic_warned; then
     echo "AC_KASAN_BOOT: privsep periodic ok"
 else
