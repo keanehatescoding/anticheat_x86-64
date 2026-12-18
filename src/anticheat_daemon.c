@@ -307,6 +307,7 @@ static void print_event(const struct ac_event *e)
     fflush(stdout);
 }
 
+/* 1 = zombie/dead, 0 = readable and not zombie, -1 = unknown. */
 static int ac_pid_is_unreaped_zombie(pid_t pid)
 {
     char path[64], buf[256];
@@ -316,16 +317,16 @@ static int ac_pid_is_unreaped_zombie(pid_t pid)
     snprintf(path, sizeof(path), "/proc/%d/stat", (int)pid);
     f = fopen(path, "r");
     if (!f)
-        return 0;
+        return -1;
     if (!fgets(buf, sizeof(buf), f)) {
         fclose(f);
-        return 0;
+        return -1;
     }
     fclose(f);
     rparen = strrchr(buf, ')');
     if (!rparen || rparen[1] != ' ' || !rparen[2])
-        return 0;
-    return rparen[2] == 'Z' || rparen[2] == 'X';
+        return -1;
+    return (rparen[2] == 'Z' || rparen[2] == 'X') ? 1 : 0;
 }
 
 /* ------------------------------------------------------------------ */
@@ -360,7 +361,7 @@ static int cmd_status(void)
                                   &daemon_pid) == 0 &&
             daemon_pid > 0 &&
             (kill(daemon_pid, 0) == 0 || errno == EPERM) &&
-            !ac_pid_is_unreaped_zombie(daemon_pid)) {
+            ac_pid_is_unreaped_zombie(daemon_pid) == 0) {
             printf("  privsep (vulkan json): %s (daemon pid %ld, "
                    "consecutive worker failures %d%s)\n",
                    daemon_mode, (long)daemon_pid, daemon_consec,
@@ -4352,6 +4353,32 @@ static int ac_privsep_policy_step(struct ac_privsep_policy_state *pol,
  * redirect the daemon's write nor status's read. */
 #define AC_PRIVSEP_STATE_PATH "/run/anticheat-daemon/privsep.state"
 static const char *g_privsep_state_path = AC_PRIVSEP_STATE_PATH;
+static int g_privsep_state_lock_fd = -1;
+
+static int ac_privsep_state_lock(void)
+{
+    char lock_path[PATH_MAX];
+    int fd;
+
+    if (g_privsep_state_lock_fd >= 0)
+        return 0;
+    if (snprintf(lock_path, sizeof(lock_path), "%s.lock", g_privsep_state_path)
+        >= (int)sizeof(lock_path)) {
+        errno = ENAMETOOLONG;
+        return -1;
+    }
+    fd = open(lock_path, O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0644);
+    if (fd < 0)
+        return -1;
+    if (flock(fd, LOCK_EX | LOCK_NB) != 0) {
+        int saved = errno;
+        close(fd);
+        errno = saved;
+        return -1;
+    }
+    g_privsep_state_lock_fd = fd;
+    return 0;
+}
 
 static int ac_privsep_state_publish(const char *mode_name,
                                     int consecutive_failures,
@@ -4397,6 +4424,12 @@ static int ac_privsep_state_publish(const char *mode_name,
             return -1;
         }
     }
+    /* One publisher at a time: a second daemon must not overwrite a
+     * live daemon's record (status would then lose the first daemon's
+     * actual mode/failure state).  The flock is held for process
+     * lifetime and released automatically on exit. */
+    if (ac_privsep_state_lock() < 0)
+        return -1;
     if (snprintf(tmp_path, sizeof(tmp_path), "%s.tmp%ld",
                  g_privsep_state_path, (long)pid) >=
         (int)sizeof(tmp_path)) {
@@ -5391,6 +5424,8 @@ static int ac_vklayer_worker_main(int sock_fd)
             total += item.len;
             if (total > hdr.total_bytes)
                 _exit(1);
+            if (i + 1 == hdr.count && total != hdr.total_bytes)
+                _exit(1);
             ac_vklayer_worker_handle(item.json, item.len,
                                      (int)item.truncated, &out);
             memset(&bout, 0, sizeof(bout));
@@ -5414,8 +5449,6 @@ static int ac_vklayer_worker_main(int sock_fd)
             if (nwritten != (ssize_t)sizeof(bout))
                 _exit(1);
         }
-        if (total != hdr.total_bytes)
-            _exit(1);
         (void)close(sock_fd);
         _exit(0);
     }
@@ -6829,9 +6862,10 @@ static void ac_periodic_commit_dir_cursors(
                 esc_path[0] = '\0';
                 ac_periodic_append_layer_name(esc_path, sizeof(esc_path),
                                               &eoff, failed->path);
-                logmsg(LOG_WARNING, "periodic implicit-layer check: manifest "
-                       "%s could not be read on %u consecutive passes; "
-                       "skipping it", esc_path, c->retry_count);
+                logmsg(LOG_WARNING, "periodic implicit-layer check: "
+                       "manifest unreadable on %u consecutive passes; "
+                       "skipping (coverage incomplete for this pass): %s",
+                       c->retry_count, esc_path);
             }
             c->retry_count = 0;
             c->retry_cookie = 0;
@@ -7312,6 +7346,7 @@ static int ac_periodic_parse_manifests(
     int use_split, struct ac_periodic_parsed *out, int *exchanged_out)
 {
     unsigned int cap = 0, base;
+    unsigned int capped_no_obs = 0;
 
     if (exchanged_out)
         *exchanged_out = 0;
@@ -7400,17 +7435,7 @@ static int ac_periodic_parse_manifests(
                             manifests[item_manifest[i]].owner_home) < 0)
                         return -2;
                 } else if (items[i].truncated) {
-                    char esc_path[PATH_MAX];
-                    size_t eoff = 0;
-
-                    esc_path[0] = '\0';
-                    ac_periodic_append_layer_name(esc_path, sizeof(esc_path),
-                                                  &eoff,
-                                                  manifests[item_manifest[i]].path);
-                    logmsg(LOG_WARNING, "periodic implicit-layer check: "
-                           "manifest %s was byte-capped and produced no "
-                           "observation; coverage incomplete for this pass",
-                           esc_path);
+                    capped_no_obs++;
                 }
             }
         } else {
@@ -7449,22 +7474,16 @@ static int ac_periodic_parse_manifests(
                         return -2;
                     }
                 } else if (truncated) {
-                    char esc_path[PATH_MAX];
-                    size_t eoff = 0;
-
-                    esc_path[0] = '\0';
-                    ac_periodic_append_layer_name(esc_path, sizeof(esc_path),
-                                                  &eoff,
-                                                  manifests[base + i].path);
-                    logmsg(LOG_WARNING, "periodic implicit-layer check: "
-                           "manifest %s was byte-capped and produced no "
-                           "observation; coverage incomplete for this pass",
-                           esc_path);
+                    capped_no_obs++;
                 }
                 free(buf);
             }
         }
     }
+    if (capped_no_obs > 0)
+        logmsg(LOG_WARNING, "periodic implicit-layer check: %u byte-capped "
+               "manifest(s) produced no observation; coverage incomplete "
+               "for this pass", capped_no_obs);
     return 0;
 }
 
@@ -7599,11 +7618,18 @@ static void ac_periodic_implicit_pass(const struct ac_prot_list *pl)
         total_present += infos[i].total_json;
         if (infos[i].partial_scan) {
             any_partial = 1;
-            logmsg(LOG_WARNING, "periodic implicit-layer check: directory "
-                   "scan budget reached in %s; at least %u manifest(s) "
-                   "present, resuming next pass (directory not fully "
-                   "examined this pass)",
-                   specs[i].dir, infos[i].total_json);
+            if (infos[i].io_failed)
+                logmsg(LOG_WARNING, "periodic implicit-layer check: "
+                       "directory listing failed in %s; at least %u "
+                       "manifest(s) present, resuming next pass (directory "
+                       "not fully examined this pass)",
+                       specs[i].dir, infos[i].total_json);
+            else
+                logmsg(LOG_WARNING, "periodic implicit-layer check: directory "
+                       "scan budget reached in %s; at least %u manifest(s) "
+                       "present, resuming next pass (directory not fully "
+                       "examined this pass)",
+                       specs[i].dir, infos[i].total_json);
         }
         if (infos[i].flood)
             logmsg(LOG_WARNING, "periodic implicit-layer check: flood "

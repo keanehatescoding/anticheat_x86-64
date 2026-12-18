@@ -1639,10 +1639,10 @@ static void test_batch_periodic(void)
         }
     }
 
-    /* Flood enumeration: 300 junk manifests in one directory must
+    /* Flood enumeration: 512 junk manifests in one directory must
      * not blind the pass -- the flood is flagged, the other
-     * directory's manifest is examined, and a split parse of the
-     * whole enumerated set succeeds conclusively. */
+     * directory's manifest is still selected under round-robin, and a
+     * split parse of the whole selected set succeeds conclusively. */
     {
         char tmpl[] = "/tmp/ac_periodic_flood_XXXXXX";
         char flood_dir[512], other_dir[512];
@@ -1658,7 +1658,7 @@ static void test_batch_periodic(void)
         snprintf(other_dir, sizeof(other_dir), "%s/other", tmpl);
         CHECK(mkdir(flood_dir, 0755) == 0 && mkdir(other_dir, 0755) == 0,
               "flood test subdirs");
-        for (i = 0; i < 300; i++) {
+        for (i = 0; i < 512; i++) {
             char path[PATH_MAX];
             FILE *f;
 
@@ -1692,21 +1692,21 @@ static void test_batch_periodic(void)
         specs[1].owned = 0;
         rc = ac_periodic_enumerate_manifests(specs, 2, &manifests,
                                              &nmanifests, &infos);
-        CHECK(rc == 0 && infos && infos[0].total_json == 300 &&
+        CHECK(rc == 0 && infos && infos[0].total_json == 512 &&
               infos[0].flood && !infos[1].flood,
               "flood enumeration counts and flags the flooded directory");
         for (i = 0; i < nmanifests; i++)
             if (manifests[i].owner_home == -1)
                 saw_other = 1;
-        CHECK(nmanifests == 301 && saw_other,
-              "flood enumeration still examines the other directory");
+        CHECK(nmanifests == 512 && saw_other,
+              "flood enumeration still selects the other directory");
         memset(&parsed, 0, sizeof(parsed));
         {
             int exchanged = 0;
 
             rc = ac_periodic_parse_manifests(manifests, nmanifests, 1,
                                              &parsed, &exchanged);
-            CHECK(rc == 0 && parsed.count == 301 && exchanged == 1,
+            CHECK(rc == 0 && parsed.count == 512 && exchanged == 1,
                   "flooded set parses conclusively in batches");
         }
         ac_periodic_parsed_free(&parsed);
@@ -1714,7 +1714,7 @@ static void test_batch_periodic(void)
             free(manifests[i].path);
         free(manifests);
         free(infos);
-        for (i = 0; i < 300; i++) {
+        for (i = 0; i < 512; i++) {
             char path[PATH_MAX];
 
             snprintf(path, sizeof(path), "%s/junk%03u.json", flood_dir, i);
