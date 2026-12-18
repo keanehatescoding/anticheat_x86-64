@@ -612,11 +612,15 @@ static void test_privsep_state_publish_xfsz(void)
         struct rlimit rl;
         struct sigaction act;
         char tmp_path[320];
-        sigset_t mask;
+        sigset_t mask, xfsz;
 
         memset(&act, 0, sizeof(act));
         act.sa_handler = SIG_DFL;
         if (sigaction(SIGXFSZ, &act, NULL) < 0)
+            _exit(2);
+        sigemptyset(&xfsz);
+        sigaddset(&xfsz, SIGXFSZ);
+        if (sigprocmask(SIG_UNBLOCK, &xfsz, NULL) < 0)
             _exit(2);
         snprintf(tmp_path, sizeof(tmp_path), "%s.tmp%ld", path,
                  (long)getpid());

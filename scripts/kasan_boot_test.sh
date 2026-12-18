@@ -357,23 +357,37 @@ if [ "\$periodic_fixture_ok" -eq 1 ]; then
     # run (interval is 1 s), so the baseline is 1 and 2 > 1 must warn
     # on the next pass.  Only a first pass later than the whole bound
     # would still miss it -- pathological, and reported as FAIL.
+    periodic_died_early=0
     periodic_waited=0
     while [ "\$periodic_waited" -lt 30 ] && ! periodic_warned; do
+        if ! kill -0 \$periodic_pid 2>/dev/null; then
+            periodic_died_early=1
+            break
+        fi
         sleep 1
         periodic_waited=\$((periodic_waited + 1))
     done
-    if ! periodic_warned; then
+    if ! periodic_warned && [ "\$periodic_died_early" -eq 0 ]; then
         if ! printf '%s\n' '{"name":"VK_LAYER_AC_KASAN_PERIODIC_SECOND","library_path":"/tmp/ac_kasan_periodic2.so"}' > /usr/local/share/vulkan/implicit_layer.d/ac-kasan-periodic2.json; then
             periodic_fixture_ok=0
         fi
         periodic_waited=0
         while [ "\$periodic_waited" -lt 60 ] && ! periodic_warned; do
+            if ! kill -0 \$periodic_pid 2>/dev/null; then
+                periodic_died_early=1
+                break
+            fi
             sleep 1
             periodic_waited=\$((periodic_waited + 1))
         done
     fi
-    kill \$periodic_pid 2>/dev/null
+    if kill -0 \$periodic_pid 2>/dev/null; then
+        kill \$periodic_pid 2>/dev/null
+    else
+        periodic_died_early=1
+    fi
     wait \$periodic_pid 2>/dev/null
+    periodic_rc=\$?
 fi
 if [ "\$periodic_mount_ok" -eq 1 ]; then
     umount /usr/local/share 2>/dev/null
@@ -383,6 +397,8 @@ if [ "\$periodic_fixture_ok" -ne 1 ]; then
     echo "AC_KASAN_BOOT: privsep periodic fixture setup FAIL"
 elif periodic_warned; then
     echo "AC_KASAN_BOOT: privsep periodic ok"
+elif [ "\${periodic_died_early:-0}" -eq 1 ]; then
+    echo "AC_KASAN_BOOT: privsep periodic FAIL (daemon exited early, rc=\${periodic_rc:-1})"
 else
     echo "AC_KASAN_BOOT: privsep periodic FAIL"
 fi

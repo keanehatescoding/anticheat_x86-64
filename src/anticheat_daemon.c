@@ -3384,13 +3384,12 @@ static void ac_parse_environ_buf(const char *buf, size_t total,
         } else {
             for (i = 0; i < nvars; i++) {
                 size_t nlen = strlen(vars[i].name);
-                const char *val = entry + nlen + 1;
 
                 if (entry_len <= nlen ||
                     strncmp(entry, vars[i].name, nlen) != 0 ||
                     entry[nlen] != '=')
                     continue;
-                ac_environ_store(&vars[i], val);
+                ac_environ_store(&vars[i], entry + nlen + 1);
             }
         }
         pos += entry_len + 1;
@@ -4635,32 +4634,36 @@ static int ac_privsep_state_read(char *mode_buf, size_t mode_bufsz,
         if (strncmp(line, "mode=", 5) == 0) {
             size_t n = strlen(line + 5);
 
-            while (n > 0 && (line[5 + n - 1] == '\n' ||
-                             line[5 + n - 1] == '\r'))
-                line[5 + --n] = '\0';
-            if (strlen(line + 5) >= sizeof(mode) ||
-                !ac_privsep_state_mode_valid(line + 5))
+            if (seen_mode) {
                 bad = 1;
-            else {
-                snprintf(mode, sizeof(mode), "%s", line + 5);
-                seen_mode = 1;
+            } else {
+                while (n > 0 && (line[5 + n - 1] == '\n' ||
+                                 line[5 + n - 1] == '\r'))
+                    line[5 + --n] = '\0';
+                if (strlen(line + 5) >= sizeof(mode) ||
+                    !ac_privsep_state_mode_valid(line + 5))
+                    bad = 1;
+                else {
+                    snprintf(mode, sizeof(mode), "%s", line + 5);
+                    seen_mode = 1;
+                }
             }
         } else if (strncmp(line, "consecutive_failures=", 21) == 0) {
-            if (ac_state_parse_long(line + 21, 0, INT_MAX, &v) < 0)
+            if (seen_consec || ac_state_parse_long(line + 21, 0, INT_MAX, &v) < 0)
                 bad = 1;
             else {
                 consec = v;
                 seen_consec = 1;
             }
         } else if (strncmp(line, "fallback=", 9) == 0) {
-            if (ac_state_parse_long(line + 9, 0, 1, &v) < 0)
+            if (seen_fallback || ac_state_parse_long(line + 9, 0, 1, &v) < 0)
                 bad = 1;
             else {
                 fallback = v;
                 seen_fallback = 1;
             }
         } else if (strncmp(line, "pid=", 4) == 0) {
-            if (ac_state_parse_long(line + 4, 1, INT_MAX, &v) < 0)
+            if (seen_pid || ac_state_parse_long(line + 4, 1, INT_MAX, &v) < 0)
                 bad = 1;
             else {
                 pid = v;
@@ -5401,7 +5404,7 @@ static int ac_vklayer_worker_main(int sock_fd)
          * parent enforces the exact deadline and closes the socket
          * on expiry, which ends any blocked recv here. */
         struct ac_vklayer_batch_hdr hdr;
-        struct ac_vklayer_batch_in item;
+        static struct ac_vklayer_batch_in item;
         struct ac_vklayer_batch_out bout;
         uint32_t total = 0;
         uint32_t i;
@@ -5607,6 +5610,8 @@ static int ac_vklayer_output_valid(const struct ac_vklayer_wire_out *r,
          * valid whenever disable_environment is set (and malformed
          * when no key was declared at all). */
         if (r->errno_ != 0)
+            return 0;
+        if (!r->disable_environment && r->disable_env_len)
             return 0;
         if ((r->reserved & AC_VKLAYER_FLAG_DISABLE_ENV_UNTRUSTED) &&
             !r->disable_environment)
@@ -7888,9 +7893,9 @@ static void ac_periodic_implicit_pass(const struct ac_prot_list *pl)
              * periodic signal. */
             if (unknown > confirmed_unknown)
                 logmsg(LOG_WARNING, "pid %d (%s): %u unconfirmed implicit "
-                       "Vulkan layer observation(s) (%s) -- disable state "
-                       "or manifest read incomplete; not counted as active "
-                       "growth",
+                       "Vulkan layer observation(s) -- disable state or "
+                       "manifest read incomplete; not counted as active "
+                       "growth: %s",
                        pl->items[i].pid, pl->items[i].comm,
                        unknown - confirmed_unknown,
                        unconfirmed_names[0] ? unconfirmed_names
