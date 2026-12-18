@@ -310,19 +310,30 @@ static void print_event(const struct ac_event *e)
 /* 1 = zombie/dead, 0 = readable and not zombie, -1 = unknown. */
 static int ac_pid_is_unreaped_zombie(pid_t pid)
 {
-    char path[64], buf[256];
+    char path[64], buf[512];
     FILE *f;
     char *rparen;
+    size_t n = 0;
 
     snprintf(path, sizeof(path), "/proc/%d/stat", (int)pid);
     f = fopen(path, "r");
     if (!f)
         return -1;
-    if (!fgets(buf, sizeof(buf), f)) {
+    /* Read a bounded byte prefix across embedded newlines (comm may
+     * contain one) before locating the final ')'. */
+    while (n < sizeof(buf) - 1) {
+        size_t got = fread(buf + n, 1, sizeof(buf) - 1 - n, f);
+
+        if (got == 0)
+            break;
+        n += got;
+    }
+    if (ferror(f) || n == 0) {
         fclose(f);
         return -1;
     }
     fclose(f);
+    buf[n] = '\0';
     rparen = strrchr(buf, ')');
     if (!rparen || rparen[1] != ' ' || !rparen[2])
         return -1;
@@ -6958,27 +6969,68 @@ static void ac_periodic_discard_dir_cursors(void)
         g_periodic_dir_cursors[i].pending = 0;
 }
 
-/* Whether this pass already stored a manifest with this name for this
- * directory.  A resumed scan whose saved cookie was invalidated (an
- * entry before the saved position disappeared) wraps through the
- * directory and can revisit an entry stored on the first leg; without
- * this check the same path would be merged twice, double-counting its
- * layers and potentially faking baseline growth. */
-static int ac_periodic_scan_seen(
-    const struct ac_periodic_stored_manifest *stored, unsigned int count,
-    const char *dir, const char *name)
+/* Bounded per-directory index of stored manifest basenames.  A
+ * resumed scan whose saved cookie was invalidated (an entry before the
+ * saved position disappeared) wraps through the directory and can
+ * revisit an entry stored on the first leg; without this check the
+ * same path would be merged twice, double-counting its layers and
+ * potentially faking baseline growth.  At most
+ * AC_PERIODIC_PER_DIR_STORE names are inserted, so 1024 open-addressed
+ * slots keep lookups O(1) and the table cannot fill. */
+#define AC_PERIODIC_SEEN_INDEX_SLOTS 1024U
+struct ac_periodic_seen_index {
+    const char *slots[AC_PERIODIC_SEEN_INDEX_SLOTS];
+};
+
+static unsigned int ac_periodic_name_hash(const char *name)
 {
-    size_t dirlen = strlen(dir);
-    unsigned int k;
+    unsigned int h = 2166136261u;
 
-    for (k = 0; k < count; k++) {
-        const char *p = stored[k].path;
-
-        if (strncmp(p, dir, dirlen) == 0 && p[dirlen] == '/' &&
-            strcmp(p + dirlen + 1, name) == 0)
-            return 1;
+    while (*name) {
+        h ^= (unsigned char)*name++;
+        h *= 16777619u;
     }
-    return 0;
+    return h;
+}
+
+static const char *ac_periodic_seen_lookup(
+    const struct ac_periodic_seen_index *index, const char *name)
+{
+    unsigned int slot = ac_periodic_name_hash(name) &
+                        (AC_PERIODIC_SEEN_INDEX_SLOTS - 1);
+    unsigned int probes;
+
+    for (probes = 0; probes < AC_PERIODIC_SEEN_INDEX_SLOTS; probes++) {
+        const char *entry = index->slots[slot];
+
+        if (!entry)
+            return NULL;
+        if (strcmp(entry, name) == 0)
+            return entry;
+        slot = (slot + 1) & (AC_PERIODIC_SEEN_INDEX_SLOTS - 1);
+    }
+    return NULL;
+}
+
+static int ac_periodic_seen_insert(struct ac_periodic_seen_index *index,
+                                   const char *name)
+{
+    unsigned int slot = ac_periodic_name_hash(name) &
+                        (AC_PERIODIC_SEEN_INDEX_SLOTS - 1);
+    unsigned int probes;
+
+    for (probes = 0; probes < AC_PERIODIC_SEEN_INDEX_SLOTS; probes++) {
+        const char *entry = index->slots[slot];
+
+        if (!entry) {
+            index->slots[slot] = name;
+            return 0;
+        }
+        if (strcmp(entry, name) == 0)
+            return 0;
+        slot = (slot + 1) & (AC_PERIODIC_SEEN_INDEX_SLOTS - 1);
+    }
+    return -1;
 }
 
 /* Enumerate .json manifests across all directories, visiting at most
@@ -7002,6 +7054,7 @@ static int ac_periodic_enumerate_manifests(
 {
     struct ac_periodic_dir_info *infos;
     struct ac_periodic_stored_manifest **stored;
+    struct ac_periodic_seen_index **seen_index;
     struct ac_periodic_dir_cursor **dir_cursors;
     unsigned int *stored_counts, *cursors;
     struct ac_periodic_manifest *merged;
@@ -7013,10 +7066,12 @@ static int ac_periodic_enumerate_manifests(
     *out_infos = NULL;
     infos = calloc(nspec ? nspec : 1, sizeof(*infos));
     stored = calloc(nspec ? nspec : 1, sizeof(*stored));
+    seen_index = calloc(nspec ? nspec : 1, sizeof(*seen_index));
     dir_cursors = calloc(nspec ? nspec : 1, sizeof(*dir_cursors));
     stored_counts = calloc(nspec ? nspec : 1, sizeof(*stored_counts));
     cursors = calloc(nspec ? nspec : 1, sizeof(*cursors));
-    if (!infos || !stored || !dir_cursors || !stored_counts || !cursors) {
+    if (!infos || !stored || !seen_index || !dir_cursors ||
+        !stored_counts || !cursors) {
         saved = ENOMEM;
         goto fail;
     }
@@ -7049,7 +7104,8 @@ static int ac_periodic_enumerate_manifests(
         cursor->pending = 0;    /* stage fresh positions for this pass */
         stored[i] = calloc(AC_PERIODIC_PER_DIR_STORE,
                            sizeof(*stored[i]));
-        if (!stored[i]) {
+        seen_index[i] = calloc(1, sizeof(*seen_index[i]));
+        if (!stored[i] || !seen_index[i]) {
             saved = ENOMEM;
             closedir(d);
             goto fail;
@@ -7106,8 +7162,7 @@ static int ac_periodic_enumerate_manifests(
             namelen = strlen(de->d_name);
             if (namelen >= 5 &&
                 strcmp(de->d_name + namelen - 5, ".json") == 0 &&
-                !ac_periodic_scan_seen(stored[i], stored_counts[i],
-                                       specs[i].dir, de->d_name)) {
+                !ac_periodic_seen_lookup(seen_index[i], de->d_name)) {
                 infos[i].total_json++;
                 if (stored_counts[i] < AC_PERIODIC_PER_DIR_STORE) {
                     char path[PATH_MAX];
@@ -7120,6 +7175,14 @@ static int ac_periodic_enumerate_manifests(
                             /* Allocation failure, not a capacity
                              * limit: report ENOMEM instead of
                              * silently dropping a manifest. */
+                            saved = ENOMEM;
+                            closedir(d);
+                            goto fail;
+                        }
+                        if (ac_periodic_seen_insert(
+                                seen_index[i],
+                                copy + strlen(specs[i].dir) + 1) < 0) {
+                            free(copy);
                             saved = ENOMEM;
                             closedir(d);
                             goto fail;
@@ -7221,8 +7284,10 @@ static int ac_periodic_enumerate_manifests(
         for (k = 0; k < stored_counts[i]; k++)
             free(stored[i][k].path);
         free(stored[i]);
+        free(seen_index[i]);
     }
     free(stored);
+    free(seen_index);
     free(dir_cursors);
     free(stored_counts);
     free(cursors);
@@ -7243,7 +7308,12 @@ fail:
             free(stored[i]);
         }
     }
+    if (seen_index) {
+        for (i = 0; i < nspec; i++)
+            free(seen_index[i]);
+    }
     free(stored);
+    free(seen_index);
     free(dir_cursors);
     free(stored_counts);
     free(cursors);
@@ -7391,7 +7461,10 @@ static int ac_periodic_parsed_append(struct ac_periodic_parsed *p,
 
 /* Parse every enumerated manifest once, in batches of
  * AC_VKLAYER_BATCH_MAX_ITEMS.  Returns 0 on success, -1 on a worker
- * failure (split mode only; errno preserved), or -2 on ENOMEM.
+ * failure (split mode only; errno preserved), -2 on ENOMEM, or -3 when
+ * shutdown was requested between batches (no new batch was started;
+ * the caller discards staged cursors without counting a worker
+ * failure or starting monolithic fallback).
  * Manifests that are gone, are not regular files, or are empty are
  * skipped as in the directory scan this replaces; one that failed for
  * any other reason also gets io_failed set, so the caller does not
@@ -7413,6 +7486,8 @@ static int ac_periodic_parse_manifests(
     for (base = 0; base < nmanifests; base += AC_VKLAYER_BATCH_MAX_ITEMS) {
         unsigned int batch_n = nmanifests - base;
 
+        if (g_stop)
+            return -3;
         if (batch_n > AC_VKLAYER_BATCH_MAX_ITEMS)
             batch_n = AC_VKLAYER_BATCH_MAX_ITEMS;
         if (use_split) {
@@ -7740,6 +7815,10 @@ static void ac_periodic_implicit_pass(const struct ac_prot_list *pl)
                     ac_privsep_publish_state();
                 }
             }
+        } else if (parse_rc == -3 || g_stop) {
+            /* Shutdown between batches (or while an in-flight batch
+             * was finishing): not a worker failure, no fallback. */
+            goto out;
         } else if (parse_rc == -1) {
             int saved = errno;
             int action = ac_privsep_policy_step(&g_privsep_policy,
@@ -7768,6 +7847,8 @@ static void ac_periodic_implicit_pass(const struct ac_prot_list *pl)
             ac_periodic_clear_read_marks(manifests, nmanifests);
             parse_rc = ac_periodic_parse_manifests(manifests, nmanifests,
                                                    0, &parsed, NULL);
+            if (parse_rc == -3 || g_stop)
+                goto out;
             if (parse_rc != 0) {
                 logmsg(LOG_WARNING, "periodic implicit-layer check: "
                        "parse skipped (allocation failure); retrying next pass");
@@ -7782,6 +7863,8 @@ static void ac_periodic_implicit_pass(const struct ac_prot_list *pl)
         ac_periodic_clear_read_marks(manifests, nmanifests);
         parse_rc = ac_periodic_parse_manifests(manifests, nmanifests, 0,
                                                &parsed, NULL);
+        if (parse_rc == -3 || g_stop)
+            goto out;
         if (parse_rc != 0) {
             logmsg(LOG_WARNING, "periodic implicit-layer check: "
                    "parse skipped (allocation failure); retrying next pass");

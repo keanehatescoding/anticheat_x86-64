@@ -804,6 +804,21 @@ static void test_privsep_mode(void)
     ac_privsep_reset_for_test();
 }
 
+/* The daemon state record is trusted only while its recorded pid is
+ * live and not a zombie; comm may contain newlines, so the /proc stat
+ * state read must span them before locating the final ')'. */
+static void test_pid_state_reader(void)
+{
+    CHECK(ac_pid_is_unreaped_zombie(getpid()) == 0,
+          "live process state readable");
+
+    CHECK(prctl(PR_SET_NAME, "ac\nnewline", 0, 0, 0) == 0,
+          "set process name with embedded newline");
+    CHECK(ac_pid_is_unreaped_zombie(getpid()) == 0,
+          "live process with newline in comm is not treated as unknown/zombie");
+    (void)prctl(PR_SET_NAME, "daemon_robust", 0, 0, 0);
+}
+
 /* #34: with every deferred-reap slot occupied by a live (stopped)
  * child, the worker must refuse to fork -- EAGAIN, inconclusive --
  * rather than risk an untrackable zombie; after the stuck children
@@ -1670,7 +1685,7 @@ multi_fail_cleanup:
         struct ac_periodic_dir_spec one[1];
         struct ac_periodic_manifest *m = NULL;
         struct ac_periodic_dir_info *inf = NULL;
-        unsigned int n = 0, f;
+        unsigned int n = 0, f, created = 0;
         char p[700];
 
         CHECK(mkdtemp(root) != NULL, "budget test temp dir");
@@ -1684,14 +1699,17 @@ multi_fail_cleanup:
             if (fp) {
                 fputs("{}", fp);
                 fclose(fp);
+                created++;
             }
         }
+        CHECK(created == AC_PERIODIC_ENUM_BUDGET,
+              "budget fixture created in full");
         one[0].dir = many;
         one[0].owner_home = -1;
         one[0].owned = 0;
         CHECK(ac_periodic_enumerate_manifests(one, 1, &m, &n, &inf) == 0 &&
               inf && inf->partial_scan && !ac_periodic_dir_complete(&inf[0]) &&
-              inf->total_json < AC_PERIODIC_ENUM_BUDGET,
+              inf->total_json == AC_PERIODIC_ENUM_BUDGET - 2,
               "bounded enumeration reports a lower bound and incomplete coverage");
         for (f = 0; f < n; f++)
             free(m[f].path);
@@ -1883,6 +1901,23 @@ multi_fail_cleanup:
             CHECK(ac_periodic_parse_manifests(pm, 2, 0, &parsed, NULL) == 0 &&
                   !pm[0].io_failed && !pm[1].io_failed,
                   "vanished / non-regular manifest is a skip, not io_failed");
+            ac_periodic_parsed_free(&parsed);
+        }
+        {
+            /* Shutdown requested before a batch starts is a distinct
+             * cancellation result, not a worker failure or parse error. */
+            struct ac_periodic_manifest cm[1];
+            struct ac_periodic_parsed parsed;
+
+            snprintf(p, sizeof(p), "%s/s0.json", small);
+            memset(cm, 0, sizeof(cm));
+            memset(&parsed, 0, sizeof(parsed));
+            cm[0].path = p;
+            cm[0].owner_home = -1;
+            g_stop = 1;
+            CHECK(ac_periodic_parse_manifests(cm, 1, 1, &parsed, NULL) == -3,
+                  "shutdown before a batch returns cancelled");
+            g_stop = 0;
             ac_periodic_parsed_free(&parsed);
         }
         if (geteuid() != 0) {
@@ -2306,6 +2341,7 @@ int main(int argc, char **argv)
     test_privsep_state_publish_xfsz();
     test_vklayer_seccomp();
     test_privsep_mode();
+    test_pid_state_reader();
     test_vklayer_reap_slots();
     test_layer_env_verdict();
     test_privsep_policy();
@@ -2971,31 +3007,22 @@ int main(int argc, char **argv)
         /* Wrapped-scan dedup: a resumed directory traversal that revisits
          * an entry already stored in the same pass must not count or
          * store it twice. */
-        struct ac_periodic_stored_manifest stored[2];
-        char pa[] = "/etc/vulkan/implicit_layer.d/a.json";
-        char pb[] = "/etc/vulkan/implicit_layer.d/b.json";
+        struct ac_periodic_seen_index index;
 
-        memset(stored, 0, sizeof(stored));
-        stored[0].path = pa;
-        stored[1].path = pb;
-        CHECK(ac_periodic_scan_seen(stored, 2,
-                                    "/etc/vulkan/implicit_layer.d",
-                                    "a.json") == 1,
+        memset(&index, 0, sizeof(index));
+        CHECK(ac_periodic_seen_lookup(&index, "a.json") == NULL,
+              "scan dedup on an empty index admits every name");
+        CHECK(ac_periodic_seen_insert(&index, "a.json") == 0 &&
+              ac_periodic_seen_insert(&index, "b.json") == 0,
+              "scan dedup indexes stored basenames");
+        CHECK(ac_periodic_seen_lookup(&index, "a.json") != NULL,
               "scan dedup finds an already-stored manifest name");
-        CHECK(ac_periodic_scan_seen(stored, 2,
-                                    "/etc/vulkan/implicit_layer.d",
-                                    "b.json") == 1,
+        CHECK(ac_periodic_seen_lookup(&index, "b.json") != NULL,
               "scan dedup finds a later stored manifest name");
-        CHECK(ac_periodic_scan_seen(stored, 2,
-                                    "/etc/vulkan/implicit_layer.d",
-                                    "c.json") == 0,
+        CHECK(ac_periodic_seen_lookup(&index, "c.json") == NULL,
               "scan dedup admits an unseen manifest name");
-        CHECK(ac_periodic_scan_seen(stored, 0,
-                                    "/etc/vulkan/implicit_layer.d",
-                                    "a.json") == 0,
-              "scan dedup on an empty list admits every name");
-        CHECK(ac_periodic_scan_seen(stored, 2, "/etc/vulkan", "a.json") == 0,
-              "scan dedup matches the full directory path, not a prefix");
+        CHECK(ac_periodic_seen_insert(&index, "a.json") == 0,
+              "scan dedup reinsertion is idempotent");
     }
 
     {

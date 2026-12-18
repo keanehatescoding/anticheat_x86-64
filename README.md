@@ -471,8 +471,19 @@ same-uid ptrace), not from uid uniqueness; and the installed daemon binary
 must be world-executable (mode `0755`, as `make install` and the packages
 install it), because the worker `fexecve`s it as uid 65534 after dropping
 privileges — a `0700` install makes the probe fail with `EACCES` and the
-check silently degrades to the monolithic fallback above. Periodic checks
-are not converted and still parse monolithically.
+check silently degrades to the monolithic fallback above.
+Periodic implicit-layer checks use the same batch worker once the
+startup probe succeeds: each pass sends its manifests in up to eight
+batches to fresh sandboxed workers. In `AC_PRIVSEP=auto` mode, three
+consecutive worker-failed periodic passes switch the daemon to
+in-process monolithic parsing with a loud warning (and the fallback flag
+is published for `status`); `AC_PRIVSEP=required` never falls back and
+keeps failed passes inconclusive. `status` reads the live daemon's
+published policy record (mode, consecutive failure count, fallback flag)
+rather than probing the worker itself; only when no live daemon record
+is available does it fall back to its own startup-probe result. The
+startup-probe fallback described above remains separate from this
+per-pass policy.
 
 **A small, explicitly non-exhaustive allowlist** of common legitimate
 overlay/vendor layer name prefixes (MangoHud, `vkBasalt`, RenderDoc,

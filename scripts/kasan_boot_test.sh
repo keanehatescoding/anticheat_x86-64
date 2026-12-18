@@ -399,6 +399,15 @@ if [ "\$periodic_fixture_ok" -eq 1 ]; then
         if kill -0 \$periodic_pid 2>/dev/null; then
             kill -KILL \$periodic_pid 2>/dev/null || true
             periodic_died_early=1
+            periodic_kill_waited=0
+            while kill -0 \$periodic_pid 2>/dev/null && [ "\$periodic_kill_waited" -lt 10 ]; do
+                sleep 1
+                periodic_kill_waited=\$((periodic_kill_waited + 1))
+            done
+            if kill -0 \$periodic_pid 2>/dev/null; then
+                echo "AC_KASAN_BOOT: privsep periodic FAIL (daemon survived SIGKILL; shutdown failed)"
+                exit 1
+            fi
         fi
     else
         periodic_died_early=1
