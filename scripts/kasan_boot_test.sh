@@ -395,10 +395,10 @@ fi
 cat "\$periodic_log"
 if [ "\$periodic_fixture_ok" -ne 1 ]; then
     echo "AC_KASAN_BOOT: privsep periodic fixture setup FAIL"
-elif periodic_warned; then
-    echo "AC_KASAN_BOOT: privsep periodic ok"
 elif [ "\${periodic_died_early:-0}" -eq 1 ]; then
     echo "AC_KASAN_BOOT: privsep periodic FAIL (daemon exited early, rc=\${periodic_rc:-1})"
+elif periodic_warned; then
+    echo "AC_KASAN_BOOT: privsep periodic ok"
 else
     echo "AC_KASAN_BOOT: privsep periodic FAIL"
 fi

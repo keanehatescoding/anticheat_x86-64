@@ -4608,7 +4608,9 @@ static int ac_privsep_state_read(char *mode_buf, size_t mode_bufsz,
 {
     struct stat st;
     FILE *f;
-    char line[256];
+    char *line = NULL;
+    size_t linecap = 0;
+    ssize_t linelen;
     char mode[64] = "";
     long consec = 0, fallback = 0, pid = 0;
     int seen_mode = 0, seen_consec = 0, seen_fallback = 0, seen_pid = 0;
@@ -4628,8 +4630,14 @@ static int ac_privsep_state_read(char *mode_buf, size_t mode_bufsz,
         close(fd);
         return -1;
     }
-    while (!bad && fgets(line, sizeof(line), f)) {
+    while (!bad && (linelen = getline(&line, &linecap, f)) != -1) {
         long v;
+
+        if (linelen <= 0 || (size_t)linelen > 255 ||
+            memchr(line, '\0', (size_t)linelen) != NULL) {
+            bad = 1;
+            break;
+        }
 
         if (strncmp(line, "mode=", 5) == 0) {
             size_t n = strlen(line + 5);
@@ -4671,6 +4679,7 @@ static int ac_privsep_state_read(char *mode_buf, size_t mode_bufsz,
             }
         }
     }
+    free(line);
     fclose(f);
     if (bad || !seen_mode || !seen_consec || !seen_fallback || !seen_pid)
         return -1;
@@ -5844,6 +5853,7 @@ static int ac_vklayer_batch_remaining_ms(const struct timespec *start,
 {
     struct timespec now, deadline;
     long rem_ms;
+    long rem_ns;
 
     if (clock_gettime(CLOCK_MONOTONIC, &now) < 0)
         return -1;
@@ -5857,10 +5867,12 @@ static int ac_vklayer_batch_remaining_ms(const struct timespec *start,
     if (now.tv_sec > deadline.tv_sec ||
         (now.tv_sec == deadline.tv_sec && now.tv_nsec >= deadline.tv_nsec))
         return 0;
-    rem_ms = (deadline.tv_sec - now.tv_sec) * 1000L +
-             (deadline.tv_nsec - now.tv_nsec) / 1000000L;
-    if (rem_ms <= 0)
-        rem_ms = 1;     /* <1ms left but not expired: give poll 1ms */
+    rem_ns = (long)(deadline.tv_sec - now.tv_sec) * 1000000000L +
+             (deadline.tv_nsec - now.tv_nsec);
+    if (rem_ns <= 0)
+        return 0;
+    /* Round up fractional ms so poll does not expire before the deadline. */
+    rem_ms = (rem_ns + 999999L) / 1000000L;
     if (rem_ms > INT_MAX)
         rem_ms = INT_MAX;
     return (int)rem_ms;
@@ -5885,6 +5897,8 @@ static int ac_vklayer_batch_send(int sock, const void *buf, size_t len,
         pfd.revents = 0;
         rc = poll(&pfd, 1, remaining);
         if (rc == 0) {
+            if (ac_vklayer_batch_remaining_ms(start, deadline_ms) > 0)
+                continue;
             errno = ETIMEDOUT;
             return -1;
         }
@@ -5895,6 +5909,10 @@ static int ac_vklayer_batch_send(int sock, const void *buf, size_t len,
         }
         if (!(pfd.revents & POLLOUT)) {
             errno = EIO;
+            return -1;
+        }
+        if (ac_vklayer_batch_remaining_ms(start, deadline_ms) <= 0) {
+            errno = ETIMEDOUT;
             return -1;
         }
         n = send(sock, buf, len, MSG_NOSIGNAL | MSG_DONTWAIT);
@@ -5928,6 +5946,8 @@ static int ac_vklayer_batch_recv(int sock, void *buf, size_t len,
         pfd.revents = 0;
         rc = poll(&pfd, 1, remaining);
         if (rc == 0) {
+            if (ac_vklayer_batch_remaining_ms(start, deadline_ms) > 0)
+                continue;
             errno = ETIMEDOUT;
             return -1;
         }
@@ -6011,7 +6031,7 @@ static int ac_vklayer_batch_exchange(int sock,
                               deadline_ms) < 0)
         return -1;
     for (i = 0; i < count; i++) {
-        struct ac_vklayer_batch_in in;
+        static struct ac_vklayer_batch_in in;
         struct ac_vklayer_batch_out bout;
         struct ac_vklayer_wire_out out;
         size_t send_len;
@@ -7393,7 +7413,7 @@ static int ac_periodic_parse_manifests(
             batch_n = AC_VKLAYER_BATCH_MAX_ITEMS;
         if (use_split) {
             struct ac_vklayer_batch_item items[AC_VKLAYER_BATCH_MAX_ITEMS];
-            struct ac_vklayer_batch_result results[AC_VKLAYER_BATCH_MAX_ITEMS];
+            static struct ac_vklayer_batch_result results[AC_VKLAYER_BATCH_MAX_ITEMS];
             unsigned int item_manifest[AC_VKLAYER_BATCH_MAX_ITEMS];
             char *bufs[AC_VKLAYER_BATCH_MAX_ITEMS];
             unsigned int nitems = 0, i;

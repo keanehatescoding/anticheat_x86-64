@@ -1998,8 +1998,8 @@ multi_fail_cleanup:
         }
         for (tries = 0; child > 0 && tries < 200 && !ready; tries++) {
             struct timespec req = { 0, 5000000L };
-            char path[64], buf[8], statbuf[256];
-            ssize_t got = -1, st = -1;
+            char path[64], buf[8], statbuf[256], exebuf[256];
+            ssize_t got = -1, st = -1, exn = -1;
             int fd, sfd;
 
             snprintf(path, sizeof(path), "/proc/%d/environ", (int)child);
@@ -2014,9 +2014,18 @@ multi_fail_cleanup:
                 st = read(sfd, statbuf, sizeof(statbuf) - 1);
                 close(sfd);
             }
-            if (got == 0 && st > 0) {
+            snprintf(path, sizeof(path), "/proc/%d/exe", (int)child);
+            exn = readlink(path, exebuf, sizeof(exebuf) - 1);
+            if (exn >= 0)
+                exebuf[exn] = '\0';
+            if (got == 0 && st > 0 && exn > 0) {
+                const char *base;
+
                 statbuf[st] = '\0';
-                if (strstr(statbuf, ") Z ") == NULL)
+                base = strrchr(exebuf, '/');
+                base = base ? base + 1 : exebuf;
+                if (strstr(statbuf, ") Z ") == NULL &&
+                    strcmp(base, "sleep") == 0)
                     ready = 1;
             }
             if (!ready)
