@@ -4677,6 +4677,10 @@ static int ac_privsep_state_read(char *mode_buf, size_t mode_bufsz,
                 pid = v;
                 seen_pid = 1;
             }
+        } else {
+            /* Reject malformed or unknown lines: the state record is a
+             * small fixed schema published by this daemon. */
+            bad = 1;
         }
     }
     free(line);
@@ -7575,6 +7579,7 @@ static void ac_periodic_implicit_pass(const struct ac_prot_list *pl)
     struct ac_periodic_parsed parsed;
     struct ac_implicit_layer *filter_buf = NULL;
     int want_split, required, parse_rc;
+    int parsed_via_worker = 0;
     int any_partial = 0;
 
     memset(&parsed, 0, sizeof(parsed));
@@ -7716,6 +7721,7 @@ static void ac_periodic_implicit_pass(const struct ac_prot_list *pl)
              * manifests) must not reset the failure count or claim
              * recovery.  No-match exchanges count as exchanges. */
             if (exchanged) {
+                parsed_via_worker = 1;
                 (void)ac_privsep_policy_step(&g_privsep_policy, required, 0);
                 if (before_consec > 0 || before_fallback) {
                     logmsg(LOG_INFO, "privsep: Vulkan worker recovered; "
@@ -7923,19 +7929,25 @@ static void ac_periodic_implicit_pass(const struct ac_prot_list *pl)
                 logmsg(LOG_WARNING, "pid %d (%s): %u unconfirmed implicit "
                        "Vulkan layer observation(s) -- disable state or "
                        "manifest read incomplete; not counted as active "
-                       "growth: %s",
+                       "growth: %s%s",
                        pl->items[i].pid, pl->items[i].comm,
                        unknown - confirmed_unknown,
                        unconfirmed_names[0] ? unconfirmed_names
-                                            : "beyond the listing cap");
+                                            : "beyond the listing cap",
+                       parsed_via_worker
+                           ? " (parsed by privsep Vulkan worker batch exchange)"
+                           : "");
             if (slot == AC_MAX_PROTS)
                 continue;   /* no baseline yet and no free slot */
             if (d.warn)
                 logmsg(LOG_WARNING, "pid %d (%s): %u unrecognized implicit "
                        "Vulkan layer(s) active (%s) -- not in the known-overlay "
-                       "allowlist; informational only, not a verdict on its own",
+                       "allowlist; informational only, not a verdict on its own%s",
                        pl->items[i].pid, pl->items[i].comm, confirmed_unknown,
-                       names[0] ? names : "beyond the listing cap");
+                       names[0] ? names : "beyond the listing cap",
+                       parsed_via_worker
+                           ? " (parsed by privsep Vulkan worker batch exchange)"
+                           : "");
             g_implicit_layer_baseline[slot].count = d.count;
         }
     }

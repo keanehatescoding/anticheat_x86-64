@@ -1442,7 +1442,11 @@ static void test_privsep_policy(void)
                 fputs("{}", fp);
                 fclose(fp);
             }
-            snprintf(p, sizeof(p), "%s/b%u.json", db, f);
+        }
+        for (f = 0; f < 520; f++) {
+            FILE *fp;
+
+            snprintf(p, sizeof(p), "%s/b%03u.json", db, f);
             fp = fopen(p, "w");
             if (fp) {
                 fputs("{}", fp);
@@ -1455,38 +1459,65 @@ static void test_privsep_policy(void)
         cb = ac_periodic_dir_cursor_get(db);
         CHECK(ca && cb, "retry test cursors obtainable");
 
-        for (pass = 1; pass <= AC_PERIODIC_READ_RETRY_LIMIT + 1; pass++) {
-            unsigned int k;
+        {
+            char seen_db_pass1[520];
+            memset(seen_db_pass1, 0, sizeof(seen_db_pass1));
+            for (pass = 1; pass <= AC_PERIODIC_READ_RETRY_LIMIT + 1; pass++) {
+                unsigned int k;
+                int saw_db_new = 0;
+                unsigned int db_seen = 0;
 
-            CHECK(ac_periodic_enumerate_manifests(specs, 2, &m, &n,
-                                                  &inf) == 0,
-                  "retry enumeration succeeds");
-            saw_failed = 0;
-            for (k = 0; k < n; k++)
-                if (strstr(m[k].path, "/da/a1.json") != NULL) {
-                    m[k].read_failed = 1;
-                    saw_failed = 1;
-                    if (pass == AC_PERIODIC_READ_RETRY_LIMIT + 1)
-                        a1_next = m[k].next_cookie;
+                CHECK(ac_periodic_enumerate_manifests(specs, 2, &m, &n,
+                                                      &inf) == 0,
+                      "retry enumeration succeeds");
+                saw_failed = 0;
+                for (k = 0; k < n; k++) {
+                    const char *base;
+
+                    if (strstr(m[k].path, "/da/a1.json") != NULL) {
+                        m[k].read_failed = 1;
+                        saw_failed = 1;
+                        if (pass == AC_PERIODIC_READ_RETRY_LIMIT + 1)
+                            a1_next = m[k].next_cookie;
+                    }
+                    base = strrchr(m[k].path, '/');
+                    base = base ? base + 1 : m[k].path;
+                    if (strncmp(base, "b", 1) == 0 && strlen(base) == 9) {
+                        int idx = atoi(base + 1);
+                        if (idx >= 0 && idx < 520) {
+                            db_seen++;
+                            if (pass == 1)
+                                seen_db_pass1[idx] = 1;
+                            else if (!seen_db_pass1[idx])
+                                saw_db_new = 1;
+                        }
+                    }
                 }
-            CHECK(saw_failed, "failed manifest selected for retry attempt");
-            ac_periodic_commit_dir_cursors(m, n);
-            if (pass <= AC_PERIODIC_READ_RETRY_LIMIT) {
-                CHECK(ca && ca->has_cookie && ca->retry_count == pass &&
-                      cb && !cb->has_cookie,
-                      "failed-read dir retries its entry while sibling "
-                      "directory advances");
-            } else {
-                CHECK(ca && ca->has_cookie && ca->cookie == a1_next &&
-                      ca->retry_count == 0,
-                      "retry budget exhausted resumes just past the bad entry");
+                CHECK(saw_failed, "failed manifest selected for retry attempt");
+                ac_periodic_commit_dir_cursors(m, n);
+                if (pass <= AC_PERIODIC_READ_RETRY_LIMIT) {
+                    CHECK(ca && ca->has_cookie && ca->retry_count == pass &&
+                          cb && cb->has_cookie,
+                          "failed-read dir retries its entry while sibling "
+                          "directory advances");
+                    if (pass == 1)
+                        CHECK(db_seen > 0 && db_seen < 520,
+                              "sibling directory is capped on first pass");
+                    if (pass == 2)
+                        CHECK(saw_db_new,
+                              "sibling cursor progresses past earlier entries");
+                } else {
+                    CHECK(ca && ca->has_cookie && ca->cookie == a1_next &&
+                          ca->retry_count == 0,
+                          "retry budget exhausted resumes just past the bad entry");
+                }
+                for (k = 0; k < n; k++)
+                    free(m[k].path);
+                free(m);
+                free(inf);
+                m = NULL;
+                inf = NULL;
             }
-            for (k = 0; k < n; k++)
-                free(m[k].path);
-            free(m);
-            free(inf);
-            m = NULL;
-            inf = NULL;
         }
         CHECK(ac_periodic_enumerate_manifests(specs, 2, &m, &n,
                                               &inf) == 0,
@@ -1506,7 +1537,9 @@ static void test_privsep_policy(void)
         for (f = 0; f < 3; f++) {
             snprintf(p, sizeof(p), "%s/a%u.json", da, f);
             unlink(p);
-            snprintf(p, sizeof(p), "%s/b%u.json", db, f);
+        }
+        for (f = 0; f < 520; f++) {
+            snprintf(p, sizeof(p), "%s/b%03u.json", db, f);
             unlink(p);
         }
         rmdir(da);

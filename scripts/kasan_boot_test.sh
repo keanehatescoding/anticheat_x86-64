@@ -338,11 +338,16 @@ if [ "\$periodic_fixture_ok" -eq 1 ]; then
     periodic_pid=\$!
     # One predicate for the whole proof: a single log line must name the
     # protected sleep pid (\$V), the growth warning, and the fixture
-    # layer.  The daemon is itself protected and warns about its own
-    # pid too, so an "any warning line" grep could pass on the wrong
-    # process without the periodic path ever observing the fixture.
+    # layer, and carry the daemon's positive evidence that this pass's
+    # parse went through the privsep Vulkan worker batch exchange (the
+    # suffix is emitted only when a real exchange completed, so a
+    # regression routing the periodic warning through monolithic parsing
+    # cannot satisfy it).  The daemon is itself protected and warns
+    # about its own pid too, so an "any warning line" grep could pass on
+    # the wrong process without the periodic path ever observing the
+    # fixture.
     periodic_warned() {
-        grep -qE "^pid \${V} \(sleep\): [0-9]+ unrecognized implicit Vulkan layer\(s\) active \(.*VK_LAYER_AC_KASAN_PERIODIC_UNKNOWN" "\$periodic_log" &&
+        grep -qE "^pid \${V} \(sleep\): [0-9]+ unrecognized implicit Vulkan layer\(s\) active \(.*VK_LAYER_AC_KASAN_PERIODIC_UNKNOWN.*\(parsed by privsep Vulkan worker batch exchange\)$" "\$periodic_log" &&
             ! grep -q "falling back to monolithic" "\$periodic_log"
     }
     if ! printf '%s\n' '{"name":"VK_LAYER_AC_KASAN_PERIODIC_UNKNOWN","library_path":"/tmp/ac_kasan_periodic.so"}' > /usr/local/share/vulkan/implicit_layer.d/ac-kasan-periodic.json; then

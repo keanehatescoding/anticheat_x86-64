@@ -1498,8 +1498,16 @@ static pid_t spawn_fake_batch_peer(enum fake_batch_mode mode, int *sock_out)
                 out.status = -1;
                 out.errno_ = EIO;
             } else {
-                out.status = 0;
+                static const char name[] = "VK_LAYER_FAKE_BATCH_OK";
+                static const char lib[] = "/tmp/ac_fake_batch_ok.so";
+
+                out.status = 1;
                 out.errno_ = 0;
+                out.truncated = item.truncated;
+                out.name_len = (uint32_t)(sizeof(name) - 1);
+                out.library_path_len = (uint32_t)(sizeof(lib) - 1);
+                memcpy(out.name, name, sizeof(name));
+                memcpy(out.library_path, lib, sizeof(lib));
             }
             if (write(sv[1], &out, sizeof(out)) != (ssize_t)sizeof(out))
                 _exit(2);
@@ -1631,7 +1639,8 @@ static void test_batch_periodic(void)
         if (pid > 0) {
             errno = 0;
             rc = ac_vklayer_batch_exchange(sock, items, 2, fres, 2000);
-            CHECK(rc == 0 && fres[0].status == -1 && fres[1].status == 0,
+            CHECK(rc == 0 && fres[0].status == -1 && fres[1].status == 1 &&
+                  strcmp(fres[1].layer.name, "VK_LAYER_FAKE_BATCH_OK") == 0,
                   "batch aligned error reply stays per-item");
             close(sock);
             reap_fake_peer(pid);
