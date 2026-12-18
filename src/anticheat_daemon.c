@@ -4354,28 +4354,46 @@ static int ac_privsep_policy_step(struct ac_privsep_policy_state *pol,
 #define AC_PRIVSEP_STATE_PATH "/run/anticheat-daemon/privsep.state"
 static const char *g_privsep_state_path = AC_PRIVSEP_STATE_PATH;
 static int g_privsep_state_lock_fd = -1;
+static char g_privsep_state_lock_path[PATH_MAX];
 
 static int ac_privsep_state_lock(void)
 {
     char lock_path[PATH_MAX];
     int fd;
 
-    if (g_privsep_state_lock_fd >= 0)
-        return 0;
     if (snprintf(lock_path, sizeof(lock_path), "%s.lock", g_privsep_state_path)
         >= (int)sizeof(lock_path)) {
         errno = ENAMETOOLONG;
         return -1;
     }
-    fd = open(lock_path, O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0644);
+    if (g_privsep_state_lock_fd >= 0 &&
+        strcmp(g_privsep_state_lock_path, lock_path) == 0)
+        return 0;
+    if (g_privsep_state_lock_fd >= 0) {
+        close(g_privsep_state_lock_fd);
+        g_privsep_state_lock_fd = -1;
+        g_privsep_state_lock_path[0] = '\0';
+    }
+    fd = open(lock_path, O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600);
     if (fd < 0)
         return -1;
+    /* Tighten an existing inode without replacing it (replacement would
+     * let concurrent publishers lock different files). The state record
+     * itself remains 0644/readable. */
+    if (fchmod(fd, 0600) < 0) {
+        int saved = errno;
+        close(fd);
+        errno = saved;
+        return -1;
+    }
     if (flock(fd, LOCK_EX | LOCK_NB) != 0) {
         int saved = errno;
         close(fd);
         errno = saved;
         return -1;
     }
+    snprintf(g_privsep_state_lock_path, sizeof(g_privsep_state_lock_path),
+             "%s", lock_path);
     g_privsep_state_lock_fd = fd;
     return 0;
 }
@@ -5819,16 +5837,28 @@ struct ac_vklayer_batch_result {
 static int ac_vklayer_batch_remaining_ms(const struct timespec *start,
                                          uint32_t deadline_ms)
 {
-    struct timespec now;
-    long elapsed;
+    struct timespec now, deadline;
+    long rem_ms;
 
     if (clock_gettime(CLOCK_MONOTONIC, &now) < 0)
         return -1;
-    elapsed = (long)((now.tv_sec - start->tv_sec) * 1000L +
-                     (now.tv_nsec - start->tv_nsec) / 1000000L);
-    if (elapsed >= (long)deadline_ms)
+    deadline.tv_sec = start->tv_sec + (time_t)(deadline_ms / 1000U);
+    deadline.tv_nsec = start->tv_nsec +
+                       (long)(deadline_ms % 1000U) * 1000000L;
+    if (deadline.tv_nsec >= 1000000000L) {
+        deadline.tv_sec++;
+        deadline.tv_nsec -= 1000000000L;
+    }
+    if (now.tv_sec > deadline.tv_sec ||
+        (now.tv_sec == deadline.tv_sec && now.tv_nsec >= deadline.tv_nsec))
         return 0;
-    return (int)(deadline_ms - (uint32_t)elapsed);
+    rem_ms = (deadline.tv_sec - now.tv_sec) * 1000L +
+             (deadline.tv_nsec - now.tv_nsec) / 1000000L;
+    if (rem_ms <= 0)
+        rem_ms = 1;     /* <1ms left but not expired: give poll 1ms */
+    if (rem_ms > INT_MAX)
+        rem_ms = INT_MAX;
+    return (int)rem_ms;
 }
 
 static int ac_vklayer_batch_send(int sock, const void *buf, size_t len,
@@ -7616,20 +7646,20 @@ static void ac_periodic_implicit_pass(const struct ac_prot_list *pl)
      * not) -- never a debug-only note. */
     for (i = 0; i < nspec; i++) {
         total_present += infos[i].total_json;
-        if (infos[i].partial_scan) {
+        if (infos[i].io_failed) {
             any_partial = 1;
-            if (infos[i].io_failed)
-                logmsg(LOG_WARNING, "periodic implicit-layer check: "
-                       "directory listing failed in %s; at least %u "
-                       "manifest(s) present, resuming next pass (directory "
-                       "not fully examined this pass)",
-                       specs[i].dir, infos[i].total_json);
-            else
-                logmsg(LOG_WARNING, "periodic implicit-layer check: directory "
-                       "scan budget reached in %s; at least %u manifest(s) "
-                       "present, resuming next pass (directory not fully "
-                       "examined this pass)",
-                       specs[i].dir, infos[i].total_json);
+            logmsg(LOG_WARNING, "periodic implicit-layer check: "
+                   "directory listing failed in %s; at least %u "
+                   "manifest(s) present, resuming next pass (directory "
+                   "not fully examined this pass)",
+                   specs[i].dir, infos[i].total_json);
+        } else if (infos[i].partial_scan) {
+            any_partial = 1;
+            logmsg(LOG_WARNING, "periodic implicit-layer check: directory "
+                   "scan budget reached in %s; at least %u manifest(s) "
+                   "present, resuming next pass (directory not fully "
+                   "examined this pass)",
+                   specs[i].dir, infos[i].total_json);
         }
         if (infos[i].flood)
             logmsg(LOG_WARNING, "periodic implicit-layer check: flood "

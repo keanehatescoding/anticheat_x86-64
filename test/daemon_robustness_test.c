@@ -599,23 +599,25 @@ static void test_close_range_enosys_fallback(void)
  * daemon.  Runs in a forked child because a regression kills it. */
 static void test_privsep_state_publish_xfsz(void)
 {
-    pid_t pid = fork();
+    char dir[] = "/tmp/ac_xfsz_state_XXXXXX";
+    char path[256], lock_path[320];
+    pid_t pid;
     int status = 0;
 
+    CHECK(mkdtemp(dir) != NULL, "xfsz test temp dir");
+    snprintf(path, sizeof(path), "%s/privsep.state", dir);
+    snprintf(lock_path, sizeof(lock_path), "%s.lock", path);
+    pid = fork();
     if (pid == 0) {
         struct rlimit rl;
         struct sigaction act;
-        char dir[] = "/tmp/ac_xfsz_state_XXXXXX";
-        char path[256], tmp_path[320];
+        char tmp_path[320];
         sigset_t mask;
 
         memset(&act, 0, sizeof(act));
         act.sa_handler = SIG_DFL;
         if (sigaction(SIGXFSZ, &act, NULL) < 0)
             _exit(2);
-        if (mkdtemp(dir) == NULL)
-            _exit(2);
-        snprintf(path, sizeof(path), "%s/privsep.state", dir);
         snprintf(tmp_path, sizeof(tmp_path), "%s.tmp%ld", path,
                  (long)getpid());
         g_privsep_state_path = path;
@@ -634,13 +636,10 @@ static void test_privsep_state_publish_xfsz(void)
             _exit(6);
         if (sigismember(&mask, SIGXFSZ))
             _exit(6);   /* previous mask not restored */
-        rmdir(dir);
         _exit(0);
     }
     CHECK(pid > 0, "fork SIGXFSZ state publish test child");
-    if (pid <= 0)
-        return;
-    {
+    if (pid > 0) {
         pid_t reaped;
 
         while ((reaped = waitpid(pid, &status, 0)) < 0 && errno == EINTR)
@@ -649,6 +648,13 @@ static void test_privsep_state_publish_xfsz(void)
               WEXITSTATUS(status) == 0,
               "state publish EFBIG survives SIGXFSZ and restores the mask");
     }
+    if (g_privsep_state_lock_fd >= 0) {
+        close(g_privsep_state_lock_fd);
+        g_privsep_state_lock_fd = -1;
+    }
+    unlink(lock_path);
+    unlink(path);
+    rmdir(dir);
 }
 
 #ifdef __x86_64__
@@ -1028,6 +1034,15 @@ static void test_privsep_policy(void)
             unlink(fifo_path);
             g_privsep_state_path = state_path;
         }
+        if (g_privsep_state_lock_fd >= 0) {
+            close(g_privsep_state_lock_fd);
+            g_privsep_state_lock_fd = -1;
+        }
+        {
+            char lock_path[320];
+            snprintf(lock_path, sizeof(lock_path), "%s.lock", state_path);
+            unlink(lock_path);
+        }
         unlink(state_path);
         rmdir(state_dir);
         g_privsep_state_path = AC_PRIVSEP_STATE_PATH;
@@ -1136,6 +1151,15 @@ static void test_privsep_policy(void)
                                     &fallback, &pid_seen) == 0 &&
               strcmp(mode, "split") == 0 && consec == 1,
               "state record read back from the dedicated directory");
+        if (g_privsep_state_lock_fd >= 0) {
+            close(g_privsep_state_lock_fd);
+            g_privsep_state_lock_fd = -1;
+        }
+        {
+            char lock_path[384];
+            snprintf(lock_path, sizeof(lock_path), "%s.lock", path);
+            unlink(lock_path);
+        }
         unlink(path);
         rmdir(nested);
         rmdir(root);
