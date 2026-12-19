@@ -1588,7 +1588,7 @@ static void test_batch_periodic(void)
     {
         struct ac_vklayer_batch_result fres[2];
         struct timespec t0, t1;
-        long elapsed_ms;
+        long long elapsed_ns;
 
         memset(fres, 0, sizeof(fres));
         pid = spawn_fake_batch_peer(FAKE_BATCH_NEVER_REPLY, &sock);
@@ -1598,10 +1598,15 @@ static void test_batch_periodic(void)
             errno = 0;
             rc = ac_vklayer_batch_exchange(sock, items, 2, fres, 300);
             clock_gettime(CLOCK_MONOTONIC, &t1);
-            elapsed_ms = (t1.tv_sec - t0.tv_sec) * 1000L +
-                         (t1.tv_nsec - t0.tv_nsec) / 1000000L;
-            CHECK(rc < 0 && errno == ETIMEDOUT && elapsed_ms < 3000,
-                  "batch deadline cuts off a never-replying peer");
+            elapsed_ns = (long long)(t1.tv_sec - t0.tv_sec) * 1000000000LL +
+                         (long long)(t1.tv_nsec - t0.tv_nsec);
+            /* ETIMEDOUT must happen at/after the 300 ms deadline, not on
+             * an early shot as soon as the send finishes; keep the upper
+             * bound to catch a stalled exchange. */
+            CHECK(rc < 0 && errno == ETIMEDOUT &&
+                  elapsed_ns >= 300LL * 1000000LL &&
+                  elapsed_ns < 3000LL * 1000000LL,
+                  "batch deadline cuts off a never-replying peer at 300 ms");
             close(sock);
             reap_fake_peer(pid);
         }
@@ -1609,12 +1614,8 @@ static void test_batch_periodic(void)
         pid = spawn_fake_batch_peer(FAKE_BATCH_SHORT_REPLY, &sock);
         CHECK(pid > 0, "spawn short-reply fake batch peer");
         if (pid > 0) {
-            clock_gettime(CLOCK_MONOTONIC, &t0);
             errno = 0;
             rc = ac_vklayer_batch_exchange(sock, items, 2, fres, 2000);
-            clock_gettime(CLOCK_MONOTONIC, &t1);
-            elapsed_ms = (t1.tv_sec - t0.tv_sec) * 1000L +
-                         (t1.tv_nsec - t0.tv_nsec) / 1000000L;
             /* The peer keeps its end open, so a timeout here would mean the
              * short packet was never judged: require the framing error. */
             CHECK(rc < 0 && errno == EIO,

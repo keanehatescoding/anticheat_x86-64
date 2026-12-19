@@ -486,13 +486,16 @@ not stop periodic passes from trying the worker, and a later successful
 batch exchange restores and publishes `split` mode without a restart.
 This is separate from `AC_PRIVSEP=auto` startup fallback. `status` reads
 the live daemon's published policy record (mode, consecutive failure
-count, fallback flag) rather than probing the worker itself; only when no
-live daemon record is available does it fall back to its own
-startup-probe result, which it labels as a local probe (not the daemon's
-policy). The daemon logs failed state-record publications and removes a
-stale record when it can, so a retry can restore the record. The
-startup-probe fallback described above remains separate from this
-per-pass policy.
+count, fallback flag) rather than probing the worker itself, and accepts
+it as current only when the daemon's live record lock on that inode
+confirms it still matches in-memory policy; otherwise (no record,
+invalid/stale record, or a publication failure that released the old
+lock) it falls back to its own startup-probe result, labeled as a local
+probe (not the daemon's policy). The daemon holds that lock while the
+record matches its policy, releases it before each attempted update,
+logs failed publications and retries them, and removes a stale record
+when it can. The startup-probe fallback described above remains separate
+from this per-pass policy.
 
 **A small, explicitly non-exhaustive allowlist** of common legitimate
 overlay/vendor layer name prefixes (MangoHud, `vkBasalt`, RenderDoc,
@@ -515,12 +518,24 @@ it reuses `anon_baseline_check()`'s exact design: whatever unrecognized
 layers are already active the first time a pid is *completely* observed
 become that pid's baseline, silently, and only a *later increase* — a new
 unrecognized layer appearing mid-session — is the signal worth a
-`LOG_WARNING`. A partial observation (a flooded or budget-limited
-directory, an unreadable or byte-capped manifest, or a disable key that
-could not be proven) can never establish or lower a baseline. Flood,
-excess-layer, and unconfirmed-observation warnings can therefore appear
-without any growth: they mean the scan was incomplete, not that a new
-layer was confirmed. `test.sh` proves this baseline-then-growth behavior
+`LOG_WARNING`. A partial observation (a directory whose listing failed
+or hit the enumeration budget, manifests not selected because the pass
+bound was reached, an unreadable or byte-capped manifest, or a disable
+key that could not be proven) can never establish or lower a baseline.
+Flood, excess-layer, and unconfirmed-observation warnings do not by
+themselves confirm growth: they can appear without any growth. An
+excess-layer warning alone means the per-pid display limit (64) was
+reached after classification counted every active layer, not that
+classification was incomplete: a complete pass can classify every
+allowlisted layer, list 64, warn that further observations were omitted
+from the listing, and still establish a baseline. A flood warning
+alone only reports a directory above the flood threshold: it does not by
+itself mean coverage was incomplete or confirm growth, since a pass can
+still read every manifest in it. Coverage is incomplete only when the
+enumeration or pass budget, a failed listing, an unreadable or byte-capped
+manifest, or an unproven disable key actually leaves layers unexamined;
+the partial-scan and unconfirmed-observation warnings describe those
+cases. `test.sh` proves this baseline-then-growth behavior
 directly: protects a victim with no manifest present yet, confirms the
 periodic check logs nothing on its first pass, drops the manifest in
 while the daemon is still running, and confirms the very next cycle logs

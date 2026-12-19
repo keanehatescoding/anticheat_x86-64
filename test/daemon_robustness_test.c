@@ -62,6 +62,84 @@ static int failures;
     } \
 } while (0)
 
+/* POSIX record locks are process-owned, and F_GETLK ignores locks held
+ * by the calling process.  Check the published record from a separate
+ * process, exactly as `status` does: returns 0 when the child read
+ * succeeded and stores whether the daemon-held record lock was seen. */
+static int state_read_current_from_child(int *current_out)
+{
+    struct state_probe {
+        int read_ok;
+        int current;
+    } probe;
+    int pfd[2];
+    pid_t pid;
+    size_t got = 0;
+    int status = 0;
+
+    memset(&probe, 0, sizeof(probe));
+    *current_out = 0;
+    if (pipe(pfd) < 0)
+        return -1;
+    pid = fork();
+    if (pid < 0) {
+        close(pfd[0]);
+        close(pfd[1]);
+        return -1;
+    }
+    if (pid == 0) {
+        char cmode[64];
+        int cconsec = -1, cfallback = -1, ccurrent = 0;
+        pid_t cpid = -1;
+        struct state_probe outprobe;
+
+        close(pfd[0]);
+        memset(&outprobe, 0, sizeof(outprobe));
+        outprobe.read_ok =
+            ac_privsep_state_read_current(cmode, sizeof(cmode), &cconsec,
+                                          &cfallback, &cpid,
+                                          &ccurrent) == 0;
+        outprobe.current = ccurrent;
+        while (got < sizeof(outprobe)) {
+            ssize_t n = write(pfd[1],
+                              (const char *)&outprobe + got,
+                              sizeof(outprobe) - got);
+
+            if (n < 0) {
+                if (errno == EINTR)
+                    continue;
+                break;
+            }
+            got += (size_t)n;
+        }
+        close(pfd[1]);
+        _exit(0);
+    }
+    close(pfd[1]);
+    while (got < sizeof(probe)) {
+        ssize_t n = read(pfd[0], (char *)&probe + got,
+                         sizeof(probe) - got);
+
+        if (n < 0) {
+            if (errno == EINTR)
+                continue;
+            break;
+        }
+        if (n == 0)
+            break;
+        got += (size_t)n;
+    }
+    close(pfd[0]);
+    while (waitpid(pid, &status, 0) < 0 && errno == EINTR)
+        ;
+    if (got != sizeof(probe) || probe.read_ok != 1) {
+        errno = EIO;
+        return -1;
+    }
+    *current_out = probe.current;
+    return 0;
+}
+
 /* SIGALRM poker for the EINTR-pressure test below: installed without
  * SA_RESTART so waitpid() inside waitpid_timeout() actually EINTRs,
  * the way the daemon's own SIGTERM/SIGINT handlers interrupt it. */
@@ -1062,6 +1140,8 @@ static void test_privsep_policy(void)
         char state_dir[] = "/tmp/ac_privsep_state_test_XXXXXX";
         char state_path[256];
         char link_path[256];
+        char blocker_path[256];
+        char failed_path[320];
         char mode[64];
         int consec = -1, fallback = -1;
         pid_t pid_seen = -1;
@@ -1072,21 +1152,62 @@ static void test_privsep_policy(void)
                  state_dir);
         snprintf(link_path, sizeof(link_path), "%s/link.state",
                  state_dir);
+        snprintf(blocker_path, sizeof(blocker_path), "%s/not-a-dir",
+                 state_dir);
+        snprintf(failed_path, sizeof(failed_path), "%s/privsep.state",
+                 blocker_path);
+        {
+            int bfd = open(blocker_path,
+                           O_WRONLY | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600);
+
+            CHECK(bfd >= 0, "create non-directory publish blocker");
+            if (bfd >= 0)
+                close(bfd);
+        }
         g_privsep_state_path = state_path;
         CHECK(ac_privsep_state_publish("split", 2, 0, getpid()) == 0 &&
               stat(state_path, &st) == 0 &&
               (st.st_mode & 0777) == 0644,
               "state file publish succeeds with mode 0644");
+        {
+            int is_current = 0;
+
+            CHECK(state_read_current_from_child(&is_current) == 0 &&
+                  is_current,
+                  "published state record is confirmed current by live lock");
+            /* Simulate the state after an attempted transition whose
+             * republish failed on a read-only state filesystem: the old
+             * record may still be valid on disk, but its live lock was
+             * released, so status must not accept it as current.  A
+             * regular file where the parent directory should be forces
+             * publication to fail before replacing the record while
+             * still invalidating the previous lock at entry. */
+            g_privsep_state_path = failed_path;
+            CHECK(ac_privsep_state_publish("split", 2, 0, getpid()) < 0,
+                  "publication under a non-directory parent fails");
+            g_privsep_state_path = state_path;
+            CHECK(state_read_current_from_child(&is_current) == 0 &&
+                  !is_current,
+                  "unlocked leftover state record is not confirmed current");
+        }
         CHECK(ac_privsep_state_read(mode, sizeof(mode), &consec,
                                     &fallback, &pid_seen) == 0 &&
               strcmp(mode, "split") == 0 && consec == 2 &&
               fallback == 0 && pid_seen == getpid(),
               "state file read back: mode, count, fallback, pid");
-        CHECK(ac_privsep_state_publish("split", 3, 1, getpid()) == 0 &&
-              ac_privsep_state_read(mode, sizeof(mode), &consec,
+        CHECK(ac_privsep_state_publish("split", 3, 1, getpid()) == 0,
+              "state file publish on fallback transition");
+        {
+            int is_current = 0;
+
+            CHECK(state_read_current_from_child(&is_current) == 0 &&
+                  is_current,
+                  "republished state record confirmed current again");
+        }
+        CHECK(ac_privsep_state_read(mode, sizeof(mode), &consec,
                                     &fallback, &pid_seen) == 0 &&
               consec == 3 && fallback == 1,
-              "state file publish on fallback transition");
+              "fallback transition state read back");
         /* A record another account could have written is not trusted:
          * the reader requires the file owned by this euid and not
          * group/other-writable.  The mode is changed through an fd,
@@ -1212,6 +1333,10 @@ static void test_privsep_policy(void)
             unlink(fifo_path);
             g_privsep_state_path = state_path;
         }
+        if (g_privsep_state_cur_fd >= 0) {
+            close(g_privsep_state_cur_fd);
+            g_privsep_state_cur_fd = -1;
+        }
         if (g_privsep_state_lock_fd >= 0) {
             close(g_privsep_state_lock_fd);
             g_privsep_state_lock_fd = -1;
@@ -1222,6 +1347,7 @@ static void test_privsep_policy(void)
             unlink(lock_path);
         }
         unlink(state_path);
+        unlink(blocker_path);
         rmdir(state_dir);
         g_privsep_state_path = AC_PRIVSEP_STATE_PATH;
     }
@@ -1329,6 +1455,10 @@ static void test_privsep_policy(void)
                                     &fallback, &pid_seen) == 0 &&
               strcmp(mode, "split") == 0 && consec == 1,
               "state record read back from the dedicated directory");
+        if (g_privsep_state_cur_fd >= 0) {
+            close(g_privsep_state_cur_fd);
+            g_privsep_state_cur_fd = -1;
+        }
         if (g_privsep_state_lock_fd >= 0) {
             close(g_privsep_state_lock_fd);
             g_privsep_state_lock_fd = -1;

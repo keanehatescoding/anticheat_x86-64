@@ -117,6 +117,10 @@ static int ac_privsep_use_worker(void);
 static int ac_privsep_state_read(char *mode_buf, size_t mode_bufsz,
                                  int *consecutive_out, int *fallback_out,
                                  pid_t *pid_out);
+static int ac_privsep_state_read_current(char *mode_buf, size_t mode_bufsz,
+                                         int *consecutive_out,
+                                         int *fallback_out, pid_t *pid_out,
+                                         int *current_out);
 static const char *ac_privsep_mode_str(void);
 static void ac_privsep_reset_for_test(void);
 
@@ -359,17 +363,21 @@ static int cmd_status(void)
     printf("  syscall hooks     : %u (last check)\n", st.syscall_hook_count);
     {
         char daemon_mode[64];
-        int daemon_consec = 0, daemon_fallback = 0;
+        int daemon_consec = 0, daemon_fallback = 0, daemon_current = 0;
         pid_t daemon_pid = -1;
 
         /* Prefer the running daemon's published state (mode +
          * consecutive worker-failure count + fallback flag): this
          * status process probe alone cannot see daemon-resident
-         * degradation.  A state file whose daemon pid is gone is
-         * stale and ignored in favour of the fresh probe below. */
-        if (ac_privsep_state_read(daemon_mode, sizeof(daemon_mode),
-                                  &daemon_consec, &daemon_fallback,
-                                  &daemon_pid) == 0 &&
+         * degradation.  Accept the record as current only when the
+         * daemon holds its live record lock on that exact inode (which
+         * it releases before attempting a policy update, so a failed
+         * publication leaves any leftover record visibly stale rather
+         * than looking live); also keep the liveness/zombie check. */
+        if (ac_privsep_state_read_current(daemon_mode, sizeof(daemon_mode),
+                                          &daemon_consec, &daemon_fallback,
+                                          &daemon_pid, &daemon_current) == 0 &&
+            daemon_current &&
             daemon_pid > 0 &&
             (kill(daemon_pid, 0) == 0 || errno == EPERM) &&
             ac_pid_is_unreaped_zombie(daemon_pid) == 0) {
@@ -381,7 +389,7 @@ static int cmd_status(void)
             int privsep_mode = ac_privsep_probe();
 
             printf("  privsep (vulkan json): %s%s "
-                   "(local probe; no live daemon state record)\n",
+                   "(local probe; no current live daemon policy record)\n",
                    ac_privsep_mode_str(),
                    privsep_mode == AC_PRIVSEP_MODE_UNAVAILABLE ?
                        " (unavailable; monolithic fallback)" :
@@ -4105,9 +4113,13 @@ static int ac_layer_from_manifest_monolithic(const char *json,
  * distinguishing "this uid has no account/home" (EINVAL: there is
  * simply nothing per-user to check) from every other failure (gone or
  * unconfirmed target, unreadable /proc entry, failed account lookup:
- * the target was not observed). */
+ * the target was not observed).  account_lookup_failed_out separates a
+ * failed account lookup after identity/start-time was verified, so the
+ * periodic caller can still observe system directories while treating
+ * that target's home coverage as incomplete. */
 static int ac_resolve_pid_home_start(int pid, char *home, size_t homesz,
-                                     unsigned long long *start_out)
+                                     unsigned long long *start_out,
+                                     int *account_lookup_failed_out)
 {
     char line[256];
     uid_t uid = (uid_t)-1;
@@ -4118,6 +4130,8 @@ static int ac_resolve_pid_home_start(int pid, char *home, size_t homesz,
 
     if (start_out)
         *start_out = 0;
+    if (account_lookup_failed_out)
+        *account_lookup_failed_out = 0;
     /* Identity is checked around the open (start-time), so a reused PID
      * cannot make us scan some other user's home. A failure to confirm
      * identity is EAGAIN (see ac_open_proc_regular()); "no such user" is
@@ -4171,6 +4185,8 @@ static int ac_resolve_pid_home_start(int pid, char *home, size_t homesz,
              * result, so a backend that returns it is reported as a
              * generic lookup failure instead. */
             errno = rc == EINVAL ? EIO : rc;
+            if (account_lookup_failed_out)
+                *account_lookup_failed_out = 1;
             return -1;
         }
     }
@@ -4184,7 +4200,7 @@ static int ac_resolve_pid_home_start(int pid, char *home, size_t homesz,
 
 static int ac_resolve_pid_home(int pid, char *home, size_t homesz)
 {
-    return ac_resolve_pid_home_start(pid, home, homesz, NULL);
+    return ac_resolve_pid_home_start(pid, home, homesz, NULL, NULL);
 }
 
 /* ------------------------------------------------------------------ */
@@ -4397,6 +4413,23 @@ static int ac_privsep_policy_step(struct ac_privsep_policy_state *pol,
 static const char *g_privsep_state_path = AC_PRIVSEP_STATE_PATH;
 static int g_privsep_state_lock_fd = -1;
 static char g_privsep_state_lock_path[PATH_MAX];
+/* POSIX write record lock held on the currently published state-record
+ * inode while it matches the daemon's in-memory policy.  status treats
+ * the lock as the live proof that the record is current; it is released
+ * before any attempted policy update so a failed publication (for
+ * example a read-only /run) leaves the old record visibly stale even if
+ * it cannot be unlinked.  POSIX record locks are process-owned, not
+ * inherited across fork(), so resolver/worker children can never keep an
+ * invalidated record looking current. */
+static int g_privsep_state_cur_fd = -1;
+
+static void ac_privsep_state_invalidate(void)
+{
+    if (g_privsep_state_cur_fd >= 0) {
+        close(g_privsep_state_cur_fd);
+        g_privsep_state_cur_fd = -1;
+    }
+}
 
 static int ac_privsep_state_lock(void)
 {
@@ -4449,6 +4482,10 @@ static int ac_privsep_state_publish(const char *mode_name,
     char *slash;
     int fd, saved;
 
+    /* Any previously published record stops being confirmed current as
+     * soon as a new policy is about to be written: the live lock moves
+     * to the replacement only after a successful rename. */
+    ac_privsep_state_invalidate();
     snprintf(dir_path, sizeof(dir_path), "%s", g_privsep_state_path);
     slash = strrchr(dir_path, '/');
     if (slash && slash != dir_path) {
@@ -4572,28 +4609,44 @@ static int ac_privsep_state_publish(const char *mode_name,
             errno = write_errno;
             goto publish_failed;
         }
-        if (close(fd) < 0) {
-            saved = errno;
-            unlink(tmp_path);
-            errno = saved;
-            goto publish_failed;
+        /* Lock the replacement inode before installing it: status only
+         * trusts a record while the daemon holds its POSIX write record
+         * lock.  Process-owned POSIX locks are not inherited by fork(),
+         * unlike flock/open-file-description locks. */
+        {
+            struct flock fl;
+            int lr;
+
+            memset(&fl, 0, sizeof(fl));
+            fl.l_type = F_WRLCK;
+            fl.l_whence = SEEK_SET;
+            do {
+                lr = fcntl(fd, F_SETLK, &fl);
+            } while (lr < 0 && errno == EINTR);
+            if (lr < 0) {
+                saved = errno;
+                close(fd);
+                unlink(tmp_path);
+                errno = saved;
+                goto publish_failed;
+            }
         }
     }
     if (rename(tmp_path, g_privsep_state_path) < 0) {
         saved = errno;
+        close(fd);
         unlink(tmp_path);
         errno = saved;
         goto publish_failed;
     }
+    g_privsep_state_cur_fd = fd;
     return 0;
 
 publish_failed:
-    /* We hold the publish lock, so any record at the path is our own
-     * previous policy snapshot.  Remove it rather than leaving a stale
-     * mode (e.g. split from before an automatic fallback) that status
-     * would accept as the live daemon's current policy; if removal
-     * fails too (read-only /run), the caller logs the original error
-     * and status labels its own probe as local. */
+    /* The previous inode was already unlocked on entry (and any temp
+     * fd closed here), so even if this best-effort removal fails on a
+     * read-only /run, status can no longer confirm the old snapshot as
+     * current and uses its labeled local probe. */
     {
         int saved = errno;
 
@@ -4660,9 +4713,9 @@ static int ac_privsep_state_trusted(const struct stat *st, uid_t euid)
  * required to be a regular file: a symlinked state path is refused,
  * never followed (settled #144 hardening), and a FIFO planted at the
  * path is rejected instead of blocking status in open(). */
-static int ac_privsep_state_read(char *mode_buf, size_t mode_bufsz,
-                                 int *consecutive_out, int *fallback_out,
-                                 pid_t *pid_out)
+static int ac_privsep_state_read_ex(char *mode_buf, size_t mode_bufsz,
+                                    int *consecutive_out, int *fallback_out,
+                                    pid_t *pid_out, int *current_out)
 {
     struct stat st;
     FILE *f;
@@ -4672,10 +4725,13 @@ static int ac_privsep_state_read(char *mode_buf, size_t mode_bufsz,
     char mode[64] = "";
     long consec = 0, fallback = 0, pid = 0;
     int seen_mode = 0, seen_consec = 0, seen_fallback = 0, seen_pid = 0;
-    int bad = 0;
-    int fd = open(g_privsep_state_path,
-                  O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+    int bad = 0, current = 0;
+    int fd;
 
+    if (current_out)
+        *current_out = 0;
+    fd = open(g_privsep_state_path,
+              O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
     if (fd < 0)
         return -1;
     if (fstat(fd, &st) < 0 ||
@@ -4741,6 +4797,32 @@ static int ac_privsep_state_read(char *mode_buf, size_t mode_bufsz,
             bad = 1;
         }
     }
+    if (current_out) {
+        struct flock fl;
+        int gr;
+
+        /* F_GETLK reports only a conflicting lock held by another
+         * process, and never blocks.  A live daemon publishing this
+         * inode holds the whole-file write lock; a leftover record after
+         * a failed publication was invalidated (unlocked) and reports
+         * F_UNLCK.  Check after reading the content so a concurrent
+         * replacement cannot validate stale content. */
+        memset(&fl, 0, sizeof(fl));
+        fl.l_type = F_WRLCK;
+        fl.l_whence = SEEK_SET;
+        do {
+            gr = fcntl(fd, F_GETLK, &fl);
+        } while (gr < 0 && errno == EINTR);
+        if (gr < 0) {
+            int saved = errno;
+
+            free(line);
+            fclose(f);
+            errno = saved;
+            return -1;
+        }
+        current = fl.l_type != F_UNLCK;
+    }
     free(line);
     fclose(f);
     if (bad || !seen_mode || !seen_consec || !seen_fallback || !seen_pid)
@@ -4753,7 +4835,27 @@ static int ac_privsep_state_read(char *mode_buf, size_t mode_bufsz,
         *fallback_out = (int)fallback;
     if (pid_out)
         *pid_out = (pid_t)pid;
+    if (current_out)
+        *current_out = current;
     return 0;
+}
+
+__attribute__((unused))
+static int ac_privsep_state_read(char *mode_buf, size_t mode_bufsz,
+                                 int *consecutive_out, int *fallback_out,
+                                 pid_t *pid_out)
+{
+    return ac_privsep_state_read_ex(mode_buf, mode_bufsz, consecutive_out,
+                                    fallback_out, pid_out, NULL);
+}
+
+static int ac_privsep_state_read_current(char *mode_buf, size_t mode_bufsz,
+                                         int *consecutive_out,
+                                         int *fallback_out, pid_t *pid_out,
+                                         int *current_out)
+{
+    return ac_privsep_state_read_ex(mode_buf, mode_bufsz, consecutive_out,
+                                    fallback_out, pid_out, current_out);
 }
 
 static int ac_privsep_required(void)
@@ -7829,22 +7931,31 @@ static void ac_periodic_implicit_pass(const struct ac_prot_list *pl)
     for (i = 0; i < pl->count && i < AC_MAX_PROTS; i++) {
         char home[PATH_MAX];
         unsigned long long start = 0;
+        int lookup_failed = 0;
         unsigned int h;
 
         if (ac_resolve_pid_home_start(pl->items[i].pid, home, sizeof(home),
-                                      &start) != 0) {
+                                      &start, &lookup_failed) != 0) {
             int e = errno;
 
-            /* Only EINVAL ("uid has no account/home") means there is
-             * nothing per-user to check: fall back to the system
-             * directories.  A gone or unconfirmed target, unreadable
-             * /proc entry, or failed account lookup leaves this pid
-             * unobserved, so its baseline must not move.  Remember the
-             * captured instance start-time even on EINVAL so later
-             * environment reads still have to match it. */
+            /* Remember the captured instance start-time even on these
+             * failures so later environment reads still have to match
+             * it.  EINVAL ("uid has no account/home") means there is
+             * nothing per-user to check: system directories alone give
+             * complete coverage.  An account-database lookup failure
+             * still leaves a live, identity-confirmed target whose
+             * confirmed system layers can prove growth above an existing
+             * baseline; mark its home coverage incomplete (-3) so it
+             * cannot establish or lower a baseline from system layers
+             * alone.  A gone/replaced target or unreadable /proc entry
+             * (-2) leaves the pid wholly unobserved this pass. */
             pid_start[i] = start;
-            if (e != EINVAL)
-                pid_home[i] = -2;   /* inconclusive for this pid only */
+            if (e != EINVAL) {
+                if (lookup_failed && start != 0)
+                    pid_home[i] = -3;   /* system dirs only; home incomplete */
+                else
+                    pid_home[i] = -2;   /* inconclusive for this pid only */
+            }
             continue;
         }
         pid_start[i] = start;
@@ -7950,6 +8061,12 @@ static void ac_periodic_implicit_pass(const struct ac_prot_list *pl)
         parse_rc = ac_periodic_parse_manifests(manifests, nmanifests, 1,
                                                &parsed, &exchanged);
         if (parse_rc == 0) {
+            /* A SIGTERM arriving while the final in-flight batch
+             * completed must still cancel the pass: discard staged
+             * cursors and leave worker policy, baselines, and
+             * observations untouched. */
+            if (g_stop)
+                goto out;
             /* Only a pass that really exchanged with the worker can
              * prove it is healthy: an empty pass (no readable
              * manifests) must not reset the failure count or claim
@@ -8092,14 +8209,23 @@ static void ac_periodic_implicit_pass(const struct ac_prot_list *pl)
                 cur_start != pid_start[i])
                 continue;   /* replaced since its home was resolved */
         }
-        pid_complete = sys_complete &&
-                       (pid_home[i] < 0 || home_complete[pid_home[i]]);
+        if (pid_home[i] == -3)
+            /* Account lookup failed: system directories were observed,
+             * but the home directories were not, so this pass cannot
+             * establish or lower the baseline (it can still warn on
+             * confirmed system-layer growth above an existing one). */
+            pid_complete = 0;
+        else
+            pid_complete = sys_complete &&
+                           (pid_home[i] < 0 ||
+                            home_complete[pid_home[i]]);
         if (parsed.count > 0) {
             unsigned int nf = 0, k;
 
             for (k = 0; k < parsed.count; k++) {
                 if (parsed.owners[k] == -1 ||
-                    parsed.owners[k] == pid_home[i])
+                    (pid_home[i] >= 0 &&
+                     parsed.owners[k] == pid_home[i]))
                     filter_buf[nf++] = parsed.layers[k];
             }
             n = ac_filter_active_layers_counted_at(
