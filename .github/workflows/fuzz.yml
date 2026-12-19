@@ -72,7 +72,7 @@ jobs:
       # id but gets a fresh attempt); GitHub evicts old entries
       # LRU-side.
       - name: Restore the evolved fuzz corpus cache
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@v6
         with:
           path: test/fuzz/corpus-build/live
           key: parser-fuzz-corpus-${{ steps.corpusdate.outputs.today }}-${{ github.run_id }}-${{ github.run_attempt }}
@@ -120,7 +120,7 @@ jobs:
       # the accepted cost; the corpus rebuilds from the committed seeds.
       - name: Save the evolved fuzz corpus cache
         if: success()
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@v6
         with:
           path: test/fuzz/corpus-build/live
           key: parser-fuzz-corpus-${{ steps.corpusdate.outputs.today }}-${{ github.run_id }}-${{ github.run_attempt }}
