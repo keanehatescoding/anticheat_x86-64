@@ -563,7 +563,11 @@ if grep -q "AC_KASAN_BOOT: privsep periodic fixture setup FAIL" "$CONSOLE_LOG"; 
     exit 1
 fi
 if grep -q "AC_KASAN_BOOT: privsep periodic FAIL" "$CONSOLE_LOG"; then
-    echo "FAIL: periodic split-mode daemon pass did not warn on baseline growth in the VM (AC_KASAN_BOOT: privsep periodic FAIL). See $CONSOLE_LOG." >&2
+    # The guest's line carries the actual reason (missing warning,
+    # daemon exit rc, shutdown failure); a clean warning followed by a
+    # bad exit is still a failure, but not a missing-warning one.
+    periodic_fail_line=$(grep "AC_KASAN_BOOT: privsep periodic FAIL" "$CONSOLE_LOG" | tail -n1 | tr -d '\r')
+    echo "FAIL: periodic split-mode daemon check failed in the VM: ${periodic_fail_line}. See $CONSOLE_LOG." >&2
     exit 1
 fi
 if ! grep -q "AC_KASAN_BOOT: privsep periodic ok" "$CONSOLE_LOG"; then

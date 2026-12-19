@@ -76,12 +76,13 @@ static void fuzz_manifest_check_reply(const uint8_t *data, size_t size,
     if (out->status == 1 && out->disable_environment) {
     char raw[AC_MANIFEST_STR_LEN];
     char clean[AC_MANIFEST_STR_LEN];
-    int saw_closing_quote = 0, overflowed = 0, changed = 0, flag, expect;
+    int saw_closing_quote = 0, overflowed = 0, escaped = 0, changed = 0;
+    int flag, expect;
     uint32_t clean_len;
 
     if (!json_extract_disable_env_ex((const char *)data, size,
                      raw, sizeof(raw),
-                     &saw_closing_quote, &overflowed))
+                     &saw_closing_quote, &overflowed, &escaped))
         abort();    /* worker claimed a key re-extraction cannot find */
     memcpy(clean, raw, sizeof(clean));
     clean_len = ac_vklayer_sanitize_field(clean, sizeof(clean),
@@ -90,7 +91,7 @@ static void fuzz_manifest_check_reply(const uint8_t *data, size_t size,
         memcmp(clean, out->disable_env, clean_len) != 0)
         abort();
     flag = (out->reserved & AC_VKLAYER_FLAG_DISABLE_ENV_UNTRUSTED) != 0;
-    expect = !saw_closing_quote || overflowed ||
+    expect = !saw_closing_quote || overflowed || escaped ||
          (out->disable_env_len > 0 && changed);
     if (flag != expect)
         abort();
@@ -132,7 +133,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
                   scratch, sizeof(scratch));
     (void)json_extract_disable_env_ex((const char *)data, size,
                       scratch, sizeof(scratch),
-                      &saw_closing_quote, NULL);
+                      &saw_closing_quote, NULL, NULL);
 
     /* Sanitizer over fuzzer bytes copied into a field-shaped buffer:
      * production only ever hands it extractor output capped at

@@ -431,6 +431,61 @@ static void test_vklayer_worker(void)
         }
     }
 
+    {
+        /* Escaped disable key: the extractor does not decode JSON
+         * escapes ("X\\u0041" would come out as "Xu0041" while the
+         * loader reads "XA"), so the key must be unproven on BOTH
+         * paths and never used for an environment lookup. */
+        static const char esc_json[] =
+            "{\"name\":\"VK_LAYER_esc\",\"library_path\":\"/tmp/x.so\","
+            "\"disable_environment\":{\"X\\u0041\":\"1\"}}";
+        struct ac_implicit_layer elayer;
+
+        ac_vklayer_worker_handle(esc_json, sizeof(esc_json) - 1, 0, &out);
+        CHECK(out.status == 1 &&
+              (out.reserved & AC_VKLAYER_FLAG_DISABLE_ENV_UNTRUSTED) &&
+              ac_vklayer_output_valid(&out, 0),
+              "escaped disable key flagged untrusted (worker)");
+        CHECK(ac_layer_from_manifest_monolithic(
+                  esc_json, sizeof(esc_json) - 1, &elayer) == 1 &&
+              elayer.disable_env[0] == '\0' &&
+              (elayer.flags & AC_LAYER_DISABLE_UNPROVEN),
+              "escaped disable key discarded and marked unproven "
+              "(monolithic)");
+    }
+    {
+        /* An overflowing disable key whose first byte is a raw NUL
+         * leaves the visible key empty; the monolithic path must still
+         * treat it as unproven, as the worker does. */
+        static const char nul_head[] =
+            "{\"name\":\"VK_LAYER_nul\",\"library_path\":\"/tmp/x.so\","
+            "\"disable_environment\":{\"";
+        static const char nul_tail[] = "\":\"1\"}}";
+        char nul_json[512];
+        size_t n, k;
+        struct ac_implicit_layer nlayer;
+
+        memcpy(nul_json, nul_head, sizeof(nul_head) - 1);
+        n = sizeof(nul_head) - 1;
+        nul_json[n++] = '\0';
+        for (k = 0; k < 300; k++)
+            nul_json[n++] = 'A';
+        memcpy(nul_json + n, nul_tail, sizeof(nul_tail) - 1);
+        n += sizeof(nul_tail) - 1;
+        nul_json[n] = '\0';
+
+        ac_vklayer_worker_handle(nul_json, n, 0, &out);
+        CHECK(out.status == 1 &&
+              (out.reserved & AC_VKLAYER_FLAG_DISABLE_ENV_UNTRUSTED) &&
+              ac_vklayer_output_valid(&out, 0),
+              "NUL-led overflowing disable key flagged untrusted (worker)");
+        CHECK(ac_layer_from_manifest_monolithic(nul_json, n, &nlayer) == 1 &&
+              nlayer.disable_env[0] == '\0' &&
+              (nlayer.flags & AC_LAYER_DISABLE_UNPROVEN),
+              "NUL-led overflowing disable key marked unproven "
+              "(monolithic)");
+    }
+
     CHECK(ac_vklayer_utf8_valid("ASCII") && ac_vklayer_utf8_valid("\xC3\xA9") &&
           ac_vklayer_utf8_valid("\xF0\x9F\x98\x80"), "valid UTF-8 accepted");
     CHECK(!ac_vklayer_utf8_valid("\xC3\x28") &&
@@ -817,6 +872,70 @@ static void test_pid_state_reader(void)
     CHECK(ac_pid_is_unreaped_zombie(getpid()) == 0,
           "live process with newline in comm is not treated as unknown/zombie");
     (void)prctl(PR_SET_NAME, "daemon_robust", 0, 0, 0);
+}
+
+/* The periodic pass captures each target's start-time with its home
+ * resolution; the environment lookup used to judge disable keys must
+ * still be bound to that same instance, not a reused PID. */
+static void test_pid_starttime_binding(void)
+{
+    unsigned long long start = 0;
+    struct ac_implicit_layer found[1], out[1];
+    unsigned int total = 0, unknown = 0, confirmed = 0;
+    int unproven = 0;
+
+    CHECK(ac_proc_start_time(getpid(), &start) == 0 && start != 0,
+          "own start time readable for binding test");
+    memset(found, 0, sizeof(found));
+    snprintf(found[0].name, sizeof(found[0].name), "VK_LAYER_bind");
+    snprintf(found[0].library_path, sizeof(found[0].library_path),
+             "/tmp/x.so");
+    snprintf(found[0].disable_env, sizeof(found[0].disable_env),
+             "AC_TEST_BIND_UNSET");
+    CHECK(ac_filter_active_layers_counted_at(
+              getpid(), found, 1, out, 1, &total, &unknown, &confirmed,
+              &unproven, start + 1) == -1,
+          "environment lookup rejects a different process instance");
+    CHECK(ac_filter_active_layers_counted_at(
+              getpid(), found, 1, out, 1, &total, &unknown, &confirmed,
+              &unproven, start) == 1,
+          "environment lookup accepts the captured process instance");
+}
+
+/* The displayed layer-name lists reserve room for their omission marker
+ * so fixed warning qualifiers and the worker-batch evidence suffix stay
+ * inside logmsg()'s line buffer. */
+static void test_periodic_name_list_bounds(void)
+{
+    char buf[AC_PERIODIC_NAMES_MAX];
+    char name[256];
+    size_t off = 0;
+    unsigned int omitted = 0;
+
+    buf[0] = '\0';
+    memset(name, 'A', 255);
+    name[255] = '\0';
+    ac_periodic_append_layer_name_bounded(
+        buf, sizeof(buf), AC_PERIODIC_NAMES_RESERVE, &off, name, &omitted);
+    CHECK(buf[0] == '\0' && omitted == 1,
+          "overlong name is omitted instead of consuming reserved space");
+    ac_periodic_append_names_omitted(buf, sizeof(buf), &off, omitted);
+    CHECK(strcmp(buf, "(+1 more)") == 0,
+          "omitted name count is shown when no name fit");
+
+    memset(name, 'B', 200);
+    name[200] = '\0';
+    buf[0] = '\0';
+    off = 0;
+    omitted = 0;
+    ac_periodic_append_layer_name_bounded(
+        buf, sizeof(buf), AC_PERIODIC_NAMES_RESERVE, &off, name, &omitted);
+    ac_periodic_append_layer_name_bounded(
+        buf, sizeof(buf), AC_PERIODIC_NAMES_RESERVE, &off, name, &omitted);
+    ac_periodic_append_names_omitted(buf, sizeof(buf), &off, omitted);
+    CHECK(omitted == 1 && strlen(buf) < sizeof(buf) &&
+          strstr(buf, " (+1 more)") != NULL,
+          "name list keeps the omission marker within its reserved budget");
 }
 
 /* #34: with every deferred-reap slot occupied by a live (stopped)
@@ -2342,6 +2461,8 @@ int main(int argc, char **argv)
     test_vklayer_seccomp();
     test_privsep_mode();
     test_pid_state_reader();
+    test_pid_starttime_binding();
+    test_periodic_name_list_bounds();
     test_vklayer_reap_slots();
     test_layer_env_verdict();
     test_privsep_policy();

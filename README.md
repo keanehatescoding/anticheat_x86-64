@@ -202,9 +202,10 @@ same unchanging values every cycle forever would be pure noise. Every
 each protected process's *implicit* Vulkan layer manifests
 (`check_implicit_layers_periodic()`) — see below; this one re-checks every
 cycle rather than once per pid (manifest files can change while a session
-is running, unlike environ), but only warns on a *growth* in the
+is running, unlike environ), but only warns on a confirmed *growth* in the
 unrecognized-layer count for a pid, same baseline-delta design as
-anon-exec detection above. Alerts go to syslog (`LOG_AUTH`) and
+anon-exec detection above (incomplete scans are reported separately and
+never establish or lower a baseline). Alerts go to syslog (`LOG_AUTH`) and
 `/var/log/anticheat.log`.
 
 Baselines are stored in `/var/lib/anticheat/baselines/` (one file per path,
@@ -472,16 +473,24 @@ must be world-executable (mode `0755`, as `make install` and the packages
 install it), because the worker `fexecve`s it as uid 65534 after dropping
 privileges — a `0700` install makes the probe fail with `EACCES` and the
 check silently degrades to the monolithic fallback above.
-Periodic implicit-layer checks use the same batch worker once the
-startup probe succeeds: each pass sends its manifests in up to eight
-batches to fresh sandboxed workers. In `AC_PRIVSEP=auto` mode, three
-consecutive worker-failed periodic passes switch the daemon to
+Periodic implicit-layer checks use the same batch worker: each pass sends
+its manifests in up to eight batches to fresh sandboxed workers. In
+`AC_PRIVSEP=auto` mode, a failed startup probe selects the monolithic
+fallback above for the rest of the daemon's lifetime, and three
+consecutive worker-failed periodic passes switch a started daemon to
 in-process monolithic parsing with a loud warning (and the fallback flag
 is published for `status`); `AC_PRIVSEP=required` never falls back and
-keeps failed passes inconclusive. `status` reads the live daemon's
-published policy record (mode, consecutive failure count, fallback flag)
-rather than probing the worker itself; only when no live daemon record
-is available does it fall back to its own startup-probe result. The
+keeps failed passes inconclusive. One exception to the startup-probe
+wording above: under `AC_PRIVSEP=required`, a failed startup probe does
+not stop periodic passes from trying the worker, and a later successful
+batch exchange restores and publishes `split` mode without a restart.
+This is separate from `AC_PRIVSEP=auto` startup fallback. `status` reads
+the live daemon's published policy record (mode, consecutive failure
+count, fallback flag) rather than probing the worker itself; only when no
+live daemon record is available does it fall back to its own
+startup-probe result, which it labels as a local probe (not the daemon's
+policy). The daemon logs failed state-record publications and removes a
+stale record when it can, so a retry can restore the record. The
 startup-probe fallback described above remains separate from this
 per-pass policy.
 
@@ -503,10 +512,15 @@ environ-based checks above, manifest files live on disk and can change
 while a session is already running, so treating environ's "fixed at
 exec()" logic as an excuse to check once wouldn't be correct here. Instead
 it reuses `anon_baseline_check()`'s exact design: whatever unrecognized
-layers are already active the first time a pid is observed become that
-pid's baseline, silently, and only a *later increase* — a new
+layers are already active the first time a pid is *completely* observed
+become that pid's baseline, silently, and only a *later increase* — a new
 unrecognized layer appearing mid-session — is the signal worth a
-`LOG_WARNING`. `test.sh` proves this baseline-then-growth behavior
+`LOG_WARNING`. A partial observation (a flooded or budget-limited
+directory, an unreadable or byte-capped manifest, or a disable key that
+could not be proven) can never establish or lower a baseline. Flood,
+excess-layer, and unconfirmed-observation warnings can therefore appear
+without any growth: they mean the scan was incomplete, not that a new
+layer was confirmed. `test.sh` proves this baseline-then-growth behavior
 directly: protects a victim with no manifest present yet, confirms the
 periodic check logs nothing on its first pass, drops the manifest in
 while the daemon is still running, and confirms the very next cycle logs
