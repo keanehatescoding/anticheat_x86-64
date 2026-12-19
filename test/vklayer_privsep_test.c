@@ -1426,6 +1426,321 @@ static void test_timing(void)
     CHECK(ok == ROUNDS, "all timed round trips returned the match");
 }
 
+/* --- batch protocol (#144 slice 2): real round trips, exchange
+ * fault injection against a fake unsandboxed peer, and the flood
+ * enumeration case.  The sandbox itself is exercised by the real
+ * batch round trips; the fake peer exists only to make the parent
+ * exchange misbehave deterministically (no production hooks). --- */
+
+enum fake_batch_mode {
+    FAKE_BATCH_NEVER_REPLY,
+    FAKE_BATCH_SHORT_REPLY,
+    FAKE_BATCH_OVERSIZED_REPLY,
+    FAKE_BATCH_ERROR_THEN_OK,
+};
+
+/* Fork a fake batch peer on one end of a socketpair; the parent end
+ * is returned in *sock_out.  The child consumes the header and item
+ * packets, then misbehaves per mode. */
+static pid_t spawn_fake_batch_peer(enum fake_batch_mode mode, int *sock_out)
+{
+    int sv[2];
+    pid_t pid;
+
+    if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sv) < 0)
+        return -1;
+    pid = fork();
+    if (pid == 0) {
+        struct ac_vklayer_batch_hdr hdr;
+        struct ac_vklayer_batch_in item;
+        struct ac_vklayer_batch_out out;
+        uint32_t i;
+        ssize_t n;
+
+        close(sv[0]);
+        n = recv(sv[1], &hdr, sizeof(hdr), 0);
+        if (n != (ssize_t)sizeof(hdr))
+            _exit(2);
+        for (i = 0; i < hdr.count; i++) {
+            memset(&out, 0, sizeof(out));
+            out.version = AC_VKLAYER_BATCH_VERSION;
+            out.kind = AC_VKLAYER_BATCH_KIND_OUT;
+            out.index = i;
+            n = recv(sv[1], &item, sizeof(item), MSG_TRUNC);
+            if (n < 0)
+                _exit(2);
+            if (mode == FAKE_BATCH_NEVER_REPLY) {
+                struct timespec req = { 5, 0 };
+
+                nanosleep(&req, NULL);
+                _exit(0);
+            }
+            if (mode == FAKE_BATCH_SHORT_REPLY) {
+                struct timespec req = { 5, 0 };
+
+                (void)!write(sv[1], "x", 1);
+                /* Stay alive with the socket open: the parent must
+                 * reject the one-byte packet as a framing error, not
+                 * fall through to a deadline once the peer closes. */
+                nanosleep(&req, NULL);
+                _exit(0);
+            }
+            if (mode == FAKE_BATCH_OVERSIZED_REPLY) {
+                char big[sizeof(out) + 16];
+
+                memset(big, 0, sizeof(big));
+                memcpy(big, &out, sizeof(out));
+                (void)!write(sv[1], big, sizeof(big));
+                _exit(0);
+            }
+            /* FAKE_BATCH_ERROR_THEN_OK */
+            if (i == 0) {
+                out.status = -1;
+                out.errno_ = EIO;
+            } else {
+                static const char name[] = "VK_LAYER_FAKE_BATCH_OK";
+                static const char lib[] = "/tmp/ac_fake_batch_ok.so";
+
+                out.status = 1;
+                out.errno_ = 0;
+                out.truncated = item.truncated;
+                out.name_len = (uint32_t)(sizeof(name) - 1);
+                out.library_path_len = (uint32_t)(sizeof(lib) - 1);
+                memcpy(out.name, name, sizeof(name));
+                memcpy(out.library_path, lib, sizeof(lib));
+            }
+            if (write(sv[1], &out, sizeof(out)) != (ssize_t)sizeof(out))
+                _exit(2);
+        }
+        _exit(0);
+    }
+    close(sv[1]);
+    if (pid < 0) {
+        close(sv[0]);
+        return -1;
+    }
+    *sock_out = sv[0];
+    return pid;
+}
+
+static void reap_fake_peer(pid_t pid)
+{
+    int st;
+
+    if (pid <= 0)
+        return;
+    kill(pid, SIGKILL);
+    (void)waitpid(pid, &st, 0);
+}
+
+static void test_batch_periodic(void)
+{
+    static const char normal[] =
+        "{\"name\":\"VK_LAYER_batch\",\"library_path\":\"/tmp/batch.so\","
+        "\"disable_environment\":{\"DISABLE_BATCH\":\"1\"}}";
+    static const char incomplete[] = "{\"name\":\"VK_LAYER_x\"}";
+    static const char bad_known_name[] =
+        "{\"name\":\"VK_LAYER_MANGOHUD\xff\",\"library_path\":\"/tmp/x.so\"}";
+    struct ac_vklayer_batch_item items[4];
+    struct ac_vklayer_batch_result results[4];
+    struct ac_implicit_layer mono;
+    int rc;
+    pid_t pid;
+    int sock;
+
+    memset(items, 0, sizeof(items));
+    memset(results, 0, sizeof(results));
+    items[0].json = normal;
+    items[0].len = sizeof(normal) - 1;
+    items[1].json = incomplete;
+    items[1].len = sizeof(incomplete) - 1;
+    items[2].json = "not json {{{";
+    items[2].len = strlen(items[2].json);
+    items[3].json = bad_known_name;
+    items[3].len = sizeof(bad_known_name) - 1;
+
+    rc = ac_vklayer_worker_batch_scan(items, 4, results);
+    CHECK(rc == 0, "batch round trip completes");
+    CHECK(results[0].status == 1 && results[1].status == 0 &&
+          results[2].status == 0 && results[3].status == 1,
+          "batch per-item statuses: match, no-match, garbage, match");
+    memset(&mono, 0, sizeof(mono));
+    CHECK(ac_layer_from_manifest_monolithic(normal, sizeof(normal) - 1,
+                                            &mono) == 1 &&
+          strcmp(results[0].layer.name, mono.name) == 0 &&
+          strcmp(results[0].layer.library_path,
+                 mono.library_path) == 0 &&
+          strcmp(results[0].layer.disable_env, mono.disable_env) == 0,
+          "batch match equals monolithic parse");
+    CHECK((results[3].layer.flags & AC_LAYER_NAME_UNTRUSTED) &&
+          !ac_layer_counts_known(&results[3].layer),
+          "batch sanitized known-prefix name never counts as known");
+
+    {
+        char *const env_batch[] = { (char *)"DISABLE_BATCH=1", NULL };
+
+        disable_lookup_case(&results[0].layer, env_batch, "DISABLE_BATCH",
+                            strlen("DISABLE_BATCH"), "VK_LAYER_batch", 0,
+                            "batch genuine key suppresses in real child environ");
+    }
+
+    /* Fault injection at the exchange layer. */
+    {
+        struct ac_vklayer_batch_result fres[2];
+        struct timespec t0, t1;
+        long long elapsed_ns;
+
+        memset(fres, 0, sizeof(fres));
+        pid = spawn_fake_batch_peer(FAKE_BATCH_NEVER_REPLY, &sock);
+        CHECK(pid > 0, "spawn never-replying fake batch peer");
+        if (pid > 0) {
+            clock_gettime(CLOCK_MONOTONIC, &t0);
+            errno = 0;
+            rc = ac_vklayer_batch_exchange(sock, items, 2, fres, 300);
+            clock_gettime(CLOCK_MONOTONIC, &t1);
+            elapsed_ns = (long long)(t1.tv_sec - t0.tv_sec) * 1000000000LL +
+                         (long long)(t1.tv_nsec - t0.tv_nsec);
+            /* ETIMEDOUT must happen at/after the 300 ms deadline, not on
+             * an early shot as soon as the send finishes; keep the upper
+             * bound to catch a stalled exchange. */
+            CHECK(rc < 0 && errno == ETIMEDOUT &&
+                  elapsed_ns >= 300LL * 1000000LL &&
+                  elapsed_ns < 3000LL * 1000000LL,
+                  "batch deadline cuts off a never-replying peer at 300 ms");
+            close(sock);
+            reap_fake_peer(pid);
+        }
+
+        pid = spawn_fake_batch_peer(FAKE_BATCH_SHORT_REPLY, &sock);
+        CHECK(pid > 0, "spawn short-reply fake batch peer");
+        if (pid > 0) {
+            errno = 0;
+            rc = ac_vklayer_batch_exchange(sock, items, 2, fres, 2000);
+            /* The peer keeps its end open, so a timeout here would mean the
+             * short packet was never judged: require the framing error. */
+            CHECK(rc < 0 && errno == EIO,
+                  "batch short reply rejected as a framing error, not a timeout");
+            close(sock);
+            reap_fake_peer(pid);
+        }
+
+        pid = spawn_fake_batch_peer(FAKE_BATCH_OVERSIZED_REPLY, &sock);
+        CHECK(pid > 0, "spawn oversized-reply fake batch peer");
+        if (pid > 0) {
+            errno = 0;
+            rc = ac_vklayer_batch_exchange(sock, items, 2, fres, 2000);
+            CHECK(rc < 0 && errno == EMSGSIZE,
+                  "batch oversized reply rejected, never truncated");
+            close(sock);
+            reap_fake_peer(pid);
+        }
+
+        pid = spawn_fake_batch_peer(FAKE_BATCH_ERROR_THEN_OK, &sock);
+        CHECK(pid > 0, "spawn error-status fake batch peer");
+        if (pid > 0) {
+            errno = 0;
+            rc = ac_vklayer_batch_exchange(sock, items, 2, fres, 2000);
+            CHECK(rc == 0 && fres[0].status == -1 && fres[1].status == 1 &&
+                  strcmp(fres[1].layer.name, "VK_LAYER_FAKE_BATCH_OK") == 0,
+                  "batch aligned error reply stays per-item");
+            close(sock);
+            reap_fake_peer(pid);
+        }
+    }
+
+    /* Flood enumeration: 512 junk manifests in one directory must
+     * not blind the pass -- the flood is flagged, the other
+     * directory's manifest is still selected under round-robin, and a
+     * split parse of the whole selected set succeeds conclusively. */
+    {
+        char tmpl[] = "/tmp/ac_periodic_flood_XXXXXX";
+        char flood_dir[512], other_dir[512];
+        struct ac_periodic_dir_spec specs[2];
+        struct ac_periodic_manifest *manifests = NULL;
+        struct ac_periodic_dir_info *infos = NULL;
+        struct ac_periodic_parsed parsed;
+        unsigned int nmanifests = 0, i;
+        int saw_other = 0;
+
+        CHECK(mkdtemp(tmpl) != NULL, "flood test temp dir");
+        snprintf(flood_dir, sizeof(flood_dir), "%s/flood", tmpl);
+        snprintf(other_dir, sizeof(other_dir), "%s/other", tmpl);
+        CHECK(mkdir(flood_dir, 0755) == 0 && mkdir(other_dir, 0755) == 0,
+              "flood test subdirs");
+        for (i = 0; i < 512; i++) {
+            char path[PATH_MAX];
+            FILE *f;
+
+            snprintf(path, sizeof(path), "%s/junk%03u.json", flood_dir, i);
+            f = fopen(path, "w");
+            CHECK(f != NULL, "flood fixture file");
+            if (!f)
+                break;
+            fputs("{\"name\":\"VK_LAYER_junk\",\"library_path\":\"/tmp/j.so\"}",
+                  f);
+            fclose(f);
+        }
+        {
+            char path[PATH_MAX];
+            FILE *f;
+
+            snprintf(path, sizeof(path), "%s/other.json", other_dir);
+            f = fopen(path, "w");
+            CHECK(f != NULL, "flood other-dir fixture file");
+            if (f) {
+                fputs("{\"name\":\"VK_LAYER_other\",\"library_path\":\"/tmp/o.so\"}",
+                      f);
+                fclose(f);
+            }
+        }
+        specs[0].dir = flood_dir;
+        specs[0].owner_home = 0;
+        specs[0].owned = 0;
+        specs[1].dir = other_dir;
+        specs[1].owner_home = -1;
+        specs[1].owned = 0;
+        rc = ac_periodic_enumerate_manifests(specs, 2, &manifests,
+                                             &nmanifests, &infos);
+        CHECK(rc == 0 && infos && infos[0].total_json == 512 &&
+              infos[0].flood && !infos[1].flood,
+              "flood enumeration counts and flags the flooded directory");
+        for (i = 0; i < nmanifests; i++)
+            if (manifests[i].owner_home == -1)
+                saw_other = 1;
+        CHECK(nmanifests == 512 && saw_other,
+              "flood enumeration still selects the other directory");
+        memset(&parsed, 0, sizeof(parsed));
+        {
+            int exchanged = 0;
+
+            rc = ac_periodic_parse_manifests(manifests, nmanifests, 1,
+                                             &parsed, &exchanged);
+            CHECK(rc == 0 && parsed.count == 512 && exchanged == 1,
+                  "flooded set parses conclusively in batches");
+        }
+        ac_periodic_parsed_free(&parsed);
+        for (i = 0; i < nmanifests; i++)
+            free(manifests[i].path);
+        free(manifests);
+        free(infos);
+        for (i = 0; i < 512; i++) {
+            char path[PATH_MAX];
+
+            snprintf(path, sizeof(path), "%s/junk%03u.json", flood_dir, i);
+            unlink(path);
+        }
+        {
+            char path[PATH_MAX];
+
+            snprintf(path, sizeof(path), "%s/other.json", other_dir);
+            unlink(path);
+        }
+        rmdir(flood_dir);
+        rmdir(other_dir);
+        rmdir(tmpl);
+    }
+}
+
 int main(int argc, char **argv)
 {
     /* Hidden subcommands first, before any test/probe work: the worker
@@ -1475,6 +1790,7 @@ int main(int argc, char **argv)
     test_worker_entry_refusal();
     test_hung_worker();
     test_round_trips();
+    test_batch_periodic();
     test_disable_env_lookup();
     test_leaked_fd_round_trip();
     test_closed_stdio_round_trip();
