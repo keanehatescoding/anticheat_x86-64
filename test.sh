@@ -12,6 +12,8 @@ SPAWNTEST_PID=""
 CLONEVMTEST_PID=""
 CLONEVM_CHILD=""
 CHILD_PIDFILE=""
+DAEMON_LOG=""
+RHT_BG=""
 FAILED=0
 
 say()  { printf '\033[1;34m[TEST]\033[0m %s\n' "$*"; }
@@ -35,12 +37,14 @@ cleanup() {
         kill -9 "$CLONEVM_CHILD" 2>/dev/null
     fi
     [ -n "$CHILD_PIDFILE" ] && rm -f "$CHILD_PIDFILE"
+    [ -n "$DAEMON_LOG" ] && rm -f "$DAEMON_LOG"
     sleep 0.2
     rmmod anticheat 2>/dev/null
 }
 trap cleanup EXIT
 
 [ "$(id -u)" -eq 0 ] || { echo "run with sudo"; exit 1; }
+command -v strace >/dev/null 2>&1 || { echo "strace is required (used by ptrace-denial checks)"; exit 1; }
 
 say "building"
 make >/dev/null 2>&1 || { echo "build failed"; exit 1; }
@@ -105,7 +109,7 @@ say "fork inheritance: child of protected process should inherit"
 sleep 0.5
 CHILD_PID=$(cat "$CHILD_PIDFILE" 2>/dev/null)
 rm -f "$CHILD_PIDFILE"
-if [ -n "$CHILD_PID" ] && ./anticheat list | grep -q "$CHILD_PID"; then
+if [ -n "$CHILD_PID" ] && ./anticheat list | grep -qw -- "$CHILD_PID"; then
     ok "child pid $CHILD_PID inherited protection"
 else
     bad "fork inheritance (child pid was '$CHILD_PID')"
@@ -292,7 +296,7 @@ if [ -n "$MAIN_TID" ] && [ -n "$WORKER_TID" ]; then
     # There's no migration event to observe any more; the only thing
     # worth asserting here is that protection didn't silently disappear.
     LISTED=$(./anticheat list)
-    if printf '%s' "$LISTED" | grep -q "$MAIN_TID"; then
+    if printf '%s' "$LISTED" | grep -qw -- "$MAIN_TID"; then
         ok "registry entry still listed under leader tid $MAIN_TID after it exited (no migration needed)"
     else
         bad "registry entry disappeared after leader-only exit (list: $LISTED)"
@@ -317,7 +321,7 @@ if [ -n "$MAIN_TID" ] && [ -n "$WORKER_TID" ]; then
         bad "unprotect via a sibling tid"
     fi
     sleep 0.2
-    if ./anticheat list | grep -q "$MAIN_TID"; then
+    if ./anticheat list | grep -qw -- "$MAIN_TID"; then
         bad "still listed as protected after unprotect"
     else
         ok "no longer listed as protected after unprotect"
@@ -1223,10 +1227,11 @@ if rmmod anticheat 2>/dev/null; then bad "rmmod succeeded while locked"; else ok
 if ./anticheat unlock >/dev/null; then ok "unlocked"; else bad "unlock"; fi
 
 say "self-protection: daemon should register its own pid"
-./anticheat start --foreground >/tmp/ac_daemon_$$.log 2>&1 &
+DAEMON_LOG="$(mktemp)" || { echo "mktemp failed"; exit 1; }
+./anticheat start --foreground >"$DAEMON_LOG" 2>&1 &
 DAEMON_PID=$!
 sleep 1
-if ./anticheat list | grep -q "$DAEMON_PID"; then
+if ./anticheat list | grep -qw -- "$DAEMON_PID"; then
     ok "daemon self-protected (pid $DAEMON_PID)"
 else
     bad "daemon did not appear in protected list"

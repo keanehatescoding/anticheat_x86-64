@@ -4,6 +4,7 @@
 # table discovery result, and the failing commands' real output.
 set -u
 cd "$(dirname "$0")" || exit 1
+command -v strace >/dev/null 2>&1 || { echo "strace is required"; exit 1; }
 
 echo "== environment =="
 echo "kernel: $(uname -r) $(uname -v)"
@@ -30,7 +31,7 @@ echo "== control: root ptrace on a NON-protected process =="
 sleep 300 & P=$!
 timeout 2 strace -p $P -e trace=none >/dev/null 2>&1; rc=$?
 kill $P 2>/dev/null
-echo "strace -p non-protected rc=$rc   (0 = attach worked, 124 = hung/timed out)"
+echo "strace -p non-protected rc=$rc   (124 = attached until timeout, expected; other = attach failed/denied)"
 
 echo
 echo "== protected process + attach =="
@@ -53,7 +54,7 @@ fi
 rm -f "$CHILD_PIDFILE"
 echo "victim=$V child=$C"
 timeout 2 strace -p $V -e trace=none >/dev/null 2>&1; rc=$?
-echo "strace -p protected rc=$rc"
+echo "strace -p protected rc=$rc   (non-zero and not 124 = denied, expected; 124 = hung attached, BAD)"
 echo "list:"
 ./anticheat list
 
