@@ -4104,6 +4104,21 @@ static int ac_layer_from_manifest_monolithic(const char *json,
     return 1;
 }
 
+/* Account-database lookup, injectable in the included-source tests (same
+ * test-seam pattern as ac_set_start_time_reader()) so an account backend
+ * failure can be simulated without a fake NSS module. */
+typedef int (*ac_pwuid_reader_fn)(uid_t, struct passwd *, char *, size_t,
+                                  struct passwd **);
+static ac_pwuid_reader_fn g_pwuid_reader;
+
+static int ac_pwuid_read(uid_t uid, struct passwd *pwbuf, char *pwdata,
+                         size_t pwdata_sz, struct passwd **pw)
+{
+    if (g_pwuid_reader)
+        return g_pwuid_reader(uid, pwbuf, pwdata, pwdata_sz, pw);
+    return getpwuid_r(uid, pwbuf, pwdata, pwdata_sz, pw);
+}
+
 /* Resolves the target process's real uid (from /proc/<pid>/status,
  * "Uid:" line, first field) and that user's home directory, so the
  * per-user implicit-layer manifest paths can be checked correctly --
@@ -4175,7 +4190,7 @@ static int ac_resolve_pid_home_start(int pid, char *home, size_t homesz,
         return -1;
     }
     {
-        int rc = getpwuid_r(uid, &pwbuf, pwdata, sizeof(pwdata), &pw);
+        int rc = ac_pwuid_read(uid, &pwbuf, pwdata, sizeof(pwdata), &pw);
 
         if (rc != 0) {
             /* The account database could not be consulted: unlike "no
@@ -4196,11 +4211,6 @@ static int ac_resolve_pid_home_start(int pid, char *home, size_t homesz,
     }
     snprintf(home, homesz, "%s", pw->pw_dir);
     return 0;
-}
-
-static int ac_resolve_pid_home(int pid, char *home, size_t homesz)
-{
-    return ac_resolve_pid_home_start(pid, home, homesz, NULL, NULL);
 }
 
 /* ------------------------------------------------------------------ */
@@ -4404,10 +4414,12 @@ static int ac_privsep_policy_step(struct ac_privsep_policy_state *pol,
  *
  * Settled hardening (#144): the directory must be owned by the
  * publishing euid and not group/other-writable (never a symlink); the
- * file is created mode 0644 regardless of umask with O_EXCL, so the
- * publisher never writes into a file it did not create, and is
- * installed by rename from a same-directory temporary.  status reads
- * it with O_NOFOLLOW (below), so a planted symlink can neither
+ * file is created private (0600) with O_EXCL so the publisher never
+ * writes into a file it did not create and local readers cannot open
+ * the replacement before its write lock is held; only after writing
+ * and acquiring that whole-file POSIX write lock is it fchmod'd 0644
+ * and installed by rename from the same-directory temporary.  status
+ * reads it with O_NOFOLLOW (below), so a planted symlink can neither
  * redirect the daemon's write nor status's read. */
 #define AC_PRIVSEP_STATE_PATH "/run/anticheat-daemon/privsep.state"
 static const char *g_privsep_state_path = AC_PRIVSEP_STATE_PATH;
@@ -4536,17 +4548,20 @@ static int ac_privsep_state_publish(const char *mode_name,
     /* O_EXCL, never O_TRUNC: write only into a file this call created.
      * A leftover temporary (same pid reused after a crash) is removed
      * once and recreated; anything else that still collides is an
-     * error rather than a file we would truncate. */
+     * error rather than a file we would truncate.  Keep the temporary
+     * private (0600) until the daemon's write lock is held on it, so a
+     * local reader holding a conflicting lock cannot make publication
+     * fail in an otherwise healthy, writable state directory. */
     fd = open(tmp_path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC |
-              O_NOFOLLOW, 0644);
+              O_NOFOLLOW, 0600);
     if (fd < 0 && errno == EEXIST) {
         (void)unlink(tmp_path);
         fd = open(tmp_path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC |
-                  O_NOFOLLOW, 0644);
+                  O_NOFOLLOW, 0600);
     }
     if (fd < 0)
         goto publish_failed;
-    if (fchmod(fd, 0644) < 0) {
+    if (fchmod(fd, 0600) < 0) {
         saved = errno;
         close(fd);
         unlink(tmp_path);
@@ -4609,10 +4624,12 @@ static int ac_privsep_state_publish(const char *mode_name,
             errno = write_errno;
             goto publish_failed;
         }
-        /* Lock the replacement inode before installing it: status only
+        /* Lock the replacement inode before exposing it: status only
          * trusts a record while the daemon holds its POSIX write record
-         * lock.  Process-owned POSIX locks are not inherited by fork(),
-         * unlike flock/open-file-description locks. */
+         * lock, and taking the lock while the temporary is still private
+         * (0600) means no local reader can already hold a conflicting
+         * lock on this inode.  Process-owned POSIX locks are not
+         * inherited by fork(), unlike flock/open-file-description locks. */
         {
             struct flock fl;
             int lr;
@@ -4630,6 +4647,15 @@ static int ac_privsep_state_publish(const char *mode_name,
                 errno = saved;
                 goto publish_failed;
             }
+        }
+        /* Now that the write lock is held, publish the record readable
+         * (0644) just before installing it by rename. */
+        if (fchmod(fd, 0644) < 0) {
+            saved = errno;
+            close(fd);
+            unlink(tmp_path);
+            errno = saved;
+            goto publish_failed;
         }
     }
     if (rename(tmp_path, g_privsep_state_path) < 0) {
@@ -4802,11 +4828,13 @@ static int ac_privsep_state_read_ex(char *mode_buf, size_t mode_bufsz,
         int gr;
 
         /* F_GETLK reports only a conflicting lock held by another
-         * process, and never blocks.  A live daemon publishing this
-         * inode holds the whole-file write lock; a leftover record after
-         * a failed publication was invalidated (unlocked) and reports
-         * F_UNLCK.  Check after reading the content so a concurrent
-         * replacement cannot validate stale content. */
+         * process, and never blocks.  Only the daemon's own whole-file
+         * write record lock (F_WRLCK owned by the pid recorded in this
+         * file) proves the record still matches in-memory policy: a
+         * reader's F_RDLCK or a lock held by any other pid must not make
+         * an invalidated leftover record look current.  Check after
+         * reading the content so a concurrent replacement cannot
+         * validate stale content. */
         memset(&fl, 0, sizeof(fl));
         fl.l_type = F_WRLCK;
         fl.l_whence = SEEK_SET;
@@ -4821,7 +4849,7 @@ static int ac_privsep_state_read_ex(char *mode_buf, size_t mode_bufsz,
             errno = saved;
             return -1;
         }
-        current = fl.l_type != F_UNLCK;
+        current = fl.l_type == F_WRLCK && fl.l_pid == (pid_t)pid;
     }
     free(line);
     fclose(f);
@@ -6742,17 +6770,26 @@ static int ac_filter_active_layers(int pid,
  * found (0 is normal and common), or -1 if target identity, a manifest
  * worker, or disable-state evaluation could not be verified mid-scan:
  * inconclusive, so nothing may be reported or dropped on that evidence
- * (see ac_layer_env_verdict()). */
-static int ac_scan_active_implicit_layers_mode(int pid,
-                                                struct ac_implicit_layer *out,
-                                                unsigned int outcap,
-                                                int use_worker)
+ * (see ac_layer_env_verdict()).
+ * If home_unobserved_out is non-NULL, *home_unobserved_out is set to 1
+ * when the target's identity was verified but its per-user directories
+ * could not be resolved (account backend failure): system directories
+ * were still examined and any findings returned, but coverage is
+ * incomplete and must not be presented as a complete "none active"
+ * result. */
+static int ac_scan_active_implicit_layers_mode_ex(
+    int pid, struct ac_implicit_layer *out, unsigned int outcap,
+    int use_worker, int *home_unobserved_out)
 {
     struct ac_implicit_layer found[AC_MAX_IMPLICIT_LAYERS];
     unsigned int nfound = 0;
     char home[PATH_MAX];
+    int lookup_failed = 0, home_unobserved = 0;
 
-    if (ac_resolve_pid_home(pid, home, sizeof(home)) == 0) {
+    if (home_unobserved_out)
+        *home_unobserved_out = 0;
+    if (ac_resolve_pid_home_start(pid, home, sizeof(home), NULL,
+                                  &lookup_failed) == 0) {
         char dir[PATH_MAX + 64];   /* home[] + the longest suffix below, with headroom */
 
         snprintf(dir, sizeof(dir), "%s/.config/vulkan/implicit_layer.d", home);
@@ -6761,11 +6798,18 @@ static int ac_scan_active_implicit_layers_mode(int pid,
         snprintf(dir, sizeof(dir), "%s/.local/share/vulkan/implicit_layer.d", home);
         if (ac_scan_implicit_layer_dir(dir, found, &nfound, use_worker) < 0)
             return -1;
+    } else if (lookup_failed) {
+        /* Identity and start-time were verified, but the account
+         * database could not be consulted: per-user directories were
+         * not observed, while system directories remain independently
+         * checkable.  Keep those findings but mark coverage incomplete
+         * so the caller cannot claim "none active" for the whole host. */
+        home_unobserved = 1;
     } else if (errno != EINVAL) {
-        /* Gone or unconfirmed target, unreadable /proc entry, or a
-         * failed account lookup: inconclusive, never "only system
-         * layers", since the per-user directories were not observed.
-         * EINVAL means the uid simply has no account/home to check. */
+        /* Gone or unconfirmed target, or unreadable /proc entry:
+         * inconclusive, never "only system layers".  EINVAL means the
+         * uid simply has no account/home to check (including an
+         * unreadable-but-complete status without a Uid field). */
         return -1;
     }
     if (ac_scan_implicit_layer_dir("/etc/vulkan/implicit_layer.d", found, &nfound, use_worker) < 0 ||
@@ -6774,7 +6818,22 @@ static int ac_scan_active_implicit_layers_mode(int pid,
         ac_scan_implicit_layer_dir("/usr/local/share/vulkan/implicit_layer.d", found, &nfound, use_worker) < 0)
         return -1;
 
-    return ac_filter_active_layers(pid, found, nfound, out, outcap);
+    {
+        int n = ac_filter_active_layers(pid, found, nfound, out, outcap);
+
+        if (n >= 0 && home_unobserved && home_unobserved_out)
+            *home_unobserved_out = 1;
+        return n;
+    }
+}
+
+static int ac_scan_active_implicit_layers_mode(int pid,
+                                                struct ac_implicit_layer *out,
+                                                unsigned int outcap,
+                                                int use_worker)
+{
+    return ac_scan_active_implicit_layers_mode_ex(pid, out, outcap,
+                                                  use_worker, NULL);
 }
 
 /* Retained for the robustness tests, which drive the per-pid
@@ -6794,8 +6853,10 @@ static int ac_scan_active_implicit_layers(int pid,
 static int check_implicit_layers(int pid)
 {
     struct ac_implicit_layer layers[AC_MAX_IMPLICIT_LAYERS];
-    int n = ac_scan_active_implicit_layers_mode(pid, layers,
-                                                 AC_MAX_IMPLICIT_LAYERS, 1);
+    int home_unobserved = 0;
+    int n = ac_scan_active_implicit_layers_mode_ex(pid, layers,
+                                                   AC_MAX_IMPLICIT_LAYERS, 1,
+                                                   &home_unobserved);
     int i, unknown = 0;
 
     /* The mode is part of this scan's own output (not only status):
@@ -6812,6 +6873,14 @@ static int check_implicit_layers(int pid)
         return -1;
     }
     if (n == 0) {
+        if (home_unobserved) {
+            printf("  Implicit Vulkan-layer check (privsep: %s): no active "
+                   "layers in the system directories, but inconclusive for "
+                   "this process (account lookup failed; per-user manifest "
+                   "directories were not examined)\n",
+                   ac_privsep_mode_str());
+            return -1;
+        }
         printf("  Implicit Vulkan-layer check (privsep: %s): none active "
                "for this process\n", ac_privsep_mode_str());
         return 0;
@@ -6828,6 +6897,10 @@ static int check_implicit_layers(int pid)
         if (!known)
             unknown++;
     }
+    if (home_unobserved)
+        printf("    (incomplete coverage: account lookup failed; only "
+               "system-wide manifest directories were examined, not the "
+               "target's per-user directories)\n");
     printf("    (informational only -- also used by legitimate overlay tools\n"
            "     like MangoHud; not a verdict. Name-based allowlist matching\n"
            "     can be spoofed by a layer that names itself similarly)\n");
@@ -7721,7 +7794,7 @@ static int ac_periodic_parse_manifests(
     int use_split, struct ac_periodic_parsed *out, int *exchanged_out)
 {
     unsigned int cap = 0, base;
-    unsigned int capped_no_obs = 0;
+    unsigned int capped_no_obs = 0, capped_obs = 0;
 
     if (exchanged_out)
         *exchanged_out = 0;
@@ -7815,8 +7888,10 @@ static int ac_periodic_parse_manifests(
                 if (results[i].status == 1) {
                     struct ac_implicit_layer layer = results[i].layer;
 
-                    if (items[i].truncated)
+                    if (items[i].truncated) {
                         layer.flags |= AC_LAYER_OBSERVATION_PARTIAL;
+                        capped_obs++;
+                    }
                     if (ac_periodic_parsed_append(
                             out, &cap, &layer,
                             manifests[item_manifest[i]].owner_home) < 0)
@@ -7852,8 +7927,10 @@ static int ac_periodic_parse_manifests(
                 if (truncated)
                     manifests[base + i].io_failed = 1;
                 if (ac_layer_from_manifest_monolithic(buf, len, &layer)) {
-                    if (truncated)
+                    if (truncated) {
                         layer.flags |= AC_LAYER_OBSERVATION_PARTIAL;
+                        capped_obs++;
+                    }
                     if (ac_periodic_parsed_append(
                             out, &cap, &layer,
                             manifests[base + i].owner_home) < 0) {
@@ -7867,10 +7944,12 @@ static int ac_periodic_parse_manifests(
             }
         }
     }
-    if (capped_no_obs > 0)
+    if (capped_no_obs > 0 || capped_obs > 0)
         logmsg(LOG_WARNING, "periodic implicit-layer check: %u byte-capped "
-               "manifest(s) produced no observation; coverage incomplete "
-               "for this pass", capped_no_obs);
+               "manifest(s) for this pass (%u kept a partial classification, "
+               "%u produced no observation); coverage incomplete and a "
+               "partial classification cannot prove growth",
+               capped_no_obs + capped_obs, capped_obs, capped_no_obs);
     return 0;
 }
 
@@ -8072,24 +8151,34 @@ static void ac_periodic_implicit_pass(const struct ac_prot_list *pl)
              * manifests) must not reset the failure count or claim
              * recovery.  No-match exchanges count as exchanges. */
             if (exchanged) {
+                int recovering = before_consec > 0 || before_fallback;
+                int promoting =
+                    g_privsep_mode == AC_PRIVSEP_MODE_UNAVAILABLE_REQUIRED;
+
                 parsed_via_worker = 1;
+                /* Release any published record lock before changing a
+                 * published field, so a status read during the log/update
+                 * interval falls back to its labeled local probe instead
+                 * of confirming the previous policy as current. */
+                if (recovering || promoting)
+                    ac_privsep_state_invalidate();
                 (void)ac_privsep_policy_step(&g_privsep_policy, required, 0);
-                if (before_consec > 0 || before_fallback) {
+                if (promoting)
+                    g_privsep_mode = AC_PRIVSEP_MODE_SPLIT;
+                if (recovering)
                     logmsg(LOG_INFO, "privsep: Vulkan worker recovered; "
                            "split periodic parsing restored");
-                    ac_privsep_publish_state();
-                }
                 /* The startup probe may have failed transiently while
                  * AC_PRIVSEP=required cached UNAVAILABLE_REQUIRED; a
                  * real batch exchange proves split works, so promote
                  * and publish instead of leaving status on
-                 * "unavailable" forever. */
-                if (g_privsep_mode == AC_PRIVSEP_MODE_UNAVAILABLE_REQUIRED) {
-                    g_privsep_mode = AC_PRIVSEP_MODE_SPLIT;
+                 * "unavailable" forever.  Update mode and counters
+                 * together before the single recovery publication. */
+                if (promoting)
                     logmsg(LOG_INFO, "privsep: Vulkan worker usable; "
                            "split mode restored");
+                if (recovering || promoting)
                     ac_privsep_publish_state();
-                }
             }
         } else if (parse_rc == -3 || g_stop) {
             /* Shutdown between batches (or while an in-flight batch
@@ -8097,9 +8186,15 @@ static void ac_periodic_implicit_pass(const struct ac_prot_list *pl)
             goto out;
         } else if (parse_rc == -1) {
             int saved = errno;
-            int action = ac_privsep_policy_step(&g_privsep_policy,
-                                                 required, 1);
+            int action;
 
+            /* Release the published record lock before changing policy
+             * fields (count/fallback), so status cannot keep confirming
+             * the old split record as current while fallback is already
+             * selected. */
+            ac_privsep_state_invalidate();
+            action = ac_privsep_policy_step(&g_privsep_policy,
+                                            required, 1);
             if (action == AC_PRIVSEP_POLICY_FALLBACK && !before_fallback)
                 logmsg(LOG_ERR, "privsep: Vulkan worker failed %d "
                        "consecutive passes (%s); periodic implicit-layer "

@@ -171,6 +171,17 @@ static int ac_fake_start_time_fail(int pid, unsigned long long *out)
     return -1;
 }
 
+static int ac_fake_pwuid_fail(uid_t uid, struct passwd *pwbuf, char *pwdata,
+                              size_t pwdata_sz, struct passwd **pw)
+{
+    (void)uid;
+    (void)pwbuf;
+    (void)pwdata;
+    (void)pwdata_sz;
+    (void)pw;
+    return EIO;
+}
+
 static void test_resolve_pid_home(void)
 {
     char home[PATH_MAX];
@@ -181,12 +192,36 @@ static void test_resolve_pid_home(void)
     memset(layers, 0, sizeof(layers));
     ac_set_start_time_reader(ac_fake_start_time_fail);
     errno = 0;
-    CHECK(ac_resolve_pid_home(getpid(), home, sizeof(home)) < 0 && errno == EAGAIN,
-          "ac_resolve_pid_home start-time failure -> -1 EAGAIN");
+    CHECK(ac_resolve_pid_home_start(getpid(), home, sizeof(home), NULL, NULL) < 0 &&
+          errno == EAGAIN,
+          "ac_resolve_pid_home_start start-time failure -> -1 EAGAIN");
     errno = 0;
     CHECK(ac_scan_active_implicit_layers(getpid(), layers, AC_MAX_IMPLICIT_LAYERS) < 0,
           "ac_scan_active_implicit_layers resolve EAGAIN -> inconclusive -1");
     ac_set_start_time_reader(NULL);
+
+    /* An account-database failure after identity/start-time capture must
+     * not skip the independently readable system directories in the
+     * one-shot diagnostic: keep their findings, but mark per-user
+     * coverage unobserved. */
+    {
+        int lookup_failed = 0, home_unobserved = 0;
+        int n;
+
+        g_pwuid_reader = ac_fake_pwuid_fail;
+        errno = 0;
+        CHECK(ac_resolve_pid_home_start(getpid(), home, sizeof(home), NULL,
+                                        &lookup_failed) < 0 &&
+              lookup_failed && errno == EIO,
+              "failed account lookup is distinguishable from no account");
+        memset(layers, 0, sizeof(layers));
+        n = ac_scan_active_implicit_layers_mode_ex(
+            getpid(), layers, AC_MAX_IMPLICIT_LAYERS, 0, &home_unobserved);
+        g_pwuid_reader = NULL;
+        CHECK(n >= 0 && home_unobserved,
+              "one-shot scan keeps system-layer findings but marks home "
+              "coverage unobserved after account lookup failure");
+    }
 
     /* Normal success path for this process; skip if the test user has no
      * passwd entry. */
@@ -194,8 +229,9 @@ static void test_resolve_pid_home(void)
     if (getpwuid(getuid()) == NULL) {
         printf("SKIP: ac_resolve_pid_home own pid (no passwd entry)\n");
     } else {
-        CHECK(ac_resolve_pid_home(getpid(), home, sizeof(home)) == 0 && home[0] != '\0',
-              "ac_resolve_pid_home own pid -> home");
+        CHECK(ac_resolve_pid_home_start(getpid(), home, sizeof(home), NULL, NULL) == 0 &&
+              home[0] != '\0',
+              "ac_resolve_pid_home_start own pid -> home");
     }
 }
 
@@ -957,27 +993,87 @@ static void test_pid_state_reader(void)
  * still be bound to that same instance, not a reused PID. */
 static void test_pid_starttime_binding(void)
 {
+    char *const target_argv[] = { (char *)"sleep", (char *)"30", NULL };
+    /* A fixed, non-empty environment (so /proc/<pid>/environ is readable)
+     * that omits the disable key regardless of the test runner's own env. */
+    char *const target_envp[] = { (char *)"PATH=/usr/bin:/bin", NULL };
+    int pfd[2];
+    pid_t child;
+    int ready = 0;
     unsigned long long start = 0;
     struct ac_implicit_layer found[1], out[1];
     unsigned int total = 0, unknown = 0, confirmed = 0;
     int unproven = 0;
 
-    CHECK(ac_proc_start_time(getpid(), &start) == 0 && start != 0,
-          "own start time readable for binding test");
-    memset(found, 0, sizeof(found));
-    snprintf(found[0].name, sizeof(found[0].name), "VK_LAYER_bind");
-    snprintf(found[0].library_path, sizeof(found[0].library_path),
-             "/tmp/x.so");
-    snprintf(found[0].disable_env, sizeof(found[0].disable_env),
-             "AC_TEST_BIND_UNSET");
-    CHECK(ac_filter_active_layers_counted_at(
-              getpid(), found, 1, out, 1, &total, &unknown, &confirmed,
-              &unproven, start + 1) == -1,
-          "environment lookup rejects a different process instance");
-    CHECK(ac_filter_active_layers_counted_at(
-              getpid(), found, 1, out, 1, &total, &unknown, &confirmed,
-              &unproven, start) == 1,
-          "environment lookup accepts the captured process instance");
+    if (pipe(pfd) < 0) {
+        CHECK(0, "pipe for start-time binding child");
+        return;
+    }
+    if (fcntl(pfd[1], F_SETFD, FD_CLOEXEC) < 0) {
+        close(pfd[0]);
+        close(pfd[1]);
+        CHECK(0, "CLOEXEC on start-time binding child pipe");
+        return;
+    }
+    child = fork();
+    if (child == 0) {
+        close(pfd[0]);
+        execve("/bin/sleep", target_argv, target_envp);
+        /* A byte (instead of EOF on exec) reports exec failure. */
+        if (write(pfd[1], "x", 1) < 0) {
+            /* Nothing else to report; the parent sees the failed exec. */
+        }
+        _exit(127);
+    }
+    CHECK(child > 0, "fork controlled start-time binding child");
+    close(pfd[1]);
+    if (child > 0) {
+        char buf;
+        ssize_t n;
+        int tries;
+
+        do {
+            n = read(pfd[0], &buf, 1);
+        } while (n < 0 && errno == EINTR);
+        close(pfd[0]);
+        if (n == 0) {
+            for (tries = 0; tries < 200; tries++) {
+                if (ac_proc_start_time(child, &start) == 0 && start != 0) {
+                    ready = 1;
+                    break;
+                }
+                {
+                    struct timespec req = { 0, 5000000L };
+
+                    nanosleep(&req, NULL);
+                }
+            }
+        }
+        CHECK(ready, "controlled-environment child exec'd and start time read");
+        if (ready) {
+            memset(found, 0, sizeof(found));
+            snprintf(found[0].name, sizeof(found[0].name), "VK_LAYER_bind");
+            snprintf(found[0].library_path, sizeof(found[0].library_path),
+                     "/tmp/x.so");
+            snprintf(found[0].disable_env, sizeof(found[0].disable_env),
+                     "AC_TEST_BIND_UNSET");
+            CHECK(ac_filter_active_layers_counted_at(
+                      child, found, 1, out, 1, &total, &unknown, &confirmed,
+                      &unproven, start + 1) == -1,
+                  "environment lookup rejects a different process instance");
+            CHECK(ac_filter_active_layers_counted_at(
+                      child, found, 1, out, 1, &total, &unknown, &confirmed,
+                      &unproven, start) == 1 &&
+                  total == 1 &&
+                  strcmp(out[0].name, "VK_LAYER_bind") == 0,
+                  "environment lookup accepts the captured process instance");
+        }
+        kill(child, SIGKILL);
+        while (waitpid(child, NULL, 0) < 0 && errno == EINTR)
+            ;
+    } else {
+        close(pfd[0]);
+    }
 }
 
 /* The displayed layer-name lists reserve room for their omission marker
@@ -1190,11 +1286,62 @@ static void test_privsep_policy(void)
                   !is_current,
                   "unlocked leftover state record is not confirmed current");
         }
+        {
+            /* A local reader's F_RDLCK is reported by F_GETLK too, but it
+             * is not the daemon's write lock and must not confirm the
+             * unlocked leftover as current. */
+            int sfd = open(state_path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+            struct flock fl;
+            int is_current = 1, lr = -1;
+
+            memset(&fl, 0, sizeof(fl));
+            fl.l_type = F_RDLCK;
+            fl.l_whence = SEEK_SET;
+            if (sfd >= 0) {
+                do {
+                    lr = fcntl(sfd, F_SETLK, &fl);
+                } while (lr < 0 && errno == EINTR);
+            }
+            CHECK(sfd >= 0 && lr == 0, "test child read-locks leftover record");
+            CHECK(state_read_current_from_child(&is_current) == 0 &&
+                  !is_current,
+                  "reader's F_RDLCK does not confirm stale policy current");
+            if (sfd >= 0)
+                close(sfd);
+        }
         CHECK(ac_privsep_state_read(mode, sizeof(mode), &consec,
                                     &fallback, &pid_seen) == 0 &&
               strcmp(mode, "split") == 0 && consec == 2 &&
               fallback == 0 && pid_seen == getpid(),
               "state file read back: mode, count, fallback, pid");
+        {
+            /* A write lock held by a different process than the pid
+             * recorded in the state file must not confirm it either. */
+            static const char other_pid_record[] =
+                "mode=split\nconsecutive_failures=2\nfallback=0\npid=1\n";
+            int sfd = open(state_path, O_RDWR | O_CLOEXEC | O_NOFOLLOW);
+            struct flock fl;
+            int is_current = 1;
+            int wrote = 0;
+
+            memset(&fl, 0, sizeof(fl));
+            fl.l_type = F_WRLCK;
+            fl.l_whence = SEEK_SET;
+            if (sfd >= 0 && getpid() != 1 &&
+                ftruncate(sfd, 0) == 0 &&
+                lseek(sfd, 0, SEEK_SET) == 0 &&
+                write(sfd, other_pid_record,
+                      sizeof(other_pid_record) - 1) ==
+                    (ssize_t)(sizeof(other_pid_record) - 1) &&
+                fcntl(sfd, F_SETLK, &fl) == 0)
+                wrote = 1;
+            CHECK(wrote, "test write-locks a record naming another pid");
+            CHECK(state_read_current_from_child(&is_current) == 0 &&
+                  !is_current,
+                  "F_WRLCK owned by a different pid does not confirm record");
+            if (sfd >= 0)
+                close(sfd);
+        }
         CHECK(ac_privsep_state_publish("split", 3, 1, getpid()) == 0,
               "state file publish on fallback transition");
         {
@@ -2133,6 +2280,94 @@ multi_fail_cleanup:
                   "keeps its prefix observation partial");
             ac_periodic_parsed_free(&parsed);
             unlink(big);
+        }
+
+        {
+            /* A byte-capped manifest whose readable prefix is a complete
+             * allowlisted layer still produces a partial classification
+             * (not only a no-observation case), so the bounded per-pass
+             * diagnostic must count it and the layer stays flagged
+             * partial. */
+            struct ac_periodic_manifest km[1];
+            struct ac_periodic_parsed kparsed;
+            static char padbuf[4096];
+            char kbig[400], logpath[400], logbuf[1024];
+            FILE *fp;
+            size_t left = AC_MANIFEST_MAX_BYTES + 16;
+            int oldfd = -1, logfd = -1, captured = 0, rc = -1;
+            ssize_t got = 0;
+            static const char kprefix[] =
+                "{\"name\":\"VK_LAYER_MANGOHUD_one\","
+                "\"library_path\":\"/tmp/x.so\",\"padding\":\"";
+            static const char ksuffix[] =
+                "\",\"disable_environment\":{\"HIDE_PAST_CAP\":\"1\"}}";
+
+            snprintf(kbig, sizeof(kbig), "%s/known_big.json", small);
+            snprintf(logpath, sizeof(logpath), "%s/parse.log", small);
+            fp = fopen(kbig, "w");
+            CHECK(fp != NULL, "known byte-cap fixture writable");
+            if (fp) {
+                if (fwrite(kprefix, 1, sizeof(kprefix) - 1, fp) !=
+                    sizeof(kprefix) - 1)
+                    left = 0;
+                else
+                    left -= sizeof(kprefix) - 1;
+                memset(padbuf, ' ', sizeof(padbuf));
+                while (left > 0) {
+                    size_t want = left < sizeof(padbuf) ? left : sizeof(padbuf);
+
+                    if (fwrite(padbuf, 1, want, fp) != want)
+                        break;
+                    left -= want;
+                }
+                (void)fwrite(ksuffix, 1, sizeof(ksuffix) - 1, fp);
+                fclose(fp);
+            }
+            memset(km, 0, sizeof(km));
+            memset(&kparsed, 0, sizeof(kparsed));
+            km[0].path = kbig;
+            km[0].owner_home = -1;
+            fflush(stderr);
+            oldfd = dup(STDERR_FILENO);
+            logfd = open(logpath, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC,
+                         0600);
+            if (oldfd >= 0 && logfd >= 0 &&
+                dup2(logfd, STDERR_FILENO) >= 0)
+                captured = 1;
+            rc = ac_periodic_parse_manifests(km, 1, 0, &kparsed, NULL);
+            if (captured) {
+                fflush(stderr);
+                (void)dup2(oldfd, STDERR_FILENO);
+            }
+            if (oldfd >= 0)
+                close(oldfd);
+            if (logfd >= 0)
+                close(logfd);
+            if (captured) {
+                int rfd = open(logpath, O_RDONLY | O_CLOEXEC);
+
+                if (rfd >= 0) {
+                    got = read(rfd, logbuf, sizeof(logbuf) - 1);
+                    close(rfd);
+                }
+                if (got < 0)
+                    got = 0;
+                logbuf[got] = '\0';
+            } else {
+                logbuf[0] = '\0';
+            }
+            CHECK(rc == 0 && km[0].io_failed && kparsed.count == 1 &&
+                  ac_layer_counts_known(&kparsed.layers[0]) &&
+                  (kparsed.layers[0].flags & AC_LAYER_OBSERVATION_PARTIAL),
+                  "known byte-capped match is kept partial and marks dir incomplete");
+            CHECK(captured &&
+                  strstr(logbuf, "1 byte-capped manifest(s) for this pass "
+                         "(1 kept a partial classification, 0 produced no "
+                         "observation)") != NULL,
+                  "per-pass diagnostic counts a byte-capped known match");
+            ac_periodic_parsed_free(&kparsed);
+            unlink(kbig);
+            unlink(logpath);
         }
 
         {

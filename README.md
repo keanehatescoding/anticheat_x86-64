@@ -471,8 +471,11 @@ capabilities, seccomp, and the post-exec non-dumpable flag (which blocks
 same-uid ptrace), not from uid uniqueness; and the installed daemon binary
 must be world-executable (mode `0755`, as `make install` and the packages
 install it), because the worker `fexecve`s it as uid 65534 after dropping
-privileges — a `0700` install makes the probe fail with `EACCES` and the
-check silently degrades to the monolithic fallback above.
+privileges — a `0700` install makes the probe fail with `EACCES`; in
+`AC_PRIVSEP=auto` mode the failed probe prints the warning described
+above before selecting monolithic parsing, while `AC_PRIVSEP=required`
+keeps worker failures inconclusive and never selects monolithic
+parsing.
 Periodic implicit-layer checks use the same batch worker: each pass sends
 its manifests in up to eight batches to fresh sandboxed workers. In
 `AC_PRIVSEP=auto` mode, a failed startup probe selects the monolithic
