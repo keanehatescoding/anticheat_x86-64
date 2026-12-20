@@ -4132,9 +4132,10 @@ static int ac_pwuid_read(uid_t uid, struct passwd *pwbuf, char *pwdata,
  * failed account lookup after identity/start-time was verified, so the
  * periodic caller can still observe system directories while treating
  * that target's home coverage as incomplete. */
-static int ac_resolve_pid_home_start(int pid, char *home, size_t homesz,
-                                     unsigned long long *start_out,
-                                     int *account_lookup_failed_out)
+static int ac_resolve_pid_home_start_uid(int pid, char *home, size_t homesz,
+                                         unsigned long long *start_out,
+                                         int *account_lookup_failed_out,
+                                         uid_t *uid_out)
 {
     char line[256];
     uid_t uid = (uid_t)-1;
@@ -4147,6 +4148,8 @@ static int ac_resolve_pid_home_start(int pid, char *home, size_t homesz,
         *start_out = 0;
     if (account_lookup_failed_out)
         *account_lookup_failed_out = 0;
+    if (uid_out)
+        *uid_out = (uid_t)-1;
     /* Identity is checked around the open (start-time), so a reused PID
      * cannot make us scan some other user's home. A failure to confirm
      * identity is EAGAIN (see ac_open_proc_regular()); "no such user" is
@@ -4189,6 +4192,8 @@ static int ac_resolve_pid_home_start(int pid, char *home, size_t homesz,
         errno = EINVAL;
         return -1;
     }
+    if (uid_out)
+        *uid_out = uid;         /* kept even when the account lookup fails */
     {
         int rc = ac_pwuid_read(uid, &pwbuf, pwdata, sizeof(pwdata), &pw);
 
@@ -4211,6 +4216,50 @@ static int ac_resolve_pid_home_start(int pid, char *home, size_t homesz,
     }
     snprintf(home, homesz, "%s", pw->pw_dir);
     return 0;
+}
+
+static int ac_resolve_pid_home_start(int pid, char *home, size_t homesz,
+                                     unsigned long long *start_out,
+                                     int *account_lookup_failed_out)
+{
+    return ac_resolve_pid_home_start_uid(pid, home, homesz, start_out,
+                                         account_lookup_failed_out, NULL);
+}
+
+/* Current real uid of a live process (/proc/<pid>/status, first "Uid:"
+ * field).  Start-time alone does not identify a launcher that changes
+ * its real uid in place: the periodic pass compares this against the
+ * uid captured when it resolved the target's home, so results found
+ * under the old account's home are never applied to the new account.
+ * Returns 0 and fills *uid, or -1 (target gone or unreadable). */
+static int ac_proc_real_uid(int pid, uid_t *uid)
+{
+    char line[256];
+    FILE *f;
+    int fd, found = 0;
+
+    fd = ac_open_proc_regular(pid, "status", O_RDONLY, AC_START_CAPTURE,
+                              NULL);
+    if (fd < 0)
+        return -1;
+    f = fdopen(fd, "r");
+    if (!f) {
+        close(fd);
+        return -1;
+    }
+    while (fgets(line, sizeof(line), f)) {
+        unsigned long v;
+
+        if (sscanf(line, "Uid: %lu", &v) == 1) {
+            *uid = (uid_t)v;
+            found = 1;
+            break;
+        }
+    }
+    if (ferror(f))
+        found = 0;
+    fclose(f);
+    return found ? 0 : -1;
 }
 
 /* ------------------------------------------------------------------ */
@@ -6889,11 +6938,19 @@ static int check_implicit_layers(int pid)
            ac_privsep_mode_str());
     for (i = 0; i < n; i++) {
         int known = ac_layer_counts_known(&layers[i]);
+        /* A retained layer whose disable state could not be proven is
+         * listed but was not verified active: say so, so an operator
+         * can tell it from a confirmed layer.  Confirmed results keep
+         * the exact output they always had. */
+        int unconfirmed = (layers[i].flags &
+                           (AC_LAYER_OBSERVATION_PARTIAL |
+                            AC_LAYER_OBSERVATION_UNCERTAIN)) != 0;
 
-        printf("  Implicit Vulkan-layer: %s -> %s%s\n",
+        printf("  Implicit Vulkan-layer: %s -> %s%s%s\n",
                layers[i].name[0] ? layers[i].name : "(unnamed)",
                layers[i].library_path[0] ? layers[i].library_path : "(no library_path)",
-               known ? "" : "  [not in the known-overlay allowlist]");
+               known ? "" : "  [not in the known-overlay allowlist]",
+               unconfirmed ? "  [active state unconfirmed]" : "");
         if (!known)
             unknown++;
     }
@@ -6922,6 +6979,41 @@ struct ac_implicit_layer_baseline {
     unsigned int count;
     int in_use;
 };
+
+/* Bounded-rate diagnostic for a target whose account lookup failed, so
+ * its per-user manifest directories were not examined this pass.  One
+ * warning per AC_PERIODIC_LOOKUP_WARN_SECS at most, carrying the first
+ * affected pid and how many were skipped since the last warning, so a
+ * persistent backend failure is visible without flooding the log.  A
+ * lookup that succeeds and finds no account is a different case
+ * (EINVAL: nothing per-user to check) and never reaches this. */
+#define AC_PERIODIC_LOOKUP_WARN_SECS 300
+static struct timespec g_lookup_warn_last;
+static unsigned int g_lookup_warn_suppressed;
+
+static void ac_periodic_note_home_lookup_failed(int pid)
+{
+    struct timespec now;
+
+    if (clock_gettime(CLOCK_MONOTONIC, &now) != 0) {
+        logmsg(LOG_WARNING, "periodic implicit-layer check: account "
+               "lookup failed for pid %d; per-user manifest directories "
+               "were not examined", pid);
+        return;
+    }
+    if (g_lookup_warn_last.tv_sec != 0 &&
+        now.tv_sec - g_lookup_warn_last.tv_sec <
+            AC_PERIODIC_LOOKUP_WARN_SECS) {
+        g_lookup_warn_suppressed++;
+        return;
+    }
+    logmsg(LOG_WARNING, "periodic implicit-layer check: account lookup "
+           "failed for pid %d; per-user manifest directories were not "
+           "examined (%u further target(s) skipped since the last "
+           "report)", pid, g_lookup_warn_suppressed);
+    g_lookup_warn_last = now;
+    g_lookup_warn_suppressed = 0;
+}
 static struct ac_implicit_layer_baseline g_implicit_layer_baseline[AC_MAX_PROTS];
 
 /* One per-pid unknown-layer baseline decision.  A capped, rotating pass
@@ -7976,6 +8068,8 @@ static void ac_periodic_implicit_pass(const struct ac_prot_list *pl)
     char (*homes)[PATH_MAX] = NULL;
     int pid_home[AC_MAX_PROTS];
     unsigned long long pid_start[AC_MAX_PROTS];
+    uid_t pid_uid[AC_MAX_PROTS];
+    int pid_uid_known[AC_MAX_PROTS];
     int home_complete[AC_MAX_PROTS];
     int sys_complete = 1;
     unsigned int nhomes = 0, i;
@@ -8005,6 +8099,8 @@ static void ac_periodic_implicit_pass(const struct ac_prot_list *pl)
     for (i = 0; i < AC_MAX_PROTS; i++) {
         pid_home[i] = -1;
         pid_start[i] = 0;
+        pid_uid[i] = (uid_t)-1;
+        pid_uid_known[i] = 0;
         home_complete[i] = 1;
     }
     for (i = 0; i < pl->count && i < AC_MAX_PROTS; i++) {
@@ -8013,8 +8109,16 @@ static void ac_periodic_implicit_pass(const struct ac_prot_list *pl)
         int lookup_failed = 0;
         unsigned int h;
 
-        if (ac_resolve_pid_home_start(pl->items[i].pid, home, sizeof(home),
-                                      &start, &lookup_failed) != 0) {
+        uid_t uid = (uid_t)-1;
+        int rc_home = ac_resolve_pid_home_start_uid(
+            pl->items[i].pid, home, sizeof(home), &start, &lookup_failed,
+            &uid);
+
+        if (uid != (uid_t)-1) {
+            pid_uid[i] = uid;
+            pid_uid_known[i] = 1;
+        }
+        if (rc_home != 0) {
             int e = errno;
 
             /* Remember the captured instance start-time even on these
@@ -8299,21 +8403,34 @@ static void ac_periodic_implicit_pass(const struct ac_prot_list *pl)
         {
             unsigned long long cur_start = 0;
 
+            uid_t cur_uid = (uid_t)-1;
+
             if (pid_start[i] == 0 ||
                 ac_proc_start_time(pl->items[i].pid, &cur_start) != 0 ||
                 cur_start != pid_start[i])
                 continue;   /* replaced since its home was resolved */
+            /* Same instance, but a launcher can change its real uid in
+             * place: results found under the old account's home must
+             * not be applied to the new account. */
+            if (pid_uid_known[i] &&
+                (ac_proc_real_uid(pl->items[i].pid, &cur_uid) != 0 ||
+                 cur_uid != pid_uid[i]))
+                continue;   /* real uid changed since its home was resolved */
         }
-        if (pid_home[i] == -3)
+        if (pid_home[i] == -3) {
             /* Account lookup failed: system directories were observed,
              * but the home directories were not, so this pass cannot
              * establish or lower the baseline (it can still warn on
-             * confirmed system-layer growth above an existing one). */
+             * confirmed system-layer growth above an existing one).
+             * Say so, at a bounded rate: otherwise a persistent account
+             * backend failure looks like a quiet, healthy check. */
+            ac_periodic_note_home_lookup_failed(pl->items[i].pid);
             pid_complete = 0;
-        else
+        } else {
             pid_complete = sys_complete &&
                            (pid_home[i] < 0 ||
                             home_complete[pid_home[i]]);
+        }
         if (parsed.count > 0) {
             unsigned int nf = 0, k;
 
@@ -8341,9 +8458,15 @@ static void ac_periodic_implicit_pass(const struct ac_prot_list *pl)
         {
             unsigned long long cur_start = 0;
 
+            uid_t cur_uid = (uid_t)-1;
+
             if (ac_proc_start_time(pl->items[i].pid, &cur_start) != 0 ||
                 cur_start != pid_start[i])
                 continue;   /* replaced while its layers were evaluated */
+            if (pid_uid_known[i] &&
+                (ac_proc_real_uid(pl->items[i].pid, &cur_uid) != 0 ||
+                 cur_uid != pid_uid[i]))
+                continue;   /* real uid changed while evaluated */
         }
         /* An unknown layer kept because its disable state could not be
          * proven still counts as observed (listed), but it must not

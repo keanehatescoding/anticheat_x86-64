@@ -486,7 +486,10 @@ is published for `status`); `AC_PRIVSEP=required` never falls back and
 keeps failed passes inconclusive. One exception to the startup-probe
 wording above: under `AC_PRIVSEP=required`, a failed startup probe does
 not stop periodic passes from trying the worker, and a later successful
-batch exchange restores and publishes `split` mode without a restart.
+pass restores and publishes `split` mode without a restart. A pass counts
+as successful only when at least one batch exchange completed and the
+whole split parse succeeded: a first batch that completes followed by a
+later batch that fails is a failed pass and does not publish `split`.
 This is separate from `AC_PRIVSEP=auto` startup fallback. `status` reads
 the live daemon's published policy record (mode, consecutive failure
 count, fallback flag) rather than probing the worker itself, and accepts

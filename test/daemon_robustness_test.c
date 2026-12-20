@@ -991,6 +991,18 @@ static void test_pid_state_reader(void)
 /* The periodic pass captures each target's start-time with its home
  * resolution; the environment lookup used to judge disable keys must
  * still be bound to that same instance, not a reused PID. */
+static void test_proc_real_uid(void)
+{
+    uid_t uid = (uid_t)-1;
+
+    /* The periodic pass compares this against the uid captured when it
+     * resolved a target's home, so it must report the real uid. */
+    CHECK(ac_proc_real_uid(getpid(), &uid) == 0 && uid == getuid(),
+          "ac_proc_real_uid reports this process's real uid");
+    CHECK(ac_proc_real_uid(0x7ffffff0, &uid) < 0,
+          "ac_proc_real_uid fails for a nonexistent pid");
+}
+
 static void test_pid_starttime_binding(void)
 {
     char *const target_argv[] = { (char *)"sleep", (char *)"30", NULL };
@@ -2513,13 +2525,42 @@ multi_fail_cleanup:
         unsigned int total = 0, unknown = 0;
         int n;
 
-        child = fork();
-        CHECK(child >= 0, "fork environ filter target");
-        if (child == 0) {
-            execve("/bin/sleep", target_argv, target_envp);
-            _exit(127);
+        int pfd[2];
+        int exec_ok = 0;
+
+        /* Wait for execve() first (close-on-exec pipe, as in
+         * test_pid_starttime_binding()): a runner that already exports
+         * DISABLE_DUP_KEY=1 would otherwise satisfy the readiness read
+         * against the pre-exec image's environment. */
+        if (pipe(pfd) < 0 || fcntl(pfd[1], F_SETFD, FD_CLOEXEC) < 0) {
+            CHECK(0, "pipe for environ filter target");
+            child = -1;
+        } else {
+            child = fork();
+            CHECK(child >= 0, "fork environ filter target");
+            if (child == 0) {
+                close(pfd[0]);
+                execve("/bin/sleep", target_argv, target_envp);
+                /* A byte (instead of EOF on exec) reports exec failure. */
+                if (write(pfd[1], "x", 1) < 0) {
+                    /* Nothing else to report; the parent sees the failure. */
+                }
+                _exit(127);
+            }
+            close(pfd[1]);
+            if (child > 0) {
+                char eb;
+                ssize_t rn;
+
+                do {
+                    rn = read(pfd[0], &eb, 1);
+                } while (rn < 0 && errno == EINTR);
+                exec_ok = (rn == 0);
+            }
+            close(pfd[0]);
         }
-        for (tries = 0; child > 0 && tries < 200 && !ready; tries++) {
+        for (tries = 0; child > 0 && exec_ok && tries < 200 && !ready;
+             tries++) {
             struct timespec req = { 0, 5000000L };
             char path[64], buf[4096];
             ssize_t got = -1;
@@ -2827,6 +2868,7 @@ int main(int argc, char **argv)
     test_privsep_mode();
     test_pid_state_reader();
     test_pid_starttime_binding();
+    test_proc_real_uid();
     test_periodic_name_list_bounds();
     test_vklayer_reap_slots();
     test_layer_env_verdict();
