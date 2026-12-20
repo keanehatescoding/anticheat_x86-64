@@ -1152,6 +1152,8 @@ static void test_oneshot_truncated_dir(void)
     int rc = -1;
 
     memset(layers, 0, sizeof(layers));
+    CHECK(ac_privsep_probe() == AC_PRIVSEP_MODE_SPLIT,
+          "one-shot worker byte-cap fixture runs in split mode");
     CHECK(made, "one-shot worker byte-cap fixture dir created");
     if (made) {
         snprintf(path, sizeof(path), "%s/big.json", tdir);

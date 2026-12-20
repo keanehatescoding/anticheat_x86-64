@@ -529,8 +529,10 @@ start time): a successor reusing the same numeric pid does not inherit
 its predecessor's threshold. A partial observation (a directory whose
 listing failed or hit the enumeration budget, manifests not selected
 because the pass bound was reached, an unreadable or byte-capped
-manifest, or a disable key that could not be proven) can never establish
-or lower a baseline.
+manifest, or a disable key on an unrecognized layer that could not be
+proven) can never establish or lower a baseline. Disable-state
+uncertainty on an allowlisted layer alone does not change the
+unrecognized-layer count and does not block a baseline update.
 Flood, excess-layer, and unconfirmed-observation warnings do not by
 themselves confirm growth: they can appear without any growth. An
 excess-layer warning alone means the per-pid display limit (64) was
@@ -541,11 +543,13 @@ from the listing, and still establish a baseline. A flood warning
 alone only reports a directory above the flood threshold: it does not by
 itself mean coverage was incomplete or confirm growth, since a pass can
 still read every manifest in it. Coverage is incomplete only when the
-enumeration or pass budget, a failed listing, an unreadable or byte-capped
-manifest, or an unproven disable key actually leaves layers unexamined;
-the partial-scan and unconfirmed-observation warnings describe those
-cases. When a directory exceeds one pass's budget, successive passes
-examine rotating windows rather than a cumulative union: a layer added
+enumeration or pass budget, a failed listing, or an unreadable or
+byte-capped manifest actually leaves layers unexamined, or an unproven
+disable key on an unrecognized layer leaves that layer's contribution to
+the unrecognized count uncertain; the partial-scan and
+unconfirmed-observation warnings describe those cases. When a directory
+exceeds one pass's budget, successive passes examine rotating windows
+rather than a cumulative union: a layer added
 in one window can be masked by baseline layers omitted from the same
 pass even though the incomplete-coverage warning stays visible. A
 complete pass, when the directory fits the pass bounds, restores exact
