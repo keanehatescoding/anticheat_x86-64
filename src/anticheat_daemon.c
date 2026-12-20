@@ -3932,6 +3932,120 @@ static int json_extract_string(const char *json, size_t json_len,
                                   NULL, NULL, NULL);
 }
 
+/* Compare the contents of a JSON string literal (without quotes) to
+ * target after decoding JSON escapes.  Only ASCII target strings are
+ * needed here ("disable_environment"); a non-ASCII code point or an
+ * invalid escape cannot equal one and fails closed.  Bounded by len;
+ * never reads past the terminator. */
+static int json_string_decodes_to(const char *s, size_t len,
+                                  const char *target)
+{
+    size_t ti = 0, tlen = strlen(target);
+    const char *p = s, *end = s + len;
+
+    while (p < end) {
+        unsigned int c;
+
+        if (*p == '\\') {
+            p++;
+            if (p >= end)
+                return 0;
+            switch (*p) {
+            case '"': c = '"'; break;
+            case '\\': c = '\\'; break;
+            case '/': c = '/'; break;
+            case 'b': c = '\b'; break;
+            case 'f': c = '\f'; break;
+            case 'n': c = '\n'; break;
+            case 'r': c = '\r'; break;
+            case 't': c = '\t'; break;
+            case 'u': {
+                unsigned int v = 0;
+                int k;
+
+                if (end - p < 5)
+                    return 0;
+                for (k = 1; k <= 4; k++) {
+                    char h = p[k];
+                    int d;
+
+                    if (h >= '0' && h <= '9')
+                        d = h - '0';
+                    else if (h >= 'a' && h <= 'f')
+                        d = h - 'a' + 10;
+                    else if (h >= 'A' && h <= 'F')
+                        d = h - 'A' + 10;
+                    else
+                        return 0;
+                    v = (v << 4) | (unsigned int)d;
+                }
+                if (v > 0x7f)
+                    return 0;
+                c = v;
+                p += 4;
+                break;
+            }
+            default:
+                return 0;
+            }
+        } else {
+            c = (unsigned char)*p;
+        }
+        if (ti >= tlen || c != (unsigned char)target[ti])
+            return 0;
+        ti++;
+        p++;
+    }
+    return ti == tlen;
+}
+
+/* Find a JSON object member name in json that decodes to name and return
+ * a pointer to its ':' separator.  Strings are scanned with quote/escape
+ * awareness so text inside a string value cannot masquerade as a member
+ * name.  *escaped is set when the matched member name used any JSON
+ * escape, i.e. its literal spelling differs from the loader's decoded
+ * name. */
+static const char *json_find_member_colon(const char *json, size_t json_len,
+                                          const char *name, int *escaped)
+{
+    const char *p = json, *end = json + json_len;
+
+    if (escaped)
+        *escaped = 0;
+    while (p < end) {
+        const char *start, *q, *r;
+        int had_escape = 0;
+
+        if (*p != '"') {
+            p++;
+            continue;
+        }
+        start = ++p;
+        while (p < end && *p != '"') {
+            if (*p == '\\') {
+                had_escape = 1;
+                if (p + 1 < end)
+                    p++;
+            }
+            p++;
+        }
+        if (p >= end)
+            return NULL;
+        q = p + 1;
+        r = q;
+        while (r < end && isspace((unsigned char)*r))
+            r++;
+        if (r < end && *r == ':' &&
+            json_string_decodes_to(start, (size_t)(p - start), name)) {
+            if (escaped)
+                *escaped = had_escape;
+            return r;
+        }
+        p = q;
+    }
+    return NULL;
+}
+
 /* Same idea as json_extract_string(), but "disable_environment"'s JSON
  * value is an object whose single key is the variable name -- e.g.
  * "disable_environment": { "DISABLE_MANGOHUD": "1" } -- so this needs
@@ -3955,10 +4069,10 @@ static int json_extract_disable_env_ex(const char *json, size_t json_len,
                                        int *saw_closing_quote,
                                        int *overflowed, int *escaped)
 {
-    static const char needle[] = "\"disable_environment\"";
     const char *hit, *end = json + json_len;
     const char *q;
     size_t oi;
+    int member_escaped = 0;
 
     if (saw_closing_quote)
         *saw_closing_quote = 0;
@@ -3966,15 +4080,21 @@ static int json_extract_disable_env_ex(const char *json, size_t json_len,
         *overflowed = 0;
     if (escaped)
         *escaped = 0;
-    hit = memmem(json, json_len, needle, sizeof(needle) - 1);
+    hit = json_find_member_colon(json, json_len, "disable_environment",
+                                 &member_escaped);
     if (!hit)
         return 0;
-    q = hit + sizeof(needle) - 1;
-    while (q < end && isspace((unsigned char)*q))
-        q++;
-    if (q >= end || *q != ':')
-        return 0;
-    q++;
+    if (member_escaped) {
+        /* The member name decodes to disable_environment only because
+         * of escapes and we do not decode it for lookup: treat the key
+         * as declared but unusable/unproven rather than as absent. */
+        if (escaped)
+            *escaped = 1;
+        if (outsz)
+            out[0] = '\0';
+        return 1;
+    }
+    q = hit + 1;
     while (q < end && isspace((unsigned char)*q))
         q++;
     if (q >= end || *q != '{')
@@ -6992,6 +7112,7 @@ static int check_implicit_layers(int pid)
  * the signal. */
 struct ac_implicit_layer_baseline {
     int pid;
+    unsigned long long start_time;   /* process instance identity */
     unsigned int count;
     int in_use;
 };
@@ -7031,6 +7152,36 @@ static void ac_periodic_note_home_lookup_failed(int pid)
     g_lookup_warn_suppressed = 0;
 }
 static struct ac_implicit_layer_baseline g_implicit_layer_baseline[AC_MAX_PROTS];
+
+/* Find this process instance's baseline slot and report an unused slot
+ * for a new baseline.  A slot left by a predecessor that used the same
+ * numeric PID has a different start time: release it instead of
+ * inheriting its threshold, or a partially observed successor could be
+ * judged against the old process's higher count and miss growth. */
+static unsigned int
+ac_implicit_layer_baseline_lookup(int pid, unsigned long long start_time,
+                                  unsigned int *free_slot_out)
+{
+    unsigned int j, slot = AC_MAX_PROTS, free_slot = AC_MAX_PROTS;
+
+    for (j = 0; j < AC_MAX_PROTS; j++) {
+        if (g_implicit_layer_baseline[j].in_use &&
+            g_implicit_layer_baseline[j].pid == pid) {
+            if (g_implicit_layer_baseline[j].start_time == start_time) {
+                if (slot == AC_MAX_PROTS)
+                    slot = j;
+            } else {
+                g_implicit_layer_baseline[j].in_use = 0;
+            }
+        }
+        if (free_slot == AC_MAX_PROTS &&
+            !g_implicit_layer_baseline[j].in_use)
+            free_slot = j;
+    }
+    if (free_slot_out)
+        *free_slot_out = free_slot;
+    return slot;
+}
 
 /* One per-pid unknown-layer baseline decision.  A capped, rotating pass
  * examines a different sample of manifests each time, so a lower count
@@ -8523,15 +8674,8 @@ static void ac_periodic_implicit_pass(const struct ac_prot_list *pl)
                    pl->items[i].pid, pl->items[i].comm, excess,
                    AC_MAX_IMPLICIT_LAYERS);
         }
-        for (j = 0; j < AC_MAX_PROTS; j++) {
-            if (g_implicit_layer_baseline[j].in_use &&
-                g_implicit_layer_baseline[j].pid == pl->items[i].pid) {
-                slot = j;
-                break;
-            }
-            if (free_slot == AC_MAX_PROTS && !g_implicit_layer_baseline[j].in_use)
-                free_slot = j;
-        }
+        slot = ac_implicit_layer_baseline_lookup(
+            pl->items[i].pid, pid_start[i], &free_slot);
         {
             struct ac_layer_baseline_decision d =
                 ac_implicit_layer_baseline_decide(
@@ -8542,6 +8686,8 @@ static void ac_periodic_implicit_pass(const struct ac_prot_list *pl)
 
             if (d.establish && free_slot != AC_MAX_PROTS) {
                 g_implicit_layer_baseline[free_slot].pid = pl->items[i].pid;
+                g_implicit_layer_baseline[free_slot].start_time =
+                    pid_start[i];
                 g_implicit_layer_baseline[free_slot].count = d.count;
                 g_implicit_layer_baseline[free_slot].in_use = 1;
                 continue;

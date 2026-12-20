@@ -524,10 +524,13 @@ it reuses `anon_baseline_check()`'s exact design: whatever unrecognized
 layers are already active the first time a pid is *completely* observed
 become that pid's baseline, silently, and only a *later increase* — a new
 unrecognized layer appearing mid-session — is the signal worth a
-`LOG_WARNING`. A partial observation (a directory whose listing failed
-or hit the enumeration budget, manifests not selected because the pass
-bound was reached, an unreadable or byte-capped manifest, or a disable
-key that could not be proven) can never establish or lower a baseline.
+`LOG_WARNING`. A baseline belongs to that process instance (pid plus
+start time): a successor reusing the same numeric pid does not inherit
+its predecessor's threshold. A partial observation (a directory whose
+listing failed or hit the enumeration budget, manifests not selected
+because the pass bound was reached, an unreadable or byte-capped
+manifest, or a disable key that could not be proven) can never establish
+or lower a baseline.
 Flood, excess-layer, and unconfirmed-observation warnings do not by
 themselves confirm growth: they can appear without any growth. An
 excess-layer warning alone means the per-pid display limit (64) was

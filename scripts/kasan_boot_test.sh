@@ -321,15 +321,27 @@ fi
 # below would mean anything.  (No literal dollar-bang in comments
 # here: this payload heredoc is unquoted, so the host shell would
 # expand it at generation time.)
+#
+# Mask every scanned manifest directory (the system ones plus the
+# root home's per-user dirs, since the daemon and sleep run as root)
+# with a throwaway tmpfs, rather than only /usr/local/share: a
+# pre-existing guest manifest with a long name could otherwise fill the
+# bounded warning name list and hide the fixture name even though the
+# worker parsed it correctly.  Nonexistent directories are skipped
+# because the scanner skips them.
 periodic_fixture_ok=1
-periodic_mount_ok=0
+periodic_mounts=
 periodic_log=/var/tmp/ac-periodic.log
-if mount -t tmpfs tmpfs /usr/local/share 2>/dev/null; then
-    periodic_mount_ok=1
-else
-    periodic_fixture_ok=0
-fi
-if [ "\$periodic_mount_ok" -eq 1 ] && ! mkdir -p /usr/local/share/vulkan/implicit_layer.d 2>/dev/null; then
+for d in /etc/vulkan/implicit_layer.d /usr/local/etc/vulkan/implicit_layer.d /usr/share/vulkan/implicit_layer.d /usr/local/share /root/.config/vulkan/implicit_layer.d /root/.local/share/vulkan/implicit_layer.d; do
+    if [ -d "\$d" ]; then
+        if mount -t tmpfs tmpfs "\$d" 2>/dev/null; then
+            periodic_mounts="\$periodic_mounts \$d"
+        else
+            periodic_fixture_ok=0
+        fi
+    fi
+done
+if [ "\$periodic_fixture_ok" -eq 1 ] && ! mkdir -p /usr/local/share/vulkan/implicit_layer.d 2>/dev/null; then
     periodic_fixture_ok=0
 fi
 : > "\$periodic_log" 2>/dev/null || periodic_fixture_ok=0
@@ -415,9 +427,9 @@ if [ "\$periodic_fixture_ok" -eq 1 ]; then
     wait \$periodic_pid 2>/dev/null
     periodic_rc=\$?
 fi
-if [ "\$periodic_mount_ok" -eq 1 ]; then
-    umount /usr/local/share 2>/dev/null
-fi
+for d in \$periodic_mounts; do
+    umount "\$d" 2>/dev/null
+done
 cat "\$periodic_log"
 if [ "\$periodic_fixture_ok" -ne 1 ]; then
     echo "AC_KASAN_BOOT: privsep periodic fixture setup FAIL"

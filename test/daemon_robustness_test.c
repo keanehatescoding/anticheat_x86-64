@@ -568,6 +568,54 @@ static void test_vklayer_worker(void)
               "(monolithic)");
     }
     {
+        /* Escaped member name for disable_environment itself: the
+         * loader decodes \u005f to '_' and honors the disable key,
+         * so missing the member must not look like "no key" and turn
+         * this into confirmed growth.  Both paths mark it unproven. */
+        static const char esc_member_json[] =
+            "{\"name\":\"VK_LAYER_esc_member\","
+            "\"library_path\":\"/tmp/x.so\","
+            "\"disable\\u005fenvironment\":{\"DISABLE_X\":\"1\"}}";
+        struct ac_implicit_layer mlayer;
+
+        ac_vklayer_worker_handle(esc_member_json,
+                                 sizeof(esc_member_json) - 1, 0, &out);
+        CHECK(out.status == 1 && out.disable_environment == 1 &&
+              !out.disable_env_len &&
+              (out.reserved & AC_VKLAYER_FLAG_DISABLE_ENV_UNTRUSTED) &&
+              ac_vklayer_output_valid(&out, 0),
+              "escaped disable_environment member flagged untrusted "
+              "(worker)");
+        CHECK(ac_layer_from_manifest_monolithic(
+                  esc_member_json, sizeof(esc_member_json) - 1,
+                  &mlayer) == 1 &&
+              mlayer.disable_env[0] == '\0' &&
+              (mlayer.flags & AC_LAYER_DISABLE_UNPROVEN),
+              "escaped disable_environment member marked unproven "
+              "(monolithic)");
+    }
+    {
+        /* The same escaped text inside a string value is not a member
+         * name and must not mark an otherwise keyless layer unproven. */
+        static const char not_member_json[] =
+            "{\"name\":\"VK_LAYER_plain\",\"library_path\":\"/tmp/x.so\","
+            "\"note\":\"\\\"disable\\u005fenvironment\\\":{}\"}";
+        struct ac_implicit_layer mlayer;
+
+        ac_vklayer_worker_handle(not_member_json,
+                                 sizeof(not_member_json) - 1, 0, &out);
+        CHECK(out.status == 1 && !out.disable_environment && !out.reserved &&
+              ac_vklayer_output_valid(&out, 0),
+              "escaped member text inside a string value stays ignored "
+              "(worker)");
+        CHECK(ac_layer_from_manifest_monolithic(
+                  not_member_json, sizeof(not_member_json) - 1,
+                  &mlayer) == 1 &&
+              !(mlayer.flags & AC_LAYER_DISABLE_UNPROVEN),
+              "escaped member text inside a string value stays ignored "
+              "(monolithic)");
+    }
+    {
         /* Escaped layer name: the extractor copies "\f" as "f" without
          * decoding it, so the visible name matches the allowlist while
          * the loader sees a different name.  Keep listing it, but mark
@@ -2508,6 +2556,30 @@ multi_fail_cleanup:
         d = ac_implicit_layer_baseline_decide(1, 0, 2, 1, 0);
         CHECK(d.warn && d.count == 1,
               "confirmed active layer proves growth amid a partial observation");
+    }
+
+    {
+        /* Baseline slots belong to a process instance, not just a
+         * numeric PID: a successor reusing the PID with a new start
+         * time must not inherit its predecessor's higher threshold. */
+        unsigned int free_slot = AC_MAX_PROTS, slot;
+
+        memset(g_implicit_layer_baseline, 0,
+               sizeof(g_implicit_layer_baseline));
+        g_implicit_layer_baseline[0].pid = 12345;
+        g_implicit_layer_baseline[0].start_time = 100;
+        g_implicit_layer_baseline[0].count = 5;
+        g_implicit_layer_baseline[0].in_use = 1;
+        slot = ac_implicit_layer_baseline_lookup(12345, 100, &free_slot);
+        CHECK(slot == 0 && free_slot == 1 &&
+              g_implicit_layer_baseline[0].in_use,
+              "baseline slot matches pid plus start time");
+        slot = ac_implicit_layer_baseline_lookup(12345, 200, &free_slot);
+        CHECK(slot == AC_MAX_PROTS && free_slot == 0 &&
+              !g_implicit_layer_baseline[0].in_use,
+              "reused pid with new start time does not inherit baseline");
+        memset(g_implicit_layer_baseline, 0,
+               sizeof(g_implicit_layer_baseline));
     }
 
     {
