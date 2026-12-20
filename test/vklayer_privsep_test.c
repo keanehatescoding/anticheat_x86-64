@@ -1131,6 +1131,59 @@ static void test_round_trips(void)
     }
 }
 
+/* One-shot directory scan through the real worker: a manifest cut at the
+ * byte cap must propagate AC_LAYER_OBSERVATION_PARTIAL into the retained
+ * layer (same rule as the monolithic path and periodic parser). */
+static void test_oneshot_truncated_dir(void)
+{
+    char tdir[] = "/tmp/ac_oneshot_worker_cap_XXXXXX";
+    char path[400];
+    static const char head[] =
+        "{\"name\":\"VK_LAYER_WORKER_CAP\",\"library_path\":\"/tmp/x.so\","
+        "\"padding\":\"";
+    static const char tail[] =
+        "\",\"disable_environment\":{\"HIDE_PAST_CAP\":\"1\"}}";
+    static char pad[4096];
+    struct ac_implicit_layer layers[AC_MAX_IMPLICIT_LAYERS];
+    unsigned int count = 0;
+    size_t left = AC_MANIFEST_MAX_BYTES + 16;
+    FILE *fp = NULL;
+    int made = mkdtemp(tdir) != NULL;
+    int rc = -1;
+
+    memset(layers, 0, sizeof(layers));
+    CHECK(made, "one-shot worker byte-cap fixture dir created");
+    if (made) {
+        snprintf(path, sizeof(path), "%s/big.json", tdir);
+        fp = fopen(path, "w");
+        CHECK(fp != NULL, "one-shot worker byte-cap fixture writable");
+        if (fp) {
+            if (fwrite(head, 1, sizeof(head) - 1, fp) !=
+                sizeof(head) - 1)
+                left = 0;
+            else
+                left -= sizeof(head) - 1;
+            memset(pad, ' ', sizeof(pad));
+            while (left > 0) {
+                size_t want = left < sizeof(pad) ? left : sizeof(pad);
+
+                if (fwrite(pad, 1, want, fp) != want)
+                    break;
+                left -= want;
+            }
+            (void)fwrite(tail, 1, sizeof(tail) - 1, fp);
+            fclose(fp);
+            rc = ac_scan_implicit_layer_dir(tdir, layers, &count, 1);
+            CHECK(rc == 0 && count == 1 &&
+                  strcmp(layers[0].name, "VK_LAYER_WORKER_CAP") == 0 &&
+                  (layers[0].flags & AC_LAYER_OBSERVATION_PARTIAL),
+                  "one-shot worker byte-capped layer is kept partial");
+            unlink(path);
+        }
+        rmdir(tdir);
+    }
+}
+
 /* --- sanitized/truncated/cut disable key must never feed the lookup ---
  *
  * No fixture files anywhere: each case builds its found[] entry
@@ -1790,6 +1843,7 @@ int main(int argc, char **argv)
     test_worker_entry_refusal();
     test_hung_worker();
     test_round_trips();
+    test_oneshot_truncated_dir();
     test_batch_periodic();
     test_disable_env_lookup();
     test_leaked_fd_round_trip();

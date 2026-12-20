@@ -568,6 +568,31 @@ static void test_vklayer_worker(void)
               "(monolithic)");
     }
     {
+        /* Escaped layer name: the extractor copies "\f" as "f" without
+         * decoding it, so the visible name matches the allowlist while
+         * the loader sees a different name.  Keep listing it, but mark
+         * it untrusted on both paths. */
+        static const char esc_name_json[] =
+            "{\"name\":\"VK_LAYER_VALVE_steam_\\fossilize\","
+            "\"library_path\":\"/tmp/x.so\"}";
+        struct ac_implicit_layer enlayer;
+
+        ac_vklayer_worker_handle(esc_name_json, sizeof(esc_name_json) - 1,
+                                 0, &out);
+        CHECK(out.status == 1 &&
+              strcmp(out.name, "VK_LAYER_VALVE_steam_fossilize") == 0 &&
+              (out.reserved & AC_VKLAYER_FLAG_NAME_UNTRUSTED) &&
+              ac_vklayer_output_valid(&out, 0),
+              "escaped layer name flagged untrusted, still listed (worker)");
+        CHECK(ac_layer_from_manifest_monolithic(
+                  esc_name_json, sizeof(esc_name_json) - 1, &enlayer) == 1 &&
+              strcmp(enlayer.name,
+                     "VK_LAYER_VALVE_steam_fossilize") == 0 &&
+              (enlayer.flags & AC_LAYER_NAME_UNTRUSTED) &&
+              !ac_layer_counts_known(&enlayer),
+              "escaped layer name never counts as known (monolithic)");
+    }
+    {
         /* An overflowing disable key whose first byte is a raw NUL
          * leaves the visible key empty; the monolithic path must still
          * treat it as unproven, as the worker does. */
@@ -2831,6 +2856,60 @@ multi_fail_cleanup:
     }
 }
 
+/* A manifest cut at the 64 KiB byte cap but complete enough to yield a
+ * layer must carry AC_LAYER_OBSERVATION_PARTIAL from the one-shot scan,
+ * so `scan --check-implicit-layers` labels its active state unconfirmed
+ * instead of presenting a prefix as a confirmed active layer. */
+static void test_oneshot_truncated_scan(void)
+{
+    char tdir[] = "/tmp/ac_oneshot_cap_XXXXXX";
+    char path[320];
+    static const char head[] =
+        "{\"name\":\"VK_LAYER_CAP_ONE\",\"library_path\":\"/tmp/x.so\","
+        "\"padding\":\"";
+    static const char tail[] =
+        "\",\"disable_environment\":{\"HIDE_PAST_CAP\":\"1\"}}";
+    static char pad[4096];
+    struct ac_implicit_layer layers[AC_MAX_IMPLICIT_LAYERS];
+    unsigned int count = 0;
+    size_t left = AC_MANIFEST_MAX_BYTES + 16;
+    FILE *fp = NULL;
+    int made = mkdtemp(tdir) != NULL;
+    int rc = -1;
+
+    memset(layers, 0, sizeof(layers));
+    CHECK(made, "one-shot byte-cap fixture dir created");
+    if (made) {
+        snprintf(path, sizeof(path), "%s/big.json", tdir);
+        fp = fopen(path, "w");
+        CHECK(fp != NULL, "one-shot byte-cap fixture writable");
+        if (fp) {
+            if (fwrite(head, 1, sizeof(head) - 1, fp) !=
+                sizeof(head) - 1)
+                left = 0;
+            else
+                left -= sizeof(head) - 1;
+            memset(pad, ' ', sizeof(pad));
+            while (left > 0) {
+                size_t want = left < sizeof(pad) ? left : sizeof(pad);
+
+                if (fwrite(pad, 1, want, fp) != want)
+                    break;
+                left -= want;
+            }
+            (void)fwrite(tail, 1, sizeof(tail) - 1, fp);
+            fclose(fp);
+            rc = ac_scan_implicit_layer_dir(tdir, layers, &count, 0);
+            CHECK(rc == 0 && count == 1 &&
+                  strcmp(layers[0].name, "VK_LAYER_CAP_ONE") == 0 &&
+                  (layers[0].flags & AC_LAYER_OBSERVATION_PARTIAL),
+                  "one-shot byte-capped layer is kept partial");
+            unlink(path);
+        }
+        rmdir(tdir);
+    }
+}
+
 /* Runs the #29 robustness checks against the daemon's own helpers (the .c
  * is #included above): event-time formatting, the bounded resolver-child
  * reap, and environ parsing -- repeated names, value truncation, an empty
@@ -2861,6 +2940,7 @@ int main(int argc, char **argv)
 
     test_resolve_pid_home();
     test_vklayer_worker();
+    test_oneshot_truncated_scan();
     test_move_fd_above_2();
     test_close_range_enosys_fallback();
     test_privsep_state_publish_xfsz();

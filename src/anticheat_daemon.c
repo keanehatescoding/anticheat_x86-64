@@ -3856,14 +3856,15 @@ static int ac_layer_counts_known(const struct ac_implicit_layer *layer)
  * into out. Returns 1 if found, 0 if not. Bounded and defensive
  * throughout: the manifest is attacker-influenceable content, never
  * trusted structure. Minimal escape handling -- a backslash-escaped
- * character is copied verbatim, which is close enough for the plain
- * ASCII paths/names these manifests contain in practice; a value using
- * more exotic JSON escapes just won't match cleanly, a safe failure
- * mode (skip, not misread). */
+ * character is copied without decoding it.  When escaped is non-NULL it
+ * is set if any escape was seen, because the copied bytes then need not
+ * be the loader's decoded value (e.g. "\f" copies as "f", while the
+ * loader sees a form feed); callers use that to keep such a name out of
+ * the allowlist rather than misreading it as a known layer. */
 static int json_extract_string_ex(const char *json, size_t json_len,
                                    const char *key, char *out, size_t outsz,
                                    int *saw_closing_quote,
-                                   int *overflowed)
+                                   int *overflowed, int *escaped)
 {
     char needle[64];
     int needle_len;
@@ -3873,6 +3874,8 @@ static int json_extract_string_ex(const char *json, size_t json_len,
         *saw_closing_quote = 0;
     if (overflowed)
         *overflowed = 0;
+    if (escaped)
+        *escaped = 0;
     needle_len = snprintf(needle, sizeof(needle), "\"%s\"", key);
     if (needle_len <= 0 || (size_t)needle_len >= sizeof(needle))
         return 0;
@@ -3901,8 +3904,12 @@ static int json_extract_string_ex(const char *json, size_t json_len,
         q++;
         oi = 0;
         while (q < end && *q != '"') {
-            if (*q == '\\' && q + 1 < end)
-                q++;
+            if (*q == '\\') {
+                if (escaped)
+                    *escaped = 1;
+                if (q + 1 < end)
+                    q++;
+            }
             if (oi + 1 < outsz)
                 out[oi++] = *q;
             else if (overflowed)
@@ -3922,7 +3929,7 @@ static int json_extract_string(const char *json, size_t json_len,
                                 const char *key, char *out, size_t outsz)
 {
     return json_extract_string_ex(json, json_len, key, out, outsz,
-                                  NULL, NULL);
+                                  NULL, NULL, NULL);
 }
 
 /* Same idea as json_extract_string(), but "disable_environment"'s JSON
@@ -4026,12 +4033,13 @@ static int ac_layer_from_manifest_monolithic(const char *json,
                                              struct ac_implicit_layer *layer)
 {
     int saw_closing_quote = 0, name_closed = 0;
-    int name_overflow = 0, disable_overflow = 0, disable_escaped = 0;
+    int name_overflow = 0, name_escaped = 0;
+    int disable_overflow = 0, disable_escaped = 0;
 
     memset(layer, 0, sizeof(*layer));
     if (!json_extract_string_ex(json, json_len, "name", layer->name,
                                 sizeof(layer->name), &name_closed,
-                                &name_overflow) ||
+                                &name_overflow, &name_escaped) ||
         !json_extract_string(json, json_len, "library_path",
                              layer->library_path,
                              sizeof(layer->library_path)))
@@ -4076,17 +4084,18 @@ static int ac_layer_from_manifest_monolithic(const char *json,
     {
         /* Name trust on this path: an overflowing name may have been
          * truncated, an invalid UTF-8 sequence means the raw bytes
-         * are not the name a strict reader sees, and an unterminated
-         * value (input cut inside the name) is only a prefix that a
-         * full read may extend.  Any of these and the name is
-         * display-only: it must not match the allowlist
-         * (ac_layer_counts_known).  A complete name stays trusted
-         * even if the manifest is cut later in the file, including a
-         * name that exactly fills the field with its closing quote
-         * seen and no bytes discarded. */
+         * are not the name a strict reader sees, an escaped value was
+         * copied without decoding (so it need not be the loader's
+         * name), and an unterminated value (input cut inside the name)
+         * is only a prefix that a full read may extend.  Any of these
+         * and the name is display-only: it must not match the allowlist
+         * (ac_layer_counts_known).  A complete unescaped name stays
+         * trusted even if the manifest is cut later in the file,
+         * including a name that exactly fills the field with its
+         * closing quote seen and no bytes discarded. */
         size_t nl = strlen(layer->name);
         size_t k = 0;
-        int bad = name_overflow;
+        int bad = name_overflow || name_escaped;
 
         while (!bad && k < nl) {
             size_t n = ac_vklayer_utf8_seq_len(
@@ -5104,11 +5113,11 @@ static void ac_vklayer_worker_handle(const char *json, size_t json_len,
     out->errno_ = 0;
     out->status = 0;
 
-    int name_closed = 0, name_overflow = 0;
+    int name_closed = 0, name_overflow = 0, name_escaped = 0;
 
     if (json_extract_string_ex(json, json_len, "name", out->name,
                                 sizeof(out->name), &name_closed,
-                                &name_overflow) &&
+                                &name_overflow, &name_escaped) &&
         json_extract_string(json, json_len, "library_path", out->library_path,
                              sizeof(out->library_path))) {
         {
@@ -5159,15 +5168,17 @@ static void ac_vklayer_worker_handle(const char *json, size_t json_len,
                 out->reserved |= AC_VKLAYER_FLAG_DISABLE_ENV_UNTRUSTED;
             /* The name feeds the parent's allowlist comparison, so it
              * is lookup identity too: substituted, overflowing (bytes
-             * discarded at the field cap), or unterminated (input cut
-             * inside the name, leaving only a prefix) names are
-             * flagged so the parent never counts them as known
-             * layers.  A complete name stays trusted even if the
-             * manifest is cut after it, including a name that exactly
-             * fills the field with its closing quote seen and no
-             * bytes discarded. */
+             * discarded at the field cap), escaped without decoding
+             * (the copied bytes need not equal the loader's name), or
+             * unterminated (input cut inside the name, leaving only a
+             * prefix) names are flagged so the parent never counts
+             * them as known layers.  A complete unescaped name stays
+             * trusted even if the manifest is cut after it, including
+             * a name that exactly fills the field with its closing
+             * quote seen and no bytes discarded. */
             if (out->name_len &&
-                (name_changed || name_overflow || !name_closed))
+                (name_changed || name_overflow || name_escaped ||
+                 !name_closed))
                 out->reserved |= AC_VKLAYER_FLAG_NAME_UNTRUSTED;
         }
         out->status = 1;
@@ -6576,10 +6587,15 @@ static int ac_scan_implicit_layer_dir(const char *dir,
                 free(buf);
                 break;
             }
-            if (rc > 0)
+            if (rc > 0) {
+                if (truncated)
+                    layer->flags |= AC_LAYER_OBSERVATION_PARTIAL;
                 (*count)++;
+            }
         } else if (ac_layer_from_manifest_monolithic(buf, (size_t)n,
                                                      layer)) {
+            if (truncated)
+                layer->flags |= AC_LAYER_OBSERVATION_PARTIAL;
             (*count)++;
         }
         free(buf);

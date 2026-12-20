@@ -541,7 +541,13 @@ still read every manifest in it. Coverage is incomplete only when the
 enumeration or pass budget, a failed listing, an unreadable or byte-capped
 manifest, or an unproven disable key actually leaves layers unexamined;
 the partial-scan and unconfirmed-observation warnings describe those
-cases. `test.sh` proves this baseline-then-growth behavior
+cases. When a directory exceeds one pass's budget, successive passes
+examine rotating windows rather than a cumulative union: a layer added
+in one window can be masked by baseline layers omitted from the same
+pass even though the incomplete-coverage warning stays visible. A
+complete pass, when the directory fits the pass bounds, restores exact
+count comparison against the baseline. `test.sh` proves this
+baseline-then-growth behavior
 directly: protects a victim with no manifest present yet, confirms the
 periodic check logs nothing on its first pass, drops the manifest in
 while the daemon is still running, and confirms the very next cycle logs
