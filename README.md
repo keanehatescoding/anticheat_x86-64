@@ -553,7 +553,12 @@ rather than a cumulative union: a layer added
 in one window can be masked by baseline layers omitted from the same
 pass even though the incomplete-coverage warning stays visible. A
 complete pass, when the directory fits the pass bounds, restores exact
-count comparison against the baseline. `test.sh` proves this
+count comparison against the baseline. Directory entries that resolve
+to the same physical manifest (for example a home
+`implicit_layer.d` symlinked to a system directory) are selected and
+parsed once per pass, while every directory association is preserved:
+a manifest reachable from a home still applies to that home, and a
+system copy still applies to every target. `test.sh` proves this
 baseline-then-growth behavior
 directly: protects a victim with no manifest present yet, confirms the
 periodic check logs nothing on its first pass, drops the manifest in

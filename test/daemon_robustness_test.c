@@ -1565,6 +1565,137 @@ static void test_privsep_policy(void)
             unlink(fifo_path);
             g_privsep_state_path = state_path;
         }
+        {
+            /* Published state/lock descriptors must stay above fd 2 when
+             * the daemon starts with stdio closed: a stderr warning must
+             * not append to the locked record and make status fall back
+             * to its local probe. */
+            char cpath[320], clpath[340];
+            pid_t cpid;
+            int pfd[2], result = -1, status;
+            ssize_t got = 0;
+
+            snprintf(cpath, sizeof(cpath), "%s/closed_stdio.state",
+                     state_dir);
+            snprintf(clpath, sizeof(clpath), "%s.lock", cpath);
+            CHECK(pipe(pfd) == 0, "state fd-floor test pipe");
+            fflush(NULL);
+            cpid = fork();
+            if (cpid == 0) {
+                int ok = 0;
+                char cmode[64];
+                int cconsec = -1, cfallback = -1;
+                pid_t cpid_seen = -1;
+
+                close(pfd[0]);
+                g_privsep_state_path = cpath;
+                g_privsep_state_lock_fd = -1;
+                g_privsep_state_cur_fd = -1;
+                close(STDIN_FILENO);
+                close(STDOUT_FILENO);
+                close(STDERR_FILENO);
+                if (ac_privsep_state_publish("split", 1, 0, getpid()) == 0 &&
+                    g_privsep_state_cur_fd >= 3 &&
+                    g_privsep_state_lock_fd >= 3 &&
+                    ac_privsep_state_read(cmode, sizeof(cmode), &cconsec,
+                                          &cfallback, &cpid_seen) == 0 &&
+                    strcmp(cmode, "split") == 0)
+                    ok = 1;
+                {
+                    ssize_t wr = write(pfd[1], &ok, sizeof(ok));
+
+                    (void)wr;
+                }
+                _exit(0);
+            }
+            if (cpid > 0) {
+                close(pfd[1]);
+                got = read(pfd[0], &result, sizeof(result));
+                while (waitpid(cpid, &status, 0) < 0 && errno == EINTR)
+                    ;
+                close(pfd[0]);
+            } else {
+                close(pfd[0]);
+                close(pfd[1]);
+            }
+            CHECK(cpid > 0 && got == (ssize_t)sizeof(result) &&
+                  result == 1 &&
+                  WIFEXITED(status) && WEXITSTATUS(status) == 0,
+                  "closed-stdio publish keeps lock and record descriptors "
+                  "above fd 2");
+            unlink(cpath);
+            unlink(clpath);
+        }
+        {
+            /* With fd 2 closed after the lock descriptor already exists,
+             * the record temporary used to take fd 2 and a stderr warning
+             * appended text to the published inode. */
+            char cpath[320], clpath[340];
+            pid_t cpid;
+            int pfd[2], result = -1, status;
+            ssize_t got = 0;
+
+            snprintf(cpath, sizeof(cpath), "%s/stderr_closed.state",
+                     state_dir);
+            snprintf(clpath, sizeof(clpath), "%s.lock", cpath);
+            CHECK(pipe(pfd) == 0, "state stderr-closed test pipe");
+            fflush(NULL);
+            cpid = fork();
+            if (cpid == 0) {
+                int ok = 0;
+                char cmode[64];
+                int cconsec = -1, cfallback = -1;
+                pid_t cpid_seen = -1;
+
+                close(pfd[0]);
+                g_privsep_state_path = cpath;
+                g_privsep_state_lock_fd = -1;
+                g_privsep_state_cur_fd = -1;
+                if (ac_privsep_state_lock() == 0) {
+                    int pub;
+
+                    close(STDERR_FILENO);
+                    pub = ac_privsep_state_publish("split", 1, 0, getpid());
+                    if (pub == 0 &&
+                        g_privsep_state_cur_fd >= 3 &&
+                        g_privsep_state_lock_fd >= 3) {
+                        {
+                            ssize_t wr = write(STDERR_FILENO,
+                                               "WARNING appended\n", 17);
+
+                            (void)wr;
+                        }
+                        if (ac_privsep_state_read(cmode, sizeof(cmode),
+                                                  &cconsec, &cfallback,
+                                                  &cpid_seen) == 0 &&
+                            strcmp(cmode, "split") == 0)
+                            ok = 1;
+                    }
+                }
+                {
+                    ssize_t wr = write(pfd[1], &ok, sizeof(ok));
+
+                    (void)wr;
+                }
+                _exit(0);
+            }
+            if (cpid > 0) {
+                close(pfd[1]);
+                got = read(pfd[0], &result, sizeof(result));
+                while (waitpid(cpid, &status, 0) < 0 && errno == EINTR)
+                    ;
+                close(pfd[0]);
+            } else {
+                close(pfd[0]);
+                close(pfd[1]);
+            }
+            CHECK(cpid > 0 && got == (ssize_t)sizeof(result) &&
+                  result == 1 &&
+                  WIFEXITED(status) && WEXITSTATUS(status) == 0,
+                  "record does not take stderr fd 2 and stays readable");
+            unlink(cpath);
+            unlink(clpath);
+        }
         if (g_privsep_state_cur_fd >= 0) {
             close(g_privsep_state_cur_fd);
             g_privsep_state_cur_fd = -1;
@@ -2521,6 +2652,151 @@ multi_fail_cleanup:
         }
         rmdir(flood);
         rmdir(small);
+        rmdir(root);
+    }
+
+    {
+        /* A directory symlink exposes the same physical manifests through
+         * multiple directory specs.  Selection must count distinct
+         * manifests (not duplicate path spellings), parse each once, and
+         * keep every directory association: the system copy still applies
+         * to all targets and each directory's cursor accounting stays
+         * complete. */
+        char root[] = "/tmp/ac_periodic_dup_XXXXXX";
+        char real[300], l0[300], l1[300], p[700];
+        struct ac_periodic_dir_spec specs[3];
+        struct ac_periodic_manifest *m = NULL;
+        struct ac_periodic_dir_info *inf = NULL;
+        struct ac_periodic_parsed parsed;
+        unsigned int n = 0, f, k, prim = 0, alias = 0;
+        int all_complete = 1, all_sys = 1, owners_sys = 1;
+
+        CHECK(mkdtemp(root) != NULL, "duplicate-symlink test root");
+        snprintf(real, sizeof(real), "%s/real", root);
+        snprintf(l0, sizeof(l0), "%s/link0", root);
+        snprintf(l1, sizeof(l1), "%s/link1", root);
+        CHECK(mkdir(real, 0755) == 0 &&
+              symlink(real, l0) == 0 && symlink(real, l1) == 0,
+              "duplicate-symlink fixture directories");
+        for (f = 0; f < 257; f++) {
+            FILE *fp;
+
+            snprintf(p, sizeof(p), "%s/d%03u.json", real, f);
+            fp = fopen(p, "w");
+            if (fp) {
+                fputs("{\"name\":\"VK_LAYER_DUP\","
+                      "\"library_path\":\"/tmp/x.so\"}", fp);
+                fclose(fp);
+            }
+        }
+        specs[0].dir = l0; specs[0].owner_home = 0; specs[0].owned = 0;
+        specs[1].dir = l1; specs[1].owner_home = 1; specs[1].owned = 0;
+        specs[2].dir = real; specs[2].owner_home = -1; specs[2].owned = 0;
+        CHECK(ac_periodic_enumerate_manifests(specs, 3, &m, &n, &inf) == 0,
+              "duplicate-symlink enumeration succeeds");
+        if (n && m && inf) {
+            for (k = 0; k < n; k++) {
+                if (m[k].alias_of) {
+                    alias++;
+                } else {
+                    prim++;
+                    if (!m[k].owner_system)
+                        all_sys = 0;
+                }
+            }
+            for (k = 0; k < 3; k++)
+                if (!ac_periodic_dir_complete(&inf[k]) ||
+                    inf[k].taken != 257 || inf[k].total_json != 257)
+                    all_complete = 0;
+            CHECK(prim == 257 && alias == 514,
+                  "257 shared manifests use 257 budget slots, not 771");
+            CHECK(all_complete,
+                  "every symlinked directory is fully accounted");
+            CHECK(all_sys,
+                  "system directory association reaches every primary");
+            memset(&parsed, 0, sizeof(parsed));
+            CHECK(ac_periodic_parse_manifests(m, n, 0, &parsed, NULL) == 0 &&
+                  parsed.count == 257,
+                  "each shared physical manifest is parsed once");
+            for (k = 0; k < parsed.count; k++)
+                if (parsed.owners[k] != -1)
+                    owners_sys = 0;
+            CHECK(owners_sys,
+                  "shared system manifests retain all-target applicability");
+            ac_periodic_parsed_free(&parsed);
+        }
+        if (m) {
+            for (k = 0; k < n; k++)
+                free(m[k].path);
+            free(m);
+        }
+        free(inf);
+        for (f = 0; f < 257; f++) {
+            snprintf(p, sizeof(p), "%s/d%03u.json", real, f);
+            unlink(p);
+        }
+        unlink(l0);
+        unlink(l1);
+        rmdir(real);
+        rmdir(root);
+    }
+
+    {
+        /* Without a system copy, two home specs sharing an inode keep
+         * both home associations: parsed once but applicable to each
+         * owning home, and a primary read failure propagates to the
+         * alias so both directory cursors retry. */
+        char root[] = "/tmp/ac_periodic_duphome_XXXXXX";
+        char real[300], l0[300], l1[300], p[700];
+        struct ac_periodic_dir_spec specs[2];
+        struct ac_periodic_manifest *m = NULL;
+        struct ac_periodic_dir_info *inf = NULL;
+        struct ac_periodic_parsed parsed;
+        unsigned int n = 0, k;
+
+        CHECK(mkdtemp(root) != NULL, "duplicate-home test root");
+        snprintf(real, sizeof(real), "%s/real", root);
+        snprintf(l0, sizeof(l0), "%s/link0", root);
+        snprintf(l1, sizeof(l1), "%s/link1", root);
+        snprintf(p, sizeof(p), "%s/only.json", real);
+        CHECK(mkdir(real, 0755) == 0 &&
+              symlink(real, l0) == 0 && symlink(real, l1) == 0,
+              "duplicate-home fixture directories");
+        {
+            FILE *fp = fopen(p, "w");
+
+            if (fp) {
+                fputs("{\"name\":\"VK_LAYER_HOME_DUP\","
+                      "\"library_path\":\"/tmp/x.so\"}", fp);
+                fclose(fp);
+            }
+        }
+        specs[0].dir = l0; specs[0].owner_home = 0; specs[0].owned = 0;
+        specs[1].dir = l1; specs[1].owner_home = 1; specs[1].owned = 0;
+        CHECK(ac_periodic_enumerate_manifests(specs, 2, &m, &n, &inf) == 0 &&
+              n == 2 && m && m[0].alias_of == 0 && m[1].alias_of == 1,
+              "home-only duplicate keeps one primary and one alias");
+        if (n == 2 && m) {
+            memset(&parsed, 0, sizeof(parsed));
+            CHECK(ac_periodic_parse_manifests(m, n, 0, &parsed, NULL) == 0 &&
+                  parsed.count == 2 && parsed.owners[0] == 0 &&
+                  parsed.owners[1] == 1,
+                  "home-only shared manifest keeps both home associations");
+            ac_periodic_parsed_free(&parsed);
+            m[0].io_failed = 1;
+            m[0].read_failed = 1;
+            ac_periodic_propagate_alias_marks(m, n);
+            CHECK(m[1].io_failed && m[1].read_failed,
+                  "primary read failure propagates to the alias directory");
+            for (k = 0; k < n; k++)
+                free(m[k].path);
+            free(m);
+        }
+        free(inf);
+        unlink(p);
+        unlink(l0);
+        unlink(l1);
+        rmdir(real);
         rmdir(root);
     }
 

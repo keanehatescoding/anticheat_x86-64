@@ -4601,6 +4601,7 @@ static int ac_privsep_policy_step(struct ac_privsep_policy_state *pol,
  * redirect the daemon's write nor status's read. */
 #define AC_PRIVSEP_STATE_PATH "/run/anticheat-daemon/privsep.state"
 static const char *g_privsep_state_path = AC_PRIVSEP_STATE_PATH;
+static int ac_vklayer_move_fd_above_2(int *fd);
 static int g_privsep_state_lock_fd = -1;
 static char g_privsep_state_lock_path[PATH_MAX];
 /* POSIX write record lock held on the currently published state-record
@@ -4642,6 +4643,16 @@ static int ac_privsep_state_lock(void)
     fd = open(lock_path, O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600);
     if (fd < 0)
         return -1;
+    /* A daemon started with stdio closed must not put the lock or the
+     * published record on fd 0-2: a warning written to stderr would
+     * otherwise land in the record and corrupt it. */
+    if (ac_vklayer_move_fd_above_2(&fd) < 0) {
+        int saved = errno;
+
+        close(fd);
+        errno = saved;
+        return -1;
+    }
     /* Tighten an existing inode without replacing it (replacement would
      * let concurrent publishers lock different files). The state record
      * itself remains 0644/readable. */
@@ -4739,6 +4750,13 @@ static int ac_privsep_state_publish(const char *mode_name,
     }
     if (fd < 0)
         goto publish_failed;
+    if (ac_vklayer_move_fd_above_2(&fd) < 0) {
+        saved = errno;
+        close(fd);
+        unlink(tmp_path);
+        errno = saved;
+        goto publish_failed;
+    }
     if (fchmod(fd, 0600) < 0) {
         saved = errno;
         close(fd);
@@ -7261,7 +7279,26 @@ struct ac_periodic_manifest {
     long next_cookie;   /* directory position after this entry */
     int io_failed;      /* parser: read failed or byte-capped (coverage) */
     int read_failed;    /* parser: read error only (retryable, not a cap) */
+    /* Physical-manifest dedup: a directory symlink can expose the same
+     * inode through several directory specs.  The first selected copy
+     * is parsed once; later copies are aliases that preserve their own
+     * directory applicability (and cursor/retry metadata) without
+     * consuming another selection slot or being parsed again. */
+    unsigned int alias_of;  /* 0 = primary, else primary index + 1 */
+    uint64_t owner_mask;    /* homes this primary applies to */
+    int owner_system;       /* primary also applies to all targets */
 };
+_Static_assert(AC_MAX_PROTS <= 64,
+               "owner_mask must cover every protected-home index");
+
+static void ac_periodic_manifest_add_owner(struct ac_periodic_manifest *m,
+                                           int owner_home)
+{
+    if (owner_home < 0)
+        m->owner_system = 1;
+    else if (owner_home < AC_MAX_PROTS)
+        m->owner_mask |= (uint64_t)1 << (unsigned int)owner_home;
+}
 
 struct ac_periodic_dir_spec {
     const char *dir;
@@ -7632,8 +7669,14 @@ static int ac_periodic_enumerate_manifests(
     struct ac_periodic_seen_index **seen_index;
     struct ac_periodic_dir_cursor **dir_cursors;
     unsigned int *stored_counts, *cursors;
-    struct ac_periodic_manifest *merged;
-    unsigned int i, taken = 0, stored_total = 0, cap;
+    struct ac_periodic_manifest *merged = NULL;
+    struct ac_periodic_identity {
+        unsigned int index;
+        dev_t dev;
+        ino_t ino;
+        int valid;
+    } *selected_ids = NULL;
+    unsigned int i, taken = 0, nprim = 0, stored_total = 0, cap;
     int saved = 0;
 
     *out_manifests = NULL;
@@ -7801,35 +7844,71 @@ static int ac_periodic_enumerate_manifests(
     }
     cap = stored_total < AC_PERIODIC_MAX_MANIFESTS
               ? stored_total : AC_PERIODIC_MAX_MANIFESTS;
-    merged = calloc(cap ? cap : 1, sizeof(*merged));
-    if (!merged) {
+    merged = calloc(stored_total ? stored_total : 1, sizeof(*merged));
+    selected_ids = calloc(cap ? cap : 1, sizeof(*selected_ids));
+    if (!merged || !selected_ids) {
         saved = ENOMEM;
         goto fail;
     }
-    /* Round-robin merge of the candidates, each directory starting at
-     * the head of its freshly scanned list.  After the merge each
-     * directory's saved cursor is moved to just after the last entry
-     * it actually supplied, so entries not selected this pass are
-     * re-read next pass rather than skipped. */
-    while (taken < cap) {
+    /* Round-robin merge of candidates, each directory starting at the
+     * head of its freshly scanned list.  Selection slots count distinct
+     * physical manifests: a repeated inode from another directory spec
+     * becomes an alias carrying that spec's owner/cursor metadata, so
+     * duplicate symlinked directories neither consume the shared pass
+     * budget nor cause the manifest to be parsed twice.  After the
+     * merge each directory's saved cursor is moved to just after the
+     * last entry it actually supplied, so entries not selected this
+     * pass are re-read next pass rather than skipped. */
+    while (nprim < cap) {
         int progressed = 0;
 
-        for (i = 0; i < nspec && taken < cap; i++) {
+        for (i = 0; i < nspec && nprim < cap; i++) {
             unsigned int idx;
+            unsigned int dup = UINT_MAX;
+            struct stat st;
+            int have_id = 0;
+            char *path;
 
             if (cursors[i] >= stored_counts[i])
                 continue;
             idx = cursors[i]++;
-            merged[taken].path = stored[i][idx].path;
+            path = stored[i][idx].path;
+            if (stat(path, &st) == 0 && S_ISREG(st.st_mode)) {
+                unsigned int p;
+
+                have_id = 1;
+                for (p = 0; p < nprim; p++) {
+                    if (selected_ids[p].valid &&
+                        selected_ids[p].dev == st.st_dev &&
+                        selected_ids[p].ino == st.st_ino) {
+                        dup = selected_ids[p].index;
+                        break;
+                    }
+                }
+            }
+            merged[taken].path = path;
             merged[taken].dir_path = specs[i].dir;
             merged[taken].owner_home = specs[i].owner_home;
             merged[taken].dir = i;
             merged[taken].self_cookie = stored[i][idx].self_cookie;
             merged[taken].next_cookie = stored[i][idx].next_cookie;
-            merged[taken].io_failed = 0;
-            merged[taken].read_failed = 0;
+            if (dup != UINT_MAX) {
+                merged[taken].alias_of = dup + 1;
+                ac_periodic_manifest_add_owner(&merged[dup],
+                                               specs[i].owner_home);
+            } else {
+                ac_periodic_manifest_add_owner(&merged[taken],
+                                               specs[i].owner_home);
+                if (have_id) {
+                    selected_ids[nprim].index = taken;
+                    selected_ids[nprim].dev = st.st_dev;
+                    selected_ids[nprim].ino = st.st_ino;
+                    selected_ids[nprim].valid = 1;
+                }
+                nprim++;
+            }
             infos[i].taken++;
-            stored[i][idx].path = NULL; /* taken: freed once by caller */
+            stored[i][idx].path = NULL; /* transferred to merged */
             taken++;
             progressed = 1;
         }
@@ -7866,6 +7945,7 @@ static int ac_periodic_enumerate_manifests(
     free(dir_cursors);
     free(stored_counts);
     free(cursors);
+    free(selected_ids);
     *out_manifests = merged;
     *out_count = taken;
     *out_infos = infos;
@@ -7892,6 +7972,8 @@ fail:
     free(dir_cursors);
     free(stored_counts);
     free(cursors);
+    free(selected_ids);
+    free(merged);
     free(infos);
     errno = saved ? saved : ENOMEM;
     return -1;
@@ -8034,6 +8116,56 @@ static int ac_periodic_parsed_append(struct ac_periodic_parsed *p,
     return 0;
 }
 
+/* Append one parsed primary manifest once per distinct applicable
+ * owner.  A system copy applies once to every target (owner -1); a
+ * home-only primary reaches each associated home without duplicating
+ * the observation for any one target.  Manifests built directly by
+ * tests without enumeration keep using owner_home. */
+static int ac_periodic_parsed_append_owners(
+    struct ac_periodic_parsed *p, unsigned int *cap,
+    const struct ac_implicit_layer *layer,
+    const struct ac_periodic_manifest *m)
+{
+    unsigned int k;
+
+    if (m->owner_system)
+        return ac_periodic_parsed_append(p, cap, layer, -1) < 0 ? -2 : 0;
+    if (m->owner_mask) {
+        for (k = 0; k < AC_MAX_PROTS; k++) {
+            if (!(m->owner_mask & ((uint64_t)1 << k)))
+                continue;
+            if (ac_periodic_parsed_append(p, cap, layer, (int)k) < 0)
+                return -2;
+        }
+        return 0;
+    }
+    return ac_periodic_parsed_append(p, cap, layer, m->owner_home) < 0
+               ? -2 : 0;
+}
+
+/* Propagate a primary manifest's read/coverage marks to every alias
+ * that shares its inode, so each associated directory remains
+ * incomplete and retries from its own cursor position. */
+static void ac_periodic_propagate_alias_marks(
+    struct ac_periodic_manifest *manifests, unsigned int nmanifests)
+{
+    unsigned int i;
+
+    for (i = 0; i < nmanifests; i++) {
+        unsigned int p;
+
+        if (!manifests[i].alias_of)
+            continue;
+        p = manifests[i].alias_of - 1;
+        if (p >= nmanifests)
+            continue;
+        if (manifests[p].io_failed)
+            manifests[i].io_failed = 1;
+        if (manifests[p].read_failed)
+            manifests[i].read_failed = 1;
+    }
+}
+
 /* Parse every enumerated manifest once, in batches of
  * AC_VKLAYER_BATCH_MAX_ITEMS.  Returns 0 on success, -1 on a worker
  * failure (split mode only; errno preserved), -2 on ENOMEM, or -3 when
@@ -8052,19 +8184,15 @@ static int ac_periodic_parse_manifests(
     struct ac_periodic_manifest *manifests, unsigned int nmanifests,
     int use_split, struct ac_periodic_parsed *out, int *exchanged_out)
 {
-    unsigned int cap = 0, base;
+    unsigned int cap = 0, pos = 0;
     unsigned int capped_no_obs = 0, capped_obs = 0;
 
     if (exchanged_out)
         *exchanged_out = 0;
     memset(out, 0, sizeof(*out));
-    for (base = 0; base < nmanifests; base += AC_VKLAYER_BATCH_MAX_ITEMS) {
-        unsigned int batch_n = nmanifests - base;
-
+    while (pos < nmanifests) {
         if (g_stop)
             return -3;
-        if (batch_n > AC_VKLAYER_BATCH_MAX_ITEMS)
-            batch_n = AC_VKLAYER_BATCH_MAX_ITEMS;
         if (use_split) {
             struct ac_vklayer_batch_item items[AC_VKLAYER_BATCH_MAX_ITEMS];
             static struct ac_vklayer_batch_result results[AC_VKLAYER_BATCH_MAX_ITEMS];
@@ -8074,11 +8202,16 @@ static int ac_periodic_parse_manifests(
             int rc;
 
             memset(bufs, 0, sizeof(bufs));
-            for (i = 0; i < batch_n; i++) {
-                char *buf = malloc(AC_MANIFEST_MAX_BYTES + 1);
+            while (nitems < AC_VKLAYER_BATCH_MAX_ITEMS &&
+                   pos < nmanifests) {
+                unsigned int mi = pos++;
+                char *buf;
                 size_t len;
                 int truncated;
 
+                if (manifests[mi].alias_of)
+                    continue;
+                buf = malloc(AC_MANIFEST_MAX_BYTES + 1);
                 if (!buf) {
                     unsigned int k;
 
@@ -8088,12 +8221,12 @@ static int ac_periodic_parse_manifests(
                 }
                 {
                     int rd = ac_periodic_read_manifest(
-                        manifests[base + i].path, buf, &len, &truncated);
+                        manifests[mi].path, buf, &len, &truncated);
 
                     if (rd <= 0) {
                         if (rd < 0) {
-                            manifests[base + i].io_failed = 1;
-                            manifests[base + i].read_failed = 1;
+                            manifests[mi].io_failed = 1;
+                            manifests[mi].read_failed = 1;
                         }
                         free(buf);
                         continue;
@@ -8103,12 +8236,12 @@ static int ac_periodic_parse_manifests(
                  * still be posted, but the manifest as a whole was not
                  * observed, so the directory is not complete. */
                 if (truncated)
-                    manifests[base + i].io_failed = 1;
+                    manifests[mi].io_failed = 1;
                 bufs[nitems] = buf;
                 items[nitems].json = buf;
                 items[nitems].len = (uint32_t)len;
                 items[nitems].truncated = (uint32_t)truncated;
-                item_manifest[nitems] = base + i;
+                item_manifest[nitems] = mi;
                 nitems++;
             }
             if (nitems == 0)
@@ -8151,31 +8284,37 @@ static int ac_periodic_parse_manifests(
                         layer.flags |= AC_LAYER_OBSERVATION_PARTIAL;
                         capped_obs++;
                     }
-                    if (ac_periodic_parsed_append(
+                    if (ac_periodic_parsed_append_owners(
                             out, &cap, &layer,
-                            manifests[item_manifest[i]].owner_home) < 0)
+                            &manifests[item_manifest[i]]) < 0)
                         return -2;
                 } else if (items[i].truncated) {
                     capped_no_obs++;
                 }
             }
         } else {
-            unsigned int i;
+            unsigned int processed = 0;
 
-            for (i = 0; i < batch_n; i++) {
-                char *buf = malloc(AC_MANIFEST_MAX_BYTES + 1);
+            while (processed < AC_VKLAYER_BATCH_MAX_ITEMS &&
+                   pos < nmanifests) {
+                unsigned int mi = pos++;
+                char *buf;
                 struct ac_implicit_layer layer;
                 size_t len;
                 int truncated, rd;
 
+                if (manifests[mi].alias_of)
+                    continue;
+                processed++;
+                buf = malloc(AC_MANIFEST_MAX_BYTES + 1);
                 if (!buf)
                     return -2;
-                rd = ac_periodic_read_manifest(manifests[base + i].path,
+                rd = ac_periodic_read_manifest(manifests[mi].path,
                                                buf, &len, &truncated);
                 if (rd <= 0) {
                     if (rd < 0) {
-                        manifests[base + i].io_failed = 1;
-                        manifests[base + i].read_failed = 1;
+                        manifests[mi].io_failed = 1;
+                        manifests[mi].read_failed = 1;
                     }
                     free(buf);
                     continue;
@@ -8184,15 +8323,14 @@ static int ac_periodic_parse_manifests(
                  * any reliable prefix result, but do not count the
                  * manifest as fully observed. */
                 if (truncated)
-                    manifests[base + i].io_failed = 1;
+                    manifests[mi].io_failed = 1;
                 if (ac_layer_from_manifest_monolithic(buf, len, &layer)) {
                     if (truncated) {
                         layer.flags |= AC_LAYER_OBSERVATION_PARTIAL;
                         capped_obs++;
                     }
-                    if (ac_periodic_parsed_append(
-                            out, &cap, &layer,
-                            manifests[base + i].owner_home) < 0) {
+                    if (ac_periodic_parsed_append_owners(
+                            out, &cap, &layer, &manifests[mi]) < 0) {
                         free(buf);
                         return -2;
                     }
@@ -8209,6 +8347,7 @@ static int ac_periodic_parse_manifests(
                "%u produced no observation); coverage incomplete and a "
                "partial classification cannot prove growth",
                capped_no_obs + capped_obs, capped_obs, capped_no_obs);
+    ac_periodic_propagate_alias_marks(manifests, nmanifests);
     return 0;
 }
 
