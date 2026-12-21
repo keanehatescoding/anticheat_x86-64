@@ -3178,7 +3178,7 @@ multi_fail_cleanup:
         CHECK(symlink("nowhere", link) == 0, "dangling manifest fixture");
         spec.dir = d; spec.owner_home = -1; spec.owned = 0;
         CHECK(ac_periodic_enumerate_manifests(&spec, 1, &m, &n, &inf) == 0 &&
-              n == 1 && inf && inf[0].io_failed,
+              n == 1 && inf && inf[0].io_failed && inf[0].skipped == 1,
               "stat-failed manifest is skipped and marks coverage "
               "incomplete");
         if (m) {
@@ -3219,8 +3219,9 @@ multi_fail_cleanup:
         CHECK(mkfifo(fifo, 0600) == 0, "non-regular manifest fixture");
         spec.dir = d; spec.owner_home = -1; spec.owned = 0;
         CHECK(ac_periodic_enumerate_manifests(&spec, 1, &m, &n, &inf) == 0 &&
-              n == 1 && inf && inf[0].taken == 2 && inf[0].total_json == 2 &&
-              !inf[0].io_failed && ac_periodic_dir_complete(&inf[0]),
+              n == 1 && inf && inf[0].taken == 2 && inf[0].skipped == 1 &&
+              inf[0].total_json == 2 && !inf[0].io_failed &&
+              ac_periodic_dir_complete(&inf[0]),
               "non-regular .json entry is observed but never selected");
         if (m) {
             for (k = 0; k < n; k++)

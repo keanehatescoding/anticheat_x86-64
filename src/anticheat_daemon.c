@@ -7355,7 +7355,11 @@ struct ac_periodic_dir_spec {
 
 struct ac_periodic_dir_info {
     unsigned int total_json;    /* .json entries seen (lower bound if partial_scan) */
-    unsigned int taken;         /* entries merged into this pass */
+    unsigned int taken;         /* entries consumed this pass (merged or
+                                 * observed and intentionally skipped) */
+    unsigned int skipped;       /* subset of taken that was not selected:
+                                 * non-regular, unidentifiable, or the
+                                 * daemon's own state record */
     int flood;
     int io_failed;              /* opendir/readdir failed (not "absent") */
     int partial_scan;           /* budget/instability stopped before a full
@@ -7917,48 +7921,51 @@ static int ac_periodic_enumerate_manifests(
             unsigned int idx;
             unsigned int dup = UINT_MAX;
             struct stat st;
-            int have_id = 0;
+            int have_id = 0, skip = 0;
             char *path;
 
             if (cursors[i] >= stored_counts[i])
                 continue;
             idx = cursors[i];
             path = stored[i][idx].path;
-            if (stat(path, &st) == 0) {
-                if (!S_ISREG(st.st_mode)) {
-                    /* Not a manifest: never admitted as a primary (with
-                     * no identity a later hardlink replacement would be
-                     * parsed twice), but observed for coverage so a
-                     * permanent FIFO or socket cannot keep this
-                     * directory incomplete forever. */
-                    infos[i].taken++;
-                    last_cookies[i] = stored[i][idx].next_cookie;
-                    have_last_cookie[i] = 1;
-                    cursors[i]++;
-                    free(path);
-                    stored[i][idx].path = NULL;
-                    progressed = 1;
-                    continue;
-                }
-                {
-                    unsigned int p;
-
-                    have_id = 1;
-                    for (p = 0; p < nprim; p++) {
-                        if (selected_ids[p].valid &&
-                            selected_ids[p].dev == st.st_dev &&
-                            selected_ids[p].ino == st.st_ino) {
-                            dup = selected_ids[p].index;
-                            break;
-                        }
-                    }
-                }
-            } else {
+            if (stat(path, &st) != 0) {
                 /* Identity could not be established: admitting this as a
                  * primary would let a later spelling of the same inode be
                  * counted again.  Keep coverage incomplete and move past
                  * it instead of pinning this directory's window. */
                 infos[i].io_failed = 1;
+                skip = 1;
+            } else if (!S_ISREG(st.st_mode)) {
+                /* Not a manifest: never admitted as a primary (with no
+                 * identity a later hardlink replacement would be parsed
+                 * twice), but observed so a permanent FIFO or socket
+                 * cannot keep this directory incomplete forever. */
+                skip = 1;
+            } else if (g_privsep_state_cur_fd >= 0 &&
+                       g_privsep_state_id_valid &&
+                       st.st_dev == g_privsep_state_dev &&
+                       st.st_ino == g_privsep_state_ino) {
+                /* The daemon's own policy record: opening it as a
+                 * manifest and closing it would drop the freshness lock. */
+                skip = 1;
+            } else {
+                unsigned int p;
+
+                have_id = 1;
+                for (p = 0; p < nprim; p++) {
+                    if (selected_ids[p].valid &&
+                        selected_ids[p].dev == st.st_dev &&
+                        selected_ids[p].ino == st.st_ino) {
+                        dup = selected_ids[p].index;
+                        break;
+                    }
+                }
+            }
+            if (skip) {
+                /* Observed for coverage (a permanent FIFO must not block
+                 * completeness) but never handed to the parser. */
+                infos[i].taken++;
+                infos[i].skipped++;
                 last_cookies[i] = stored[i][idx].next_cookie;
                 have_last_cookie[i] = 1;
                 cursors[i]++;
@@ -8613,7 +8620,7 @@ static void ac_periodic_implicit_pass(const struct ac_prot_list *pl)
     unsigned int nspec = 0;
     struct ac_periodic_manifest *manifests = NULL;
     struct ac_periodic_dir_info *infos = NULL;
-    unsigned int nmanifests = 0, total_present = 0;
+    unsigned int nmanifests = 0, total_present = 0, observed_skips = 0;
     struct ac_periodic_parsed parsed;
     struct ac_implicit_layer *filter_buf = NULL;
     int want_split, required, parse_rc;
@@ -8741,6 +8748,7 @@ static void ac_periodic_implicit_pass(const struct ac_prot_list *pl)
      * not) -- never a debug-only note. */
     for (i = 0; i < nspec; i++) {
         total_present += infos[i].total_json;
+        observed_skips += infos[i].skipped;
         if (infos[i].io_failed) {
             any_partial = 1;
             logmsg(LOG_WARNING, "periodic implicit-layer check: "
@@ -8763,11 +8771,12 @@ static void ac_periodic_implicit_pass(const struct ac_prot_list *pl)
                    infos[i].partial_scan ? "at least " : "",
                    infos[i].total_json, specs[i].dir);
     }
-    if (total_present > nmanifests)
+    if (total_present - observed_skips > nmanifests)
         logmsg(LOG_WARNING, "periodic implicit-layer check: %s%u manifests "
                "present but only %u selected for this pass (bound reached); "
                "the remainder was not selected this pass",
-               any_partial ? "at least " : "", total_present, nmanifests);
+               any_partial ? "at least " : "",
+               total_present - observed_skips, nmanifests);
 
     want_split = ac_privsep_use_worker();
     required = ac_privsep_required();
