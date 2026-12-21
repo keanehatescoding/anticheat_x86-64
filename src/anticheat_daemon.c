@@ -7925,7 +7925,22 @@ static int ac_periodic_enumerate_manifests(
             idx = cursors[i];
             path = stored[i][idx].path;
             if (stat(path, &st) == 0) {
-                if (S_ISREG(st.st_mode)) {
+                if (!S_ISREG(st.st_mode)) {
+                    /* Not a manifest: never admitted as a primary (with
+                     * no identity a later hardlink replacement would be
+                     * parsed twice), but observed for coverage so a
+                     * permanent FIFO or socket cannot keep this
+                     * directory incomplete forever. */
+                    infos[i].taken++;
+                    last_cookies[i] = stored[i][idx].next_cookie;
+                    have_last_cookie[i] = 1;
+                    cursors[i]++;
+                    free(path);
+                    stored[i][idx].path = NULL;
+                    progressed = 1;
+                    continue;
+                }
+                {
                     unsigned int p;
 
                     have_id = 1;

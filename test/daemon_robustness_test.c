@@ -3193,6 +3193,47 @@ multi_fail_cleanup:
     }
 
     {
+        /* A non-regular .json entry is never admitted as a manifest, but
+         * it is counted as observed: a permanent FIFO must not block the
+         * directory's coverage or baseline establishment. */
+        char root[] = "/tmp/ac_periodic_nonreg_XXXXXX";
+        char d[300], p[400], fifo[400];
+        struct ac_periodic_dir_spec spec;
+        struct ac_periodic_manifest *m = NULL;
+        struct ac_periodic_dir_info *inf = NULL;
+        unsigned int n = 0, k;
+
+        CHECK(mkdtemp(root) != NULL, "non-regular test root");
+        snprintf(d, sizeof(d), "%s", root);
+        snprintf(p, sizeof(p), "%s/ok.json", d);
+        snprintf(fifo, sizeof(fifo), "%s/fifo.json", d);
+        {
+            FILE *fp = fopen(p, "w");
+
+            if (fp) {
+                fputs("{\"name\":\"VK_LAYER_OK\","
+                      "\"library_path\":\"/tmp/x.so\"}", fp);
+                fclose(fp);
+            }
+        }
+        CHECK(mkfifo(fifo, 0600) == 0, "non-regular manifest fixture");
+        spec.dir = d; spec.owner_home = -1; spec.owned = 0;
+        CHECK(ac_periodic_enumerate_manifests(&spec, 1, &m, &n, &inf) == 0 &&
+              n == 1 && inf && inf[0].taken == 2 && inf[0].total_json == 2 &&
+              !inf[0].io_failed && ac_periodic_dir_complete(&inf[0]),
+              "non-regular .json entry is observed but never selected");
+        if (m) {
+            for (k = 0; k < n; k++)
+                free(m[k].path);
+            free(m);
+        }
+        free(inf);
+        unlink(fifo);
+        unlink(p);
+        rmdir(root);
+    }
+
+    {
         /* Rotated partial-coverage passes must not lower a per-pid
          * baseline: with the sample 1 -> 0 -> 1 (the unknown layer
          * omitted on the middle pass) no growth may be reported, while
