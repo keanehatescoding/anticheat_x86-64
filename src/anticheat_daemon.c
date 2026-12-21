@@ -7287,6 +7287,9 @@ struct ac_periodic_manifest {
     unsigned int alias_of;  /* 0 = primary, else primary index + 1 */
     uint64_t owner_mask;    /* homes this primary applies to */
     int owner_system;       /* primary also applies to all targets */
+    dev_t identity_dev;     /* identity recorded at selection (stat) */
+    ino_t identity_ino;
+    int has_identity;       /* identity_dev/ino are valid */
 };
 _Static_assert(AC_MAX_PROTS <= 64,
                "owner_mask must cover every protected-home index");
@@ -7859,10 +7862,10 @@ static int ac_periodic_enumerate_manifests(
      * merge each directory's saved cursor is moved to just after the
      * last entry it actually supplied, so entries not selected this
      * pass are re-read next pass rather than skipped. */
-    while (nprim < cap) {
+    while (1) {
         int progressed = 0;
 
-        for (i = 0; i < nspec && nprim < cap; i++) {
+        for (i = 0; i < nspec; i++) {
             unsigned int idx;
             unsigned int dup = UINT_MAX;
             struct stat st;
@@ -7871,7 +7874,7 @@ static int ac_periodic_enumerate_manifests(
 
             if (cursors[i] >= stored_counts[i])
                 continue;
-            idx = cursors[i]++;
+            idx = cursors[i];
             path = stored[i][idx].path;
             if (stat(path, &st) == 0 && S_ISREG(st.st_mode)) {
                 unsigned int p;
@@ -7886,12 +7889,24 @@ static int ac_periodic_enumerate_manifests(
                     }
                 }
             }
+            /* The pass bound limits distinct physical manifests, not
+             * aliases of ones already selected: once it is reached,
+             * keep attaching aliases (with their owners and cursors)
+             * and leave genuinely new manifests for the next pass. */
+            if (dup == UINT_MAX && nprim >= cap)
+                continue;
+            cursors[i]++;
             merged[taken].path = path;
             merged[taken].dir_path = specs[i].dir;
             merged[taken].owner_home = specs[i].owner_home;
             merged[taken].dir = i;
             merged[taken].self_cookie = stored[i][idx].self_cookie;
             merged[taken].next_cookie = stored[i][idx].next_cookie;
+            merged[taken].has_identity = have_id;
+            if (have_id) {
+                merged[taken].identity_dev = st.st_dev;
+                merged[taken].identity_ino = st.st_ino;
+            }
             if (dup != UINT_MAX) {
                 merged[taken].alias_of = dup + 1;
                 ac_periodic_manifest_add_owner(&merged[dup],
@@ -7989,16 +8004,26 @@ fail:
  * memory exhaustion, permission): the caller must not count it as
  * examined. */
 static int ac_periodic_read_manifest(const char *path, char *buf,
-                                     size_t *len_out, int *truncated_out)
+                                     size_t *len_out, int *truncated_out,
+                                     dev_t *dev_out, ino_t *ino_out,
+                                     int *open_errno_out)
 {
     int fd = ac_open_regular(AT_FDCWD, path, O_RDONLY, AC_OPEN_FOLLOW);
     size_t used = 0;
     int truncated = 0;
 
     *truncated_out = 0;
+    if (dev_out)
+        *dev_out = (dev_t)-1;
+    if (ino_out)
+        *ino_out = (ino_t)-1;
+    if (open_errno_out)
+        *open_errno_out = 0;
     if (fd < 0) {
         int open_errno = errno;
 
+        if (open_errno_out)
+            *open_errno_out = open_errno;
         if (open_errno == ENOENT || open_errno == ENOTDIR ||
             open_errno == ELOOP || open_errno == EINVAL)
             return 0;
@@ -8020,6 +8045,21 @@ static int ac_periodic_read_manifest(const char *path, char *buf,
         }
         errno = open_errno;
         return -1;
+    }
+    if (dev_out || ino_out) {
+        struct stat st;
+
+        if (fstat(fd, &st) < 0) {
+            int saved = errno;
+
+            close(fd);
+            errno = saved;
+            return -1;
+        }
+        if (dev_out)
+            *dev_out = st.st_dev;
+        if (ino_out)
+            *ino_out = st.st_ino;
     }
     /* Accumulate until true EOF or the byte cap: a positive short read
      * is not EOF, and treating it as one would mark a manifest complete
@@ -8143,27 +8183,108 @@ static int ac_periodic_parsed_append_owners(
                ? -2 : 0;
 }
 
-/* Propagate a primary manifest's read/coverage marks to every alias
- * that shares its inode, so each associated directory remains
+/* Mark every entry naming one physical manifest (the primary and its
+ * aliases) as not observed this pass, so each associated directory stays
  * incomplete and retries from its own cursor position. */
-static void ac_periodic_propagate_alias_marks(
-    struct ac_periodic_manifest *manifests, unsigned int nmanifests)
+static void ac_periodic_mark_identity_group(
+    struct ac_periodic_manifest *manifests, unsigned int nmanifests,
+    unsigned int primary, int read_failed)
 {
     unsigned int i;
 
+    manifests[primary].io_failed = 1;
+    if (read_failed)
+        manifests[primary].read_failed = 1;
     for (i = 0; i < nmanifests; i++) {
-        unsigned int p;
-
-        if (!manifests[i].alias_of)
+        if (manifests[i].alias_of != primary + 1)
             continue;
-        p = manifests[i].alias_of - 1;
-        if (p >= nmanifests)
-            continue;
-        if (manifests[p].io_failed)
-            manifests[i].io_failed = 1;
-        if (manifests[p].read_failed)
+        manifests[i].io_failed = 1;
+        if (read_failed)
             manifests[i].read_failed = 1;
     }
+}
+
+/* Open and read one selected path, refusing to hand back a different
+ * file than the one selection identified.  *observed_out is set only
+ * when the path was opened and (when known) matched that identity -- an
+ * empty file counts as observed, an unopenable or replaced one does
+ * not.  *hard_out reports a failure that must leave coverage incomplete
+ * when no path in the group can supply the manifest. */
+static int ac_periodic_read_checked(struct ac_periodic_manifest *m,
+                                    char *buf, size_t *len_out,
+                                    int *truncated_out, int *observed_out,
+                                    int *hard_out)
+{
+    dev_t dev;
+    ino_t ino;
+    int open_errno = 0;
+    int rd;
+
+    *observed_out = 0;
+    rd = ac_periodic_read_manifest(m->path, buf, len_out, truncated_out,
+                                   &dev, &ino, &open_errno);
+    if (rd < 0) {
+        m->io_failed = 1;
+        m->read_failed = 1;
+        *hard_out = 1;
+        return rd;
+    }
+    if (dev == (dev_t)-1) {
+        /* Nothing was opened through this spelling.  A magic link of a
+         * manifest selection did identify is not a vanished file: it is
+         * a path this reader deliberately refuses. */
+        if (open_errno == ELOOP && m->has_identity)
+            *hard_out = 1;
+        return 0;
+    }
+    if (m->has_identity &&
+        (dev != m->identity_dev || ino != m->identity_ino)) {
+        /* The pathname now names another file: never parse or attribute
+         * it under the selected manifest's owners. */
+        m->io_failed = 1;
+        m->read_failed = 1;
+        *hard_out = 1;
+        return 0;
+    }
+    *observed_out = 1;
+    return rd;
+}
+
+/* Read one primary, preferring its own path and falling back to the
+ * alias paths selected for the same inode.  A path that cannot supply
+ * the selected manifest leaves its directory incomplete; if no path
+ * can, the whole identity group is marked for retry instead of being
+ * silently counted as observed. */
+static int ac_periodic_read_primary(
+    struct ac_periodic_manifest *manifests, unsigned int nmanifests,
+    unsigned int primary, char *buf, size_t *len_out, int *truncated_out)
+{
+    unsigned int i;
+    int observed = 0, hard = 0;
+    int rd;
+
+    rd = ac_periodic_read_checked(&manifests[primary], buf, len_out,
+                                  truncated_out, &observed, &hard);
+    if (observed)
+        return rd;
+    if (manifests[primary].has_identity) {
+        for (i = 0; i < nmanifests; i++) {
+            int alias_observed = 0;
+
+            if (manifests[i].alias_of != primary + 1)
+                continue;
+            rd = ac_periodic_read_checked(&manifests[i], buf, len_out,
+                                          truncated_out, &alias_observed,
+                                          &hard);
+            if (alias_observed)
+                return rd;
+            if (rd < 0)
+                break;
+        }
+    }
+    if (hard)
+        ac_periodic_mark_identity_group(manifests, nmanifests, primary, 1);
+    return rd < 0 ? rd : 0;
 }
 
 /* Parse every enumerated manifest once, in batches of
@@ -8220,14 +8341,10 @@ static int ac_periodic_parse_manifests(
                     return -2;
                 }
                 {
-                    int rd = ac_periodic_read_manifest(
-                        manifests[mi].path, buf, &len, &truncated);
+                    int rd = ac_periodic_read_primary(
+                        manifests, nmanifests, mi, buf, &len, &truncated);
 
                     if (rd <= 0) {
-                        if (rd < 0) {
-                            manifests[mi].io_failed = 1;
-                            manifests[mi].read_failed = 1;
-                        }
                         free(buf);
                         continue;
                     }
@@ -8236,7 +8353,8 @@ static int ac_periodic_parse_manifests(
                  * still be posted, but the manifest as a whole was not
                  * observed, so the directory is not complete. */
                 if (truncated)
-                    manifests[mi].io_failed = 1;
+                    ac_periodic_mark_identity_group(manifests, nmanifests,
+                                                    mi, 0);
                 bufs[nitems] = buf;
                 items[nitems].json = buf;
                 items[nitems].len = (uint32_t)len;
@@ -8309,13 +8427,9 @@ static int ac_periodic_parse_manifests(
                 buf = malloc(AC_MANIFEST_MAX_BYTES + 1);
                 if (!buf)
                     return -2;
-                rd = ac_periodic_read_manifest(manifests[mi].path,
+                rd = ac_periodic_read_primary(manifests, nmanifests, mi,
                                                buf, &len, &truncated);
                 if (rd <= 0) {
-                    if (rd < 0) {
-                        manifests[mi].io_failed = 1;
-                        manifests[mi].read_failed = 1;
-                    }
                     free(buf);
                     continue;
                 }
@@ -8323,7 +8437,8 @@ static int ac_periodic_parse_manifests(
                  * any reliable prefix result, but do not count the
                  * manifest as fully observed. */
                 if (truncated)
-                    manifests[mi].io_failed = 1;
+                    ac_periodic_mark_identity_group(manifests, nmanifests,
+                                                    mi, 0);
                 if (ac_layer_from_manifest_monolithic(buf, len, &layer)) {
                     if (truncated) {
                         layer.flags |= AC_LAYER_OBSERVATION_PARTIAL;
@@ -8347,7 +8462,6 @@ static int ac_periodic_parse_manifests(
                "%u produced no observation); coverage incomplete and a "
                "partial classification cannot prove growth",
                capped_no_obs + capped_obs, capped_obs, capped_no_obs);
-    ac_periodic_propagate_alias_marks(manifests, nmanifests);
     return 0;
 }
 

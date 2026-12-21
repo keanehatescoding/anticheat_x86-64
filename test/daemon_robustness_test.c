@@ -1741,7 +1741,9 @@ static void test_privsep_policy(void)
             CHECK(sfd >= 0 && bind(sfd, (struct sockaddr *)&sa, sizeof(sa)) == 0,
                   "unix socket fixture bound");
             if (sfd >= 0) {
-                CHECK(ac_periodic_read_manifest(sock_path, mbuf, &mlen, &mtrunc) == 0,
+                CHECK(ac_periodic_read_manifest(sock_path, mbuf, &mlen,
+                                                &mtrunc, NULL, NULL,
+                                                NULL) == 0,
                       "unix socket manifest is a skip, not a read failure");
                 {
                     FILE *fp = fopen(reg_path, "w");
@@ -1752,7 +1754,9 @@ static void test_privsep_policy(void)
                         fclose(fp);
                     }
                 }
-                CHECK(ac_periodic_read_manifest(reg_path, mbuf, &mlen, &mtrunc) == 1,
+                CHECK(ac_periodic_read_manifest(reg_path, mbuf, &mlen,
+                                                &mtrunc, NULL, NULL,
+                                                NULL) == 1,
                       "regular manifest still reads");
                 close(sfd);
             }
@@ -2783,11 +2787,20 @@ multi_fail_cleanup:
                   parsed.owners[1] == 1,
                   "home-only shared manifest keeps both home associations");
             ac_periodic_parsed_free(&parsed);
-            m[0].io_failed = 1;
-            m[0].read_failed = 1;
-            ac_periodic_propagate_alias_marks(m, n);
-            CHECK(m[1].io_failed && m[1].read_failed,
-                  "primary read failure propagates to the alias directory");
+            /* A shared manifest that can no longer be opened leaves
+             * both associated directories incomplete instead of being
+             * silently counted as observed. */
+            unlink(p);
+            CHECK(symlink("only.json", p) == 0,
+                  "shared manifest replaced by a symlink loop");
+            ac_periodic_clear_read_marks(m, n);
+            memset(&parsed, 0, sizeof(parsed));
+            CHECK(ac_periodic_parse_manifests(m, n, 0, &parsed, NULL) == 0 &&
+                  parsed.count == 0 && m[0].read_failed && m[1].read_failed,
+                  "unreadable shared manifest leaves both directories "
+                  "incomplete");
+            ac_periodic_parsed_free(&parsed);
+            unlink(p);
             for (k = 0; k < n; k++)
                 free(m[k].path);
             free(m);
@@ -2797,6 +2810,225 @@ multi_fail_cleanup:
         unlink(l0);
         unlink(l1);
         rmdir(real);
+        rmdir(root);
+    }
+
+    {
+        /* A home entry spelled through a magic link is rejected by
+         * ac_open_regular, but the system entry selected for the same
+         * inode must still be read: dedup may not make a readable
+         * manifest disappear.  Magic-link rejection itself is kept. */
+        char root[] = "/tmp/ac_periodic_magic_XXXXXX";
+        char home[300], sysdir[300], sysfile[400], magic[400], target[700];
+        struct ac_periodic_dir_spec specs[2];
+        struct ac_periodic_manifest *m = NULL;
+        struct ac_periodic_dir_info *inf = NULL;
+        struct ac_periodic_parsed parsed;
+        unsigned int n = 0, k;
+        int found = 0;
+
+        CHECK(mkdtemp(root) != NULL, "magic-link test root");
+        snprintf(home, sizeof(home), "%s/home", root);
+        snprintf(sysdir, sizeof(sysdir), "%s/sys", root);
+        snprintf(sysfile, sizeof(sysfile), "%s/only.json", sysdir);
+        snprintf(magic, sizeof(magic), "%s/magic.json", home);
+        CHECK(mkdir(home, 0755) == 0 && mkdir(sysdir, 0755) == 0,
+              "magic-link fixture directories");
+        {
+            FILE *fp = fopen(sysfile, "w");
+
+            if (fp) {
+                fputs("{\"name\":\"VK_LAYER_MAGIC\","
+                      "\"library_path\":\"/tmp/x.so\"}", fp);
+                fclose(fp);
+            }
+        }
+        snprintf(target, sizeof(target), "/proc/self/root%s", sysfile);
+        CHECK(symlink(target, magic) == 0,
+              "home manifest spelled through /proc/self/root");
+        specs[0].dir = home; specs[0].owner_home = 0; specs[0].owned = 0;
+        specs[1].dir = sysdir; specs[1].owner_home = -1; specs[1].owned = 0;
+        CHECK(ac_periodic_enumerate_manifests(specs, 2, &m, &n, &inf) == 0 &&
+              n == 2 && m && m[0].alias_of == 0 && m[1].alias_of == 1,
+              "magic-link and direct spellings share one identity");
+        if (n == 2 && m) {
+            memset(&parsed, 0, sizeof(parsed));
+            CHECK(ac_periodic_parse_manifests(m, n, 0, &parsed, NULL) == 0 &&
+                  parsed.count == 1 && parsed.owners[0] == -1,
+                  "system association survives a rejected magic-link "
+                  "primary");
+            if (parsed.count == 1)
+                found = strcmp(parsed.layers[0].name, "VK_LAYER_MAGIC") == 0;
+            CHECK(found, "the readable system manifest is the one parsed");
+            CHECK(!m[0].read_failed && !m[1].read_failed,
+                  "a readable alias keeps the shared manifest observed");
+            ac_periodic_parsed_free(&parsed);
+        }
+        if (m) {
+            for (k = 0; k < n; k++)
+                free(m[k].path);
+            free(m);
+        }
+        free(inf);
+        unlink(magic);
+        unlink(sysfile);
+        rmdir(home);
+        rmdir(sysdir);
+        rmdir(root);
+    }
+
+    {
+        /* The recorded identity is verified on the opened file: a home
+         * path replaced after selection is never parsed as (or
+         * attributed to) the system manifest it used to share. */
+        char root[] = "/tmp/ac_periodic_replace_XXXXXX";
+        char home[300], sysdir[300], hfile[400], sfile[400];
+        struct ac_periodic_dir_spec specs[2];
+        struct ac_periodic_manifest *m = NULL;
+        struct ac_periodic_dir_info *inf = NULL;
+        struct ac_periodic_parsed parsed;
+        unsigned int n = 0, k;
+
+        CHECK(mkdtemp(root) != NULL, "identity-replacement test root");
+        snprintf(home, sizeof(home), "%s/home", root);
+        snprintf(sysdir, sizeof(sysdir), "%s/sys", root);
+        snprintf(hfile, sizeof(hfile), "%s/only.json", home);
+        snprintf(sfile, sizeof(sfile), "%s/only.json", sysdir);
+        CHECK(mkdir(home, 0755) == 0 && mkdir(sysdir, 0755) == 0,
+              "identity-replacement fixture directories");
+        {
+            FILE *fp = fopen(hfile, "w");
+
+            if (fp) {
+                fputs("{\"name\":\"VK_LAYER_SELECTED\","
+                      "\"library_path\":\"/tmp/x.so\"}", fp);
+                fclose(fp);
+            }
+        }
+        CHECK(link(hfile, sfile) == 0,
+              "system manifest hardlinks the selected inode");
+        specs[0].dir = home; specs[0].owner_home = 0; specs[0].owned = 0;
+        specs[1].dir = sysdir; specs[1].owner_home = -1; specs[1].owned = 0;
+        CHECK(ac_periodic_enumerate_manifests(specs, 2, &m, &n, &inf) == 0 &&
+              n == 2 && m && m[0].alias_of == 0 && m[1].alias_of == 1,
+              "hardlinked spellings share one identity");
+        if (n == 2 && m) {
+            FILE *fp;
+
+            unlink(hfile);
+            fp = fopen(hfile, "w");
+            if (fp) {
+                fputs("{\"name\":\"VK_LAYER_REPLACED\","
+                      "\"library_path\":\"/tmp/y.so\"}", fp);
+                fclose(fp);
+            }
+            memset(&parsed, 0, sizeof(parsed));
+            CHECK(ac_periodic_parse_manifests(m, n, 0, &parsed, NULL) == 0 &&
+                  parsed.count == 1 &&
+                  strcmp(parsed.layers[0].name, "VK_LAYER_SELECTED") == 0 &&
+                  parsed.owners[0] == -1,
+                  "replaced home path is not parsed as the system manifest");
+            CHECK(m[0].read_failed && !m[1].read_failed,
+                  "the replaced spelling leaves its own directory "
+                  "incomplete");
+            ac_periodic_parsed_free(&parsed);
+            /* With no readable path left, the whole identity group is
+             * marked instead of silently claiming the system layer was
+             * observed. */
+            unlink(sfile);
+            ac_periodic_clear_read_marks(m, n);
+            memset(&parsed, 0, sizeof(parsed));
+            CHECK(ac_periodic_parse_manifests(m, n, 0, &parsed, NULL) == 0 &&
+                  parsed.count == 0 && m[0].read_failed && m[1].read_failed,
+                  "unreadable identity group leaves every alias "
+                  "incomplete");
+            ac_periodic_parsed_free(&parsed);
+            for (k = 0; k < n; k++)
+                free(m[k].path);
+            free(m);
+        }
+        free(inf);
+        unlink(hfile);
+        unlink(sfile);
+        rmdir(home);
+        rmdir(sysdir);
+        rmdir(root);
+    }
+
+    {
+        /* The pass bound limits distinct manifests, not aliases: once
+         * 512 primaries are selected, a duplicate next in another
+         * directory is still attached, so that directory stays
+         * complete and its owner association is kept. */
+        char root[] = "/tmp/ac_periodic_cap_XXXXXX";
+        char da[300], db[300], pa[400], pb[400];
+        struct ac_periodic_dir_spec specs[2];
+        struct ac_periodic_manifest *m = NULL;
+        struct ac_periodic_dir_info *inf = NULL;
+        unsigned int n = 0, f, prim = 0, alias = 0, k;
+
+        CHECK(mkdtemp(root) != NULL, "alias-cap test root");
+        snprintf(da, sizeof(da), "%s/a", root);
+        snprintf(db, sizeof(db), "%s/b", root);
+        CHECK(mkdir(da, 0755) == 0 && mkdir(db, 0755) == 0,
+              "alias-cap fixture directories");
+        for (f = 0; f < AC_PERIODIC_MAX_MANIFESTS; f++) {
+            FILE *fp;
+
+            snprintf(pa, sizeof(pa), "%s/a%03u.json", da, f);
+            fp = fopen(pa, "w");
+            if (fp) {
+                fputs("{\"name\":\"VK_LAYER_CAP\","
+                      "\"library_path\":\"/tmp/x.so\"}", fp);
+                fclose(fp);
+            }
+        }
+        snprintf(pa, sizeof(pa), "%s/a000.json", da);
+        {
+            int links_ok = 1;
+
+            for (f = 0; f < AC_PERIODIC_MAX_MANIFESTS; f++) {
+                snprintf(pb, sizeof(pb), "%s/b%03u.json", db, f);
+                if (link(pa, pb) != 0)
+                    links_ok = 0;
+            }
+            CHECK(links_ok, "alias-cap hardlinks created");
+        }
+        specs[0].dir = da; specs[0].owner_home = 0; specs[0].owned = 0;
+        specs[1].dir = db; specs[1].owner_home = 1; specs[1].owned = 0;
+        CHECK(ac_periodic_enumerate_manifests(specs, 2, &m, &n, &inf) == 0 &&
+              n == 2 * AC_PERIODIC_MAX_MANIFESTS && m && inf,
+              "alias after the primary cap is still enumerated");
+        if (m && inf && n) {
+            for (k = 0; k < n; k++) {
+                if (m[k].alias_of)
+                    alias++;
+                else
+                    prim++;
+            }
+            CHECK(prim == AC_PERIODIC_MAX_MANIFESTS &&
+                  alias == AC_PERIODIC_MAX_MANIFESTS,
+                  "cap counts 512 primaries and keeps 512 aliases");
+            CHECK(inf[0].taken == AC_PERIODIC_MAX_MANIFESTS &&
+                  inf[1].taken == AC_PERIODIC_MAX_MANIFESTS &&
+                  ac_periodic_dir_complete(&inf[0]) &&
+                  ac_periodic_dir_complete(&inf[1]),
+                  "both directories are fully accounted at the cap");
+        }
+        if (m) {
+            for (k = 0; k < n; k++)
+                free(m[k].path);
+            free(m);
+        }
+        free(inf);
+        for (f = 0; f < AC_PERIODIC_MAX_MANIFESTS; f++) {
+            snprintf(pb, sizeof(pb), "%s/b%03u.json", db, f);
+            unlink(pb);
+            snprintf(pa, sizeof(pa), "%s/a%03u.json", da, f);
+            unlink(pa);
+        }
+        rmdir(da);
+        rmdir(db);
         rmdir(root);
     }
 

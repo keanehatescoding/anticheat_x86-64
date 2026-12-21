@@ -52,6 +52,63 @@
 
 #include <stdlib.h> /* abort() for violated properties */
 
+/* Re-scan the declared disable key independently of the extractor, so
+ * the oracle below cannot inherit a bug in the flags it is judging.
+ * Same rules as production (member name via json_find_member_colon,
+ * optional whitespace, '{', optional whitespace, opening quote; a
+ * backslash marks the key escaped and skips the byte after it), but the
+ * flags are derived here from the input bytes.  Returns 0 when the
+ * worker claimed a key this scan cannot find. */
+static int fuzz_scan_disable_key(const uint8_t *data, size_t size,
+                                char *raw, size_t rawsz,
+                                int *saw_closing_quote, int *overflowed,
+                                int *escaped)
+{
+    const char *json = (const char *)data, *end = json + size;
+    const char *hit, *q;
+    size_t oi = 0;
+    int member_escaped = 0;
+
+    *saw_closing_quote = 0;
+    *overflowed = 0;
+    *escaped = 0;
+    raw[0] = '\0';
+    hit = json_find_member_colon(json, size, "disable_environment",
+                                &member_escaped);
+    if (!hit)
+        return 0;
+    if (member_escaped) {
+        *escaped = 1;
+        return 1;
+    }
+    q = hit + 1;
+    while (q < end && isspace((unsigned char)*q))
+        q++;
+    if (q >= end || *q != '{')
+        return 0;
+    q++;
+    while (q < end && isspace((unsigned char)*q))
+        q++;
+    if (q >= end || *q != '"')
+        return 0;
+    q++;
+    while (q < end && *q != '"') {
+        if (*q == '\\') {
+            *escaped = 1;
+            if (q + 1 < end)
+                q++;
+        }
+        if (oi + 1 < rawsz)
+            raw[oi++] = *q;
+        else
+            *overflowed = 1;
+        q++;
+    }
+    *saw_closing_quote = (q < end && *q == '"') ? 1 : 0;
+    raw[oi < rawsz ? oi : rawsz - 1] = '\0';
+    return 1;
+}
+
 /* Assert the #141-review properties for one honest worker reply
  * against the monolithic result on the same bytes. */
 static void fuzz_manifest_check_reply(const uint8_t *data, size_t size,
@@ -80,10 +137,9 @@ static void fuzz_manifest_check_reply(const uint8_t *data, size_t size,
     int flag, expect;
     uint32_t clean_len;
 
-    if (!json_extract_disable_env_ex((const char *)data, size,
-                     raw, sizeof(raw),
-                     &saw_closing_quote, &overflowed, &escaped))
-        abort();    /* worker claimed a key re-extraction cannot find */
+    if (!fuzz_scan_disable_key(data, size, raw, sizeof(raw),
+                   &saw_closing_quote, &overflowed, &escaped))
+        abort();    /* worker claimed a key the independent scan cannot find */
     memcpy(clean, raw, sizeof(clean));
     clean_len = ac_vklayer_sanitize_field(clean, sizeof(clean),
                           &changed);

@@ -558,7 +558,11 @@ to the same physical manifest (for example a home
 `implicit_layer.d` symlinked to a system directory) are selected and
 parsed once per pass, while every directory association is preserved:
 a manifest reachable from a home still applies to that home, and a
-system copy still applies to every target. `test.sh` proves this
+system copy still applies to every target. The recorded identity is
+re-verified on the opened file before a shared result is attributed,
+and a readable alias is tried when the selecting spelling cannot be
+opened (magic links stay rejected); if no spelling can supply it, every
+associated directory is marked incomplete and retried. `test.sh` proves this
 baseline-then-growth behavior
 directly: protects a victim with no manifest present yet, confirms the
 periodic check logs nothing on its first pass, drops the manifest in
