@@ -1337,6 +1337,7 @@ scripts/kasan_boot_test.sh  boots a KASAN+lockdep kernel in a VM, insmods
 src/anticheat.h          shared ioctl ABI
 src/anticheat_module.c   the kernel module
 src/anticheat_daemon.c   userspace daemon + CLI
+src/ac_worker.{c,h}      sandboxed parser-worker lifecycle (privsep, #34)
 src/sha256.{c,h}         SHA-256 for integrity baselines
 server/ac_server.py      ban-pipeline server: report ingestion + ban lookup
 server/ac_server.service systemd unit for ac_server.py (see "Deployment" above)

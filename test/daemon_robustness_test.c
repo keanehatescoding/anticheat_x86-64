@@ -722,7 +722,7 @@ static void test_vklayer_worker(void)
     CHECK(!ac_vklayer_output_valid(&out, 0), "error reply requires errno");
 }
 
-/* ac_vklayer_move_fd_above_2(): on dup failure (tight RLIMIT_NOFILE)
+/* ac_worker_move_fd_above_2(): on dup failure (tight RLIMIT_NOFILE)
  * the caller's descriptor must survive untouched so cleanup can close
  * it; on success the old descriptor is closed and *fd is updated.
  * Runs in a forked child because it closes stdio and lowers limits. */
@@ -741,7 +741,7 @@ static void test_move_fd_above_2(void)
         fd = open("/dev/null", O_RDONLY | O_CLOEXEC);
         if (fd < 0 || fd >= 3)
             _exit(2);
-        if (ac_vklayer_move_fd_above_2(&fd) < 0 || fd < 3)
+        if (ac_worker_move_fd_above_2(&fd) < 0 || fd < 3)
             _exit(3);   /* success: moved above 2 */
         if (fcntl(fd, F_GETFD) < 0)
             _exit(4);   /* ...and still open */
@@ -767,7 +767,7 @@ static void test_move_fd_above_2(void)
                 _exit(7);
             filler = nf;
         }
-        if (ac_vklayer_move_fd_above_2(&fd) >= 0)
+        if (ac_worker_move_fd_above_2(&fd) >= 0)
             _exit(8);   /* must fail: no fd >= 3 available */
         if (fd != fd2)
             _exit(9);   /* *fd overwritten on failure: owner leaked it */
@@ -811,7 +811,7 @@ static void test_close_range_enosys_fallback(void)
         rl.rlim_cur = 16;   /* leaked fd is now above the soft limit */
         if (setrlimit(RLIMIT_NOFILE, &rl) < 0)
             _exit(3);
-        ac_vklayer_close_range_enosys(10, 4000000000U);
+        ac_worker_close_range_enosys(10, 4000000000U);
         errno = 0;
         if (!(fcntl(leaked, F_GETFD) == -1 && errno == EBADF))
             _exit(4);   /* success or any other error: still open/broken */
@@ -1205,11 +1205,11 @@ static void test_vklayer_reap_slots(void)
 {
     static const char valid_json[] =
         "{\"name\":\"VK_LAYER_mock\",\"library_path\":\"/tmp/fake.so\"}";
-    pid_t stuck[AC_VKLAYER_MAX_STALE];
+    pid_t stuck[AC_WORKER_MAX_STALE];
     struct ac_implicit_layer layer;
     int i, all_forked = 1;
 
-    for (i = 0; i < AC_VKLAYER_MAX_STALE; i++) {
+    for (i = 0; i < AC_WORKER_MAX_STALE; i++) {
         stuck[i] = fork();
         if (stuck[i] == 0) {
             raise(SIGSTOP);
@@ -1220,32 +1220,32 @@ static void test_vklayer_reap_slots(void)
         if (stuck[i] < 0)
             all_forked = 0;
         else
-            g_vklayer_stale_pids[i] = stuck[i];
+            g_ac_worker_stale_pids[i] = stuck[i];
     }
     CHECK(all_forked, "fork sixteen stopped children for the full reap table");
     if (!all_forked) {
-        for (i = 0; i < AC_VKLAYER_MAX_STALE; i++) {
+        for (i = 0; i < AC_WORKER_MAX_STALE; i++) {
             if (stuck[i] > 0) {
                 kill(stuck[i], SIGKILL);
                 waitpid(stuck[i], NULL, 0);
             }
-            g_vklayer_stale_pids[i] = 0;
+            g_ac_worker_stale_pids[i] = 0;
         }
         return;
     }
-    CHECK(!ac_vklayer_stale_slot_free(),
+    CHECK(!ac_worker_stale_slot_free(),
           "sixteen live children fill the deferred-reap table");
     memset(&layer, 0, sizeof(layer));
     errno = 0;
     CHECK(ac_vklayer_worker_scan(valid_json, sizeof(valid_json) - 1, 0,
                                  &layer) < 0 && errno == EAGAIN,
           "full reap table refuses to fork with EAGAIN (inconclusive)");
-    for (i = 0; i < AC_VKLAYER_MAX_STALE; i++) {
+    for (i = 0; i < AC_WORKER_MAX_STALE; i++) {
         kill(stuck[i], SIGKILL);
         waitpid(stuck[i], NULL, 0);
     }
-    ac_vklayer_reap_stale();
-    CHECK(ac_vklayer_stale_slot_free(),
+    ac_worker_reap_stale();
+    CHECK(ac_worker_stale_slot_free(),
           "reap slots free again after the stuck children die");
 }
 

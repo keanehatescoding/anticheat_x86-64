@@ -1,0 +1,93 @@
+/*
+ * ac_worker.h - sandboxed parser-worker lifecycle (#34).
+ *
+ * The daemon's privilege-separated parsers run in a short-lived worker:
+ * the privileged parent forks, and the child drops to the shared
+ * nobody/nogroup ids, clears every capability set, sets no_new_privs,
+ * resets signals, closes every fd but the protocol socket, arms a 1 s
+ * CPU limit and alarm, and re-execs this same binary (from a
+ * pre-opened /proc/self/exe) with a hidden subcommand.  The re-exec'd
+ * worker re-applies PR_SET_DUMPABLE=0, refuses to run unless fd 3 is
+ * the only open fd and is an AF_UNIX SOCK_SEQPACKET socket, and
+ * installs its own kill-process seccomp allowlist before reading any
+ * input.
+ *
+ * This layer owns only that lifecycle: spawning, the sandbox setup,
+ * the worker entry gate, the seccomp installer, bounded reaping (with a
+ * small table of abandoned workers swept before every fork), and
+ * deadline-bounded SEQPACKET send/receive.  Each parser supplies its
+ * own hidden subcommand, wire format, reply validation and syscall
+ * allowlist; the Vulkan manifest worker in anticheat_daemon.c
+ * (ac_vklayer_*) is the first user.
+ *
+ * Every hardening step in the forked child _exit()s on failure; none is
+ * ignored.
+ */
+#ifndef AC_WORKER_H
+#define AC_WORKER_H
+
+#include <stddef.h>
+#include <stdint.h>
+#include <sys/types.h>
+#include <time.h>
+
+/* 65534 is the conventional nobody/nogroup id, SHARED with every other
+ * nobody process -- it is not a unique dedicated identity, and isolation
+ * must not be read as coming from the uid.  It comes from zero
+ * capabilities, no_new_privs, the seccomp filter, empty env/fds, the
+ * 1s self-kill, and (post-exec, in each worker's entry point) the
+ * non-dumpable flag that blocks ptrace by same-uid processes. */
+#define AC_WORKER_UID 65534
+#define AC_WORKER_GID 65534
+#define AC_WORKER_TIMEOUT_SEC 1
+#define AC_WORKER_TIMEOUT_MS (AC_WORKER_TIMEOUT_SEC * 1000 + 500)
+#define AC_WORKER_MAX_STALE 16
+/* Upper bound on one worker's seccomp allowlist (sizes the stack-resident
+ * BPF program). */
+#define AC_WORKER_SECCOMP_MAX_SYSCALLS 64U
+
+/* Workers that missed their reap deadline, swept before every fork.
+ * Exposed for tests only. */
+extern pid_t g_ac_worker_stale_pids[AC_WORKER_MAX_STALE];
+
+/* --- parent side ---------------------------------------------------- */
+
+/* Fork a sandboxed worker running `worker_cmd` and return the parent's
+ * socket end and the child pid.  The caller owns the socket and must
+ * call ac_worker_reap(pid).  Returns 0, or -1 with errno set (EAGAIN
+ * when no stale-reap slot is free). */
+int ac_worker_spawn(const char *worker_cmd, int *sock_out, pid_t *pid_out);
+/* Bounded reap (250 ms); a stuck worker is tracked as stale. */
+void ac_worker_reap(pid_t pid);
+void ac_worker_reap_stale(void);
+int ac_worker_stale_slot_free(void);
+
+/* Absolute-deadline packet I/O on a SEQPACKET socket: each call moves
+ * exactly one whole packet of `len` bytes before `start + deadline_ms`
+ * (CLOCK_MONOTONIC) or fails with errno ETIMEDOUT, EIO or EMSGSIZE. */
+int ac_worker_remaining_ms(const struct timespec *start, uint32_t deadline_ms);
+int ac_worker_send(int sock, const void *buf, size_t len,
+                   const struct timespec *start, uint32_t deadline_ms);
+int ac_worker_recv(int sock, void *buf, size_t len,
+                   const struct timespec *start, uint32_t deadline_ms);
+
+/* Move *fd above 2 (closed-stdio callers recycle 0/1/2).  On failure
+ * returns -1 with *fd unchanged and still owned by the caller. */
+int ac_worker_move_fd_above_2(int *fd);
+
+/* --- child side ----------------------------------------------------- */
+
+/* Sandbox the forked child and fexecve(exe_fd) as
+ * "anticheat <worker_cmd> 3" with an empty environment.  Never returns. */
+_Noreturn void ac_worker_exec(int exe_fd, int sock_fd, const char *worker_cmd);
+/* Worker entry gate: 1 only if sock_fd is 3, an AF_UNIX SOCK_SEQPACKET
+ * socket, and the only open fd.  Call before installing seccomp. */
+int ac_worker_fd_valid(int sock_fd);
+/* Install a kill-process seccomp filter allowing only `allowed` (x86_64;
+ * returns -1 elsewhere or when allowed_count exceeds
+ * AC_WORKER_SECCOMP_MAX_SYSCALLS). */
+int ac_worker_seccomp_install(const int *allowed, size_t allowed_count);
+/* close_range() ENOSYS fallback; exposed for tests. */
+void ac_worker_close_range_enosys(unsigned int first, unsigned int last);
+
+#endif /* AC_WORKER_H */
