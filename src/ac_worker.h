@@ -57,6 +57,10 @@ extern pid_t g_ac_worker_stale_pids[AC_WORKER_MAX_STALE];
  * call ac_worker_reap(pid).  Returns 0, or -1 with errno set (EAGAIN
  * when no stale-reap slot is free). */
 int ac_worker_spawn(const char *worker_cmd, int *sock_out, pid_t *pid_out);
+/* Same, with an RLIMIT_AS ceiling (bytes) set on the worker before exec;
+ * 0 leaves the address space unlimited, exactly like ac_worker_spawn(). */
+int ac_worker_spawn_limited(const char *worker_cmd, unsigned long as_limit,
+                            int *sock_out, pid_t *pid_out);
 /* Bounded reap (250 ms); a stuck worker is tracked as stale. */
 void ac_worker_reap(pid_t pid);
 void ac_worker_reap_stale(void);
@@ -70,6 +74,10 @@ int ac_worker_send(int sock, const void *buf, size_t len,
                    const struct timespec *start, uint32_t deadline_ms);
 int ac_worker_recv(int sock, void *buf, size_t len,
                    const struct timespec *start, uint32_t deadline_ms);
+/* ac_worker_send() that also passes one descriptor (SCM_RIGHTS) with
+ * the packet; the caller keeps its own copy of pass_fd. */
+int ac_worker_send_fd(int sock, const void *buf, size_t len, int pass_fd,
+                      const struct timespec *start, uint32_t deadline_ms);
 
 /* Move *fd above 2 (closed-stdio callers recycle 0/1/2).  On failure
  * returns -1 with *fd unchanged and still owned by the caller. */
@@ -80,6 +88,9 @@ int ac_worker_move_fd_above_2(int *fd);
 /* Sandbox the forked child and fexecve(exe_fd) as
  * "anticheat <worker_cmd> 3" with an empty environment.  Never returns. */
 _Noreturn void ac_worker_exec(int exe_fd, int sock_fd, const char *worker_cmd);
+_Noreturn void ac_worker_exec_limited(int exe_fd, int sock_fd,
+                                      const char *worker_cmd,
+                                      unsigned long as_limit);
 /* Worker entry gate: 1 only if sock_fd is 3, an AF_UNIX SOCK_SEQPACKET
  * socket, and the only open fd.  Call before installing seccomp. */
 int ac_worker_fd_valid(int sock_fd);
@@ -87,6 +98,11 @@ int ac_worker_fd_valid(int sock_fd);
  * returns -1 elsewhere or when allowed_count exceeds
  * AC_WORKER_SECCOMP_MAX_SYSCALLS). */
 int ac_worker_seccomp_install(const int *allowed, size_t allowed_count);
+/* Blocking receive of one packet plus exactly one SCM_RIGHTS descriptor
+ * (worker side, before seccomp).  Returns the packet's true length or
+ * -1; anything but one descriptor is an error and every received
+ * descriptor is closed. */
+ssize_t ac_worker_recv_fd(int sock, void *buf, size_t len, int *fd_out);
 /* close_range() ENOSYS fallback; exposed for tests. */
 void ac_worker_close_range_enosys(unsigned int first, unsigned int last);
 

@@ -303,6 +303,29 @@ untrusted file is ever executed — verified directly, not just reasoned
 about: a constructor planted in a file at an attacker-controlled
 mount-namespace path does not run when the check reads it.
 
+**That ELF parse runs in a sandboxed worker too (#34, #161).** When
+privsep selects split mode (the same `AC_PRIVSEP` setting and startup
+probe as the Vulkan manifest worker below), the section-header, symbol
+table and program-header parse moves out of the privileged daemon. The
+daemon still finds the executable mappings, opens the library through
+`/proc/<pid>/map_files` with its identity check, and reads both the
+reference bytes and the target's memory itself. It passes the worker only
+that open, read-only descriptor (over the socket, `SCM_RIGHTS`) and the
+symbol name. The worker has the same sandbox as the manifest worker plus a
+256 MiB address-space limit, and its own seccomp allowlist lets it only
+`pread()` the descriptor, write one fixed reply, and allocate. The daemon
+validates the reply before using it. A missing symbol or a malformed file
+is inconclusive, exactly as before. A worker cannot hide a hook: the
+daemon compares the reference and the live memory at the same position,
+whatever position the worker names. The one-shot `scan --check-hooks`
+treats a worker failure as inconclusive. The periodic check counts
+worker-failed passes separately from the Vulkan check: in
+`AC_PRIVSEP=auto` mode three consecutive failed passes switch it to
+in-process parsing with a loud warning, and the first pass with a
+successful exchange switches it back. `AC_PRIVSEP=required` never falls
+back. This counter is logged only; it is not yet in the record
+`anticheat status` reads.
+
 Known blind spot, not a bug: this catches in-place byte patching of the
 exported function, not a cheat that intercepts the call via `LD_PRELOAD`
 symbol interposition or a malicious Vulkan layer — those never touch the

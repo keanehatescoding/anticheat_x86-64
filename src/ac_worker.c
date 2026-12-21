@@ -256,10 +256,12 @@ int ac_worker_move_fd_above_2(int *fd)
  * In particular bounding-set removal needs CAP_SETPCAP, which would be
  * lost if bounding were cleared after setresuid().  Every hardening
  * failure _exit()s; none is ignored. */
-_Noreturn void ac_worker_exec(int exe_fd, int sock_fd, const char *worker_cmd)
+_Noreturn void ac_worker_exec_limited(int exe_fd, int sock_fd,
+                                      const char *worker_cmd,
+                                      unsigned long as_limit)
 {
     int cap, last_cap, sig, std_fd;
-    struct rlimit cpu, no_core;
+    struct rlimit cpu, no_core, as;
     struct sigaction default_action;
     sigset_t empty_signal_set;
     char fd_arg[32];
@@ -358,6 +360,15 @@ _Noreturn void ac_worker_exec(int exe_fd, int sock_fd, const char *worker_cmd)
     cpu.rlim_max = AC_WORKER_TIMEOUT_SEC;
     if (setrlimit(RLIMIT_CPU, &cpu) < 0)
         ac_worker_harden_fail();
+    /* Optional address-space ceiling for workers whose legal inputs
+     * can drive large allocations; 0 leaves it unset.  Applied
+     * before exec, so it also bounds the re-exec'd image. */
+    if (as_limit) {
+        as.rlim_cur = (rlim_t)as_limit;
+        as.rlim_max = (rlim_t)as_limit;
+        if (setrlimit(RLIMIT_AS, &as) < 0)
+            ac_worker_harden_fail();
+    }
     (void)alarm(AC_WORKER_TIMEOUT_SEC);
 
     {
@@ -370,6 +381,11 @@ _Noreturn void ac_worker_exec(int exe_fd, int sock_fd, const char *worker_cmd)
      * lookup after privileges are removed.  Only sock_fd survives. */
     (void)fexecve(exe_fd, child_argv, child_envp);
     ac_worker_harden_fail();
+}
+
+_Noreturn void ac_worker_exec(int exe_fd, int sock_fd, const char *worker_cmd)
+{
+    ac_worker_exec_limited(exe_fd, sock_fd, worker_cmd, 0);
 }
 
 /* Raw BPF, kill-process seccomp; no libseccomp dependency.  Architecture
@@ -549,7 +565,8 @@ static int ac_worker_waitpid(pid_t pid, int timeout_ms)
  * socket and must reap (bounded) the pid.  Returns 0 or -1 with errno
  * set (EAGAIN when no stale-reap slot is free, in which case an
  * earlier abandoned worker could not be tracked if we forked). */
-int ac_worker_spawn(const char *worker_cmd, int *sock_out, pid_t *pid_out)
+int ac_worker_spawn_limited(const char *worker_cmd, unsigned long as_limit,
+                            int *sock_out, pid_t *pid_out)
 {
     int socks[2] = { -1, -1 };
     int exe_fd = -1;
@@ -579,7 +596,7 @@ int ac_worker_spawn(const char *worker_cmd, int *sock_out, pid_t *pid_out)
     if (pid == 0) {
         if (close(socks[0]) < 0)
             _exit(126);
-        ac_worker_exec(exe_fd, socks[1], worker_cmd);
+        ac_worker_exec_limited(exe_fd, socks[1], worker_cmd, as_limit);
     }
     close(socks[1]);
     close(exe_fd);
@@ -597,6 +614,11 @@ fail:
         close(exe_fd);
     errno = saved;
     return -1;
+}
+
+int ac_worker_spawn(const char *worker_cmd, int *sock_out, pid_t *pid_out)
+{
+    return ac_worker_spawn_limited(worker_cmd, 0, sock_out, pid_out);
 }
 
 /* Bounded reap shared by both exchanges: closing the socket also
@@ -643,8 +665,37 @@ int ac_worker_remaining_ms(const struct timespec *start, uint32_t deadline_ms)
     return (int)rem_ms;
 }
 
-int ac_worker_send(int sock, const void *buf, size_t len,
-                   const struct timespec *start, uint32_t deadline_ms)
+/* One SCM_RIGHTS descriptor alongside a whole packet. */
+static ssize_t ac_worker_sendmsg_fd(int sock, const void *buf, size_t len,
+                                    int pass_fd)
+{
+    union {
+        char buf[CMSG_SPACE(sizeof(int))];
+        struct cmsghdr align;
+    } ctrl;
+    struct msghdr msg;
+    struct iovec iov;
+    struct cmsghdr *c;
+
+    memset(&ctrl, 0, sizeof(ctrl));
+    memset(&msg, 0, sizeof(msg));
+    iov.iov_base = (void *)buf;
+    iov.iov_len = len;
+    msg.msg_iov = &iov;
+    msg.msg_iovlen = 1;
+    msg.msg_control = ctrl.buf;
+    msg.msg_controllen = sizeof(ctrl.buf);
+    c = CMSG_FIRSTHDR(&msg);
+    c->cmsg_level = SOL_SOCKET;
+    c->cmsg_type = SCM_RIGHTS;
+    c->cmsg_len = CMSG_LEN(sizeof(int));
+    memcpy(CMSG_DATA(c), &pass_fd, sizeof(pass_fd));
+    return sendmsg(sock, &msg, MSG_NOSIGNAL | MSG_DONTWAIT);
+}
+
+static int ac_worker_send_packet(int sock, const void *buf, size_t len,
+                                 int pass_fd, const struct timespec *start,
+                                 uint32_t deadline_ms)
 {
     for (;;) {
         int remaining = ac_worker_remaining_ms(start, deadline_ms);
@@ -679,7 +730,10 @@ int ac_worker_send(int sock, const void *buf, size_t len,
             errno = ETIMEDOUT;
             return -1;
         }
-        n = send(sock, buf, len, MSG_NOSIGNAL | MSG_DONTWAIT);
+        if (pass_fd < 0)
+            n = send(sock, buf, len, MSG_NOSIGNAL | MSG_DONTWAIT);
+        else
+            n = ac_worker_sendmsg_fd(sock, buf, len, pass_fd);
         if (n == (ssize_t)len) {
             /* Resumed after the deadline between the clock check and
              * send(): a full packet still transferred is not a timely
@@ -699,6 +753,22 @@ int ac_worker_send(int sock, const void *buf, size_t len,
             errno = EIO;    /* short packet: stream alignment lost */
         return -1;
     }
+}
+
+int ac_worker_send(int sock, const void *buf, size_t len,
+                   const struct timespec *start, uint32_t deadline_ms)
+{
+    return ac_worker_send_packet(sock, buf, len, -1, start, deadline_ms);
+}
+
+int ac_worker_send_fd(int sock, const void *buf, size_t len, int pass_fd,
+                      const struct timespec *start, uint32_t deadline_ms)
+{
+    if (pass_fd < 0) {
+        errno = EBADF;
+        return -1;
+    }
+    return ac_worker_send_packet(sock, buf, len, pass_fd, start, deadline_ms);
 }
 
 int ac_worker_recv(int sock, void *buf, size_t len,
@@ -761,4 +831,67 @@ int ac_worker_recv(int sock, void *buf, size_t len,
         errno = (n > (ssize_t)len) ? EMSGSIZE : EIO;
         return -1;
     }
+}
+
+/* Worker side: one blocking packet plus at most one SCM_RIGHTS
+ * descriptor.  Returns the packet's true length (MSG_TRUNC, so the
+ * caller's exact-length check rejects an oversized packet) with
+ * *fd_out set to the received descriptor, or -1 when the receive
+ * fails or the control data is anything but exactly one descriptor
+ * (every descriptor that did arrive is closed first). */
+ssize_t ac_worker_recv_fd(int sock, void *buf, size_t len, int *fd_out)
+{
+    union {
+        char buf[CMSG_SPACE(sizeof(int) * 4)];
+        struct cmsghdr align;
+    } ctrl;
+    struct msghdr msg;
+    struct iovec iov;
+    struct cmsghdr *c;
+    int got = -1, extra = 0;
+    ssize_t n;
+
+    *fd_out = -1;
+    memset(&ctrl, 0, sizeof(ctrl));
+    memset(&msg, 0, sizeof(msg));
+    iov.iov_base = buf;
+    iov.iov_len = len;
+    msg.msg_iov = &iov;
+    msg.msg_iovlen = 1;
+    msg.msg_control = ctrl.buf;
+    msg.msg_controllen = sizeof(ctrl.buf);
+    do
+        n = recvmsg(sock, &msg, MSG_TRUNC | MSG_CMSG_CLOEXEC);
+    while (n < 0 && errno == EINTR);
+    if (n < 0)
+        return -1;
+    for (c = CMSG_FIRSTHDR(&msg); c; c = CMSG_NXTHDR(&msg, c)) {
+        size_t nfds, k;
+
+        if (c->cmsg_level != SOL_SOCKET || c->cmsg_type != SCM_RIGHTS ||
+            c->cmsg_len < CMSG_LEN(0)) {
+            extra = 1;
+            continue;
+        }
+        nfds = (c->cmsg_len - CMSG_LEN(0)) / sizeof(int);
+        for (k = 0; k < nfds; k++) {
+            int fd;
+
+            memcpy(&fd, CMSG_DATA(c) + k * sizeof(int), sizeof(fd));
+            if (got < 0 && !extra) {
+                got = fd;
+            } else {
+                extra = 1;
+                (void)close(fd);
+            }
+        }
+    }
+    if (extra || got < 0 || (msg.msg_flags & MSG_CTRUNC)) {
+        if (got >= 0)
+            (void)close(got);
+        errno = EPROTO;
+        return -1;
+    }
+    *fd_out = got;
+    return n;
 }
