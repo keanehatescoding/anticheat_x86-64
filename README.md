@@ -500,8 +500,11 @@ lock) it falls back to its own startup-probe result, labeled as a local
 probe (not the daemon's policy). The daemon holds that lock while the
 record matches its policy, releases it before each attempted update,
 logs failed publications and retries them, and removes a stale record
-when it can. The startup-probe fallback described above remains separate
-from this per-pass policy.
+when it can. A manifest path resolving to the record inode is refused
+(and the lock re-taken), so a symlink planted in a scanned directory
+cannot release the freshness lock by closing that inode. The
+startup-probe fallback described above remains separate from this
+per-pass policy.
 
 **A small, explicitly non-exhaustive allowlist** of common legitimate
 overlay/vendor layer name prefixes (MangoHud, `vkBasalt`, RenderDoc,
@@ -560,8 +563,9 @@ parsed once per pass, while every directory association is preserved:
 a manifest reachable from a home still applies to that home, and a
 system copy still applies to every target. The recorded identity is
 re-verified on the opened file before a shared result is attributed,
-and a readable alias is tried when the selecting spelling cannot be
-opened (magic links stay rejected); if no spelling can supply it, every
+owner associations are kept only for spellings that still match, and a
+readable alias is tried when the selecting spelling cannot be opened
+(magic links stay rejected); if no spelling can supply it, every
 associated directory is marked incomplete and retried. `test.sh` proves this
 baseline-then-growth behavior
 directly: protects a victim with no manifest present yet, confirms the

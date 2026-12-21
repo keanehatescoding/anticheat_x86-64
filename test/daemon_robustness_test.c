@@ -1566,6 +1566,47 @@ static void test_privsep_policy(void)
             g_privsep_state_path = state_path;
         }
         {
+            /* A manifest-shaped symlink to the state record must not
+             * release the freshness lock: POSIX record locks are
+             * process-owned and any close of that inode drops them.
+             * Ordinary manifest symlinks keep working. */
+            char evil[340], good[340], glink[360];
+            char mbuf[AC_MANIFEST_MAX_BYTES + 1];
+            size_t mlen = 0;
+            int mtrunc = 0, is_current = 0;
+
+            CHECK(ac_privsep_state_publish("split", 1, 0, getpid()) == 0,
+                  "state republished for freshness-lock test");
+            snprintf(evil, sizeof(evil), "%s/evil.json", state_dir);
+            snprintf(good, sizeof(good), "%s/good.json", state_dir);
+            snprintf(glink, sizeof(glink), "%s/good-link.json", state_dir);
+            CHECK(symlink(state_path, evil) == 0,
+                  "state record reached through a manifest-shaped symlink");
+            CHECK(ac_periodic_read_manifest(evil, mbuf, &mlen, &mtrunc,
+                                            NULL, NULL, NULL) == 0,
+                  "state record is not read as a manifest");
+            CHECK(state_read_current_from_child(&is_current) == 0 &&
+                  is_current,
+                  "freshness lock survives a manifest open of the record");
+            {
+                FILE *fp = fopen(good, "w");
+
+                if (fp) {
+                    fputs("{\"name\":\"VK_LAYER_LINK\","
+                          "\"library_path\":\"/tmp/x.so\"}", fp);
+                    fclose(fp);
+                }
+            }
+            CHECK(symlink(good, glink) == 0,
+                  "ordinary manifest symlink fixture");
+            CHECK(ac_periodic_read_manifest(glink, mbuf, &mlen, &mtrunc,
+                                            NULL, NULL, NULL) == 1,
+                  "ordinary manifest symlinks still read");
+            unlink(evil);
+            unlink(glink);
+            unlink(good);
+        }
+        {
             /* Published state/lock descriptors must stay above fd 2 when
              * the daemon starts with stdio closed: a stderr warning must
              * not append to the locked record and make status fall back
@@ -2915,8 +2956,11 @@ multi_fail_cleanup:
         if (n == 2 && m) {
             FILE *fp;
 
-            unlink(hfile);
-            fp = fopen(hfile, "w");
+            /* Replace only the system spelling: its owner association
+             * must be withheld, not inherited from the valid home
+             * spelling. */
+            unlink(sfile);
+            fp = fopen(sfile, "w");
             if (fp) {
                 fputs("{\"name\":\"VK_LAYER_REPLACED\","
                       "\"library_path\":\"/tmp/y.so\"}", fp);
@@ -2926,16 +2970,16 @@ multi_fail_cleanup:
             CHECK(ac_periodic_parse_manifests(m, n, 0, &parsed, NULL) == 0 &&
                   parsed.count == 1 &&
                   strcmp(parsed.layers[0].name, "VK_LAYER_SELECTED") == 0 &&
-                  parsed.owners[0] == -1,
-                  "replaced home path is not parsed as the system manifest");
-            CHECK(m[0].read_failed && !m[1].read_failed,
+                  parsed.owners[0] == 0,
+                  "replaced system path does not add an all-target owner");
+            CHECK(!m[0].read_failed && m[1].read_failed,
                   "the replaced spelling leaves its own directory "
                   "incomplete");
             ac_periodic_parsed_free(&parsed);
             /* With no readable path left, the whole identity group is
-             * marked instead of silently claiming the system layer was
+             * marked instead of silently claiming the manifest was
              * observed. */
-            unlink(sfile);
+            unlink(hfile);
             ac_periodic_clear_read_marks(m, n);
             memset(&parsed, 0, sizeof(parsed));
             CHECK(ac_periodic_parse_manifests(m, n, 0, &parsed, NULL) == 0 &&

@@ -4613,13 +4613,40 @@ static char g_privsep_state_lock_path[PATH_MAX];
  * inherited across fork(), so resolver/worker children can never keep an
  * invalidated record looking current. */
 static int g_privsep_state_cur_fd = -1;
+/* Identity of the record inode carrying the freshness lock.  Manifest
+ * reads must never close a descriptor for this inode: POSIX record locks
+ * are process-owned and any close releases them. */
+static dev_t g_privsep_state_dev;
+static ino_t g_privsep_state_ino;
+static int g_privsep_state_id_valid;
 
 static void ac_privsep_state_invalidate(void)
 {
+    g_privsep_state_id_valid = 0;
     if (g_privsep_state_cur_fd >= 0) {
         close(g_privsep_state_cur_fd);
         g_privsep_state_cur_fd = -1;
     }
+}
+
+/* Re-take the freshness write lock after a close that may have dropped
+ * it (a manifest path resolving to the record inode).  A failure means
+ * the record can no longer be proven current, so stop advertising it. */
+static void ac_privsep_state_reassert_lock(void)
+{
+    struct flock fl;
+    int r;
+
+    if (g_privsep_state_cur_fd < 0 || !g_privsep_state_id_valid)
+        return;
+    memset(&fl, 0, sizeof(fl));
+    fl.l_type = F_WRLCK;
+    fl.l_whence = SEEK_SET;
+    do {
+        r = fcntl(g_privsep_state_cur_fd, F_SETLK, &fl);
+    } while (r < 0 && errno == EINTR);
+    if (r < 0)
+        ac_privsep_state_invalidate();
 }
 
 static int ac_privsep_state_lock(void)
@@ -4860,6 +4887,15 @@ static int ac_privsep_state_publish(const char *mode_name,
         unlink(tmp_path);
         errno = saved;
         goto publish_failed;
+    }
+    {
+        struct stat st;
+
+        if (fstat(fd, &st) == 0) {
+            g_privsep_state_dev = st.st_dev;
+            g_privsep_state_ino = st.st_ino;
+            g_privsep_state_id_valid = 1;
+        }
     }
     g_privsep_state_cur_fd = fd;
     return 0;
@@ -7994,73 +8030,83 @@ fail:
     return -1;
 }
 
-/* Read one manifest under exactly the single-shot scan's rules
- * (ac_open_regular follow + regular-file gate, same 64 KiB read cap
- * and one-byte-past truncation probe).  Returns 1 when usable
- * content was read, 0 to skip this manifest (vanished, not a regular
- * file (including a Unix socket, which open(2) rejects with ENXIO),
- * or empty: nothing to observe), or -1 when reading failed for
- * a reason that means the manifest was NOT observed (I/O error, fd or
- * memory exhaustion, permission): the caller must not count it as
- * examined. */
-static int ac_periodic_read_manifest(const char *path, char *buf,
-                                     size_t *len_out, int *truncated_out,
-                                     dev_t *dev_out, ino_t *ino_out,
-                                     int *open_errno_out)
+/* Open one manifest under exactly the single-shot scan's rules
+ * (ac_open_regular follow + regular-file gate).  Returns the descriptor,
+ * or -1 when this path contributes nothing; *hard_out distinguishes a
+ * failure that must leave coverage incomplete from a vanished,
+ * non-regular or empty entry.  *open_errno_out carries the open error
+ * for the group logic (a magic link is a deliberate refusal, not a
+ * vanished file). */
+static int ac_periodic_open_manifest(const char *path, dev_t *dev_out,
+                                     ino_t *ino_out, int *open_errno_out,
+                                     int *hard_out)
 {
     int fd = ac_open_regular(AT_FDCWD, path, O_RDONLY, AC_OPEN_FOLLOW);
-    size_t used = 0;
-    int truncated = 0;
+    struct stat st;
 
-    *truncated_out = 0;
-    if (dev_out)
-        *dev_out = (dev_t)-1;
-    if (ino_out)
-        *ino_out = (ino_t)-1;
-    if (open_errno_out)
-        *open_errno_out = 0;
+    *dev_out = (dev_t)-1;
+    *ino_out = (ino_t)-1;
+    *open_errno_out = 0;
+    *hard_out = 0;
     if (fd < 0) {
         int open_errno = errno;
 
-        if (open_errno_out)
-            *open_errno_out = open_errno;
+        *open_errno_out = open_errno;
         if (open_errno == ENOENT || open_errno == ENOTDIR ||
             open_errno == ELOOP || open_errno == EINVAL)
-            return 0;
+            return -1;
         if (open_errno == ENXIO) {
             /* open(2) on a Unix-domain socket (or a device node with no
              * backing device) fails with ENXIO before ac_open_regular()
-             * reaches its fstat()/S_ISREG gate, so it never gets the
-             * EINVAL "not a regular file" skip.  Confirm the entry really
+             * reaches its fstat()/S_ISREG gate.  Confirm the entry really
              * is non-regular (stat follows symlinks, like the open did)
              * and skip it; a regular file that fails with ENXIO is a
              * genuine open error and must still leave coverage
              * incomplete. */
-            struct stat st;
-
-            if (stat(path, &st) == 0)
-                return S_ISREG(st.st_mode) ? -1 : 0;
+            if (stat(path, &st) == 0) {
+                if (S_ISREG(st.st_mode))
+                    *hard_out = 1;
+                return -1;
+            }
             if (errno == ENOENT || errno == ENOTDIR || errno == ELOOP)
-                return 0;
+                return -1;
         }
-        errno = open_errno;
+        *hard_out = 1;
         return -1;
     }
-    if (dev_out || ino_out) {
-        struct stat st;
+    if (fstat(fd, &st) < 0) {
+        int saved = errno;
 
-        if (fstat(fd, &st) < 0) {
-            int saved = errno;
-
-            close(fd);
-            errno = saved;
-            return -1;
-        }
-        if (dev_out)
-            *dev_out = st.st_dev;
-        if (ino_out)
-            *ino_out = st.st_ino;
+        close(fd);
+        errno = saved;
+        *hard_out = 1;
+        return -1;
     }
+    /* A manifest path can be an ordinary symlink to the daemon's own
+     * published state record.  Reading it is harmless, but closing any
+     * descriptor for that inode releases the process-owned freshness
+     * lock, so refuse it and make sure the lock is held. */
+    if (g_privsep_state_id_valid &&
+        st.st_dev == g_privsep_state_dev &&
+        st.st_ino == g_privsep_state_ino) {
+        close(fd);
+        ac_privsep_state_reassert_lock();
+        return -1;
+    }
+    *dev_out = st.st_dev;
+    *ino_out = st.st_ino;
+    return fd;
+}
+
+/* Read one opened manifest, closing fd.  Returns 1 when usable content
+ * was read, 0 for an empty file, or -1 on a read error. */
+static int ac_periodic_read_fd(int fd, char *buf, size_t *len_out,
+                               int *truncated_out)
+{
+    size_t used = 0;
+    int truncated = 0;
+
+    *truncated_out = 0;
     /* Accumulate until true EOF or the byte cap: a positive short read
      * is not EOF, and treating it as one would mark a manifest complete
      * from a prefix the parser never saw. */
@@ -8111,6 +8157,30 @@ static int ac_periodic_read_manifest(const char *path, char *buf,
     *len_out = used;
     *truncated_out = truncated;
     return 1;
+}
+
+/* Path-level wrapper kept for callers (and tests) that do not need the
+ * group logic. */
+__attribute__((unused))
+static int ac_periodic_read_manifest(const char *path, char *buf,
+                                     size_t *len_out, int *truncated_out,
+                                     dev_t *dev_out, ino_t *ino_out,
+                                     int *open_errno_out)
+{
+    dev_t dev;
+    ino_t ino;
+    int open_errno = 0, hard = 0;
+    int fd = ac_periodic_open_manifest(path, &dev, &ino, &open_errno, &hard);
+
+    if (dev_out)
+        *dev_out = dev;
+    if (ino_out)
+        *ino_out = ino;
+    if (open_errno_out)
+        *open_errno_out = open_errno;
+    if (fd < 0)
+        return hard ? -1 : 0;
+    return ac_periodic_read_fd(fd, buf, len_out, truncated_out);
 }
 
 struct ac_periodic_parsed {
@@ -8204,87 +8274,86 @@ static void ac_periodic_mark_identity_group(
     }
 }
 
-/* Open and read one selected path, refusing to hand back a different
- * file than the one selection identified.  *observed_out is set only
- * when the path was opened and (when known) matched that identity -- an
- * empty file counts as observed, an unopenable or replaced one does
- * not.  *hard_out reports a failure that must leave coverage incomplete
- * when no path in the group can supply the manifest. */
-static int ac_periodic_read_checked(struct ac_periodic_manifest *m,
-                                    char *buf, size_t *len_out,
-                                    int *truncated_out, int *observed_out,
-                                    int *hard_out)
-{
-    dev_t dev;
-    ino_t ino;
-    int open_errno = 0;
-    int rd;
-
-    *observed_out = 0;
-    rd = ac_periodic_read_manifest(m->path, buf, len_out, truncated_out,
-                                   &dev, &ino, &open_errno);
-    if (rd < 0) {
-        m->io_failed = 1;
-        m->read_failed = 1;
-        *hard_out = 1;
-        return rd;
-    }
-    if (dev == (dev_t)-1) {
-        /* Nothing was opened through this spelling.  A magic link of a
-         * manifest selection did identify is not a vanished file: it is
-         * a path this reader deliberately refuses. */
-        if (open_errno == ELOOP && m->has_identity)
-            *hard_out = 1;
-        return 0;
-    }
-    if (m->has_identity &&
-        (dev != m->identity_dev || ino != m->identity_ino)) {
-        /* The pathname now names another file: never parse or attribute
-         * it under the selected manifest's owners. */
-        m->io_failed = 1;
-        m->read_failed = 1;
-        *hard_out = 1;
-        return 0;
-    }
-    *observed_out = 1;
-    return rd;
-}
-
-/* Read one primary, preferring its own path and falling back to the
- * alias paths selected for the same inode.  A path that cannot supply
- * the selected manifest leaves its directory incomplete; if no path
- * can, the whole identity group is marked for retry instead of being
- * silently counted as observed. */
+/* Open and validate every spelling that contributed to one selected
+ * manifest before accepting the shared result.  Each spelling is
+ * checked against the identity recorded at selection: a replaced or
+ * unreadable spelling withholds its owner association and leaves its
+ * own directory incomplete, while the content is read once through the
+ * first spelling that still identifies the manifest. */
 static int ac_periodic_read_primary(
     struct ac_periodic_manifest *manifests, unsigned int nmanifests,
     unsigned int primary, char *buf, size_t *len_out, int *truncated_out)
 {
     unsigned int i;
-    int observed = 0, hard = 0;
+    uint64_t mask = 0;
+    int system = 0, hard = 0, kept = -1;
     int rd;
 
-    rd = ac_periodic_read_checked(&manifests[primary], buf, len_out,
-                                  truncated_out, &observed, &hard);
-    if (observed)
-        return rd;
-    if (manifests[primary].has_identity) {
-        for (i = 0; i < nmanifests; i++) {
-            int alias_observed = 0;
+    for (i = 0; i < nmanifests; i++) {
+        struct ac_periodic_manifest *m;
+        dev_t dev;
+        ino_t ino;
+        int open_errno = 0, this_hard = 0;
+        int fd;
 
-            if (manifests[i].alias_of != primary + 1)
-                continue;
-            rd = ac_periodic_read_checked(&manifests[i], buf, len_out,
-                                          truncated_out, &alias_observed,
-                                          &hard);
-            if (alias_observed)
-                return rd;
-            if (rd < 0)
-                break;
+        if (i == primary)
+            m = &manifests[primary];
+        else if (manifests[i].alias_of == primary + 1)
+            m = &manifests[i];
+        else
+            continue;
+        fd = ac_periodic_open_manifest(m->path, &dev, &ino, &open_errno,
+                                       &this_hard);
+        if (fd < 0) {
+            if (this_hard) {
+                /* Unreadable: this spelling cannot supply the
+                 * selection, so its directory is incomplete. */
+                m->io_failed = 1;
+                m->read_failed = 1;
+                hard = 1;
+            } else if (open_errno == ELOOP && m->has_identity) {
+                /* A magic link is refused by policy, not retried; if no
+                 * other spelling can supply the manifest, the group is
+                 * marked incomplete below. */
+                hard = 1;
+            }
+            continue;
         }
+        if (m->has_identity &&
+            (dev != m->identity_dev || ino != m->identity_ino)) {
+            /* Replaced after selection: withhold its owner association
+             * and leave its directory incomplete. */
+            m->io_failed = 1;
+            m->read_failed = 1;
+            close(fd);
+            hard = 1;
+            continue;
+        }
+        if (m->owner_home < 0)
+            system = 1;
+        else if (m->owner_home < AC_MAX_PROTS)
+            mask |= (uint64_t)1 << (unsigned int)m->owner_home;
+        if (kept < 0)
+            kept = fd;
+        else
+            close(fd);
     }
-    if (hard)
+    if (kept < 0) {
+        if (hard)
+            ac_periodic_mark_identity_group(manifests, nmanifests,
+                                            primary, 1);
+        return 0;
+    }
+    /* Keep only the associations whose spelling still identifies the
+     * selected manifest when the result is accepted. */
+    manifests[primary].owner_mask = mask;
+    manifests[primary].owner_system = system;
+    rd = ac_periodic_read_fd(kept, buf, len_out, truncated_out);
+    if (rd < 0)
         ac_periodic_mark_identity_group(manifests, nmanifests, primary, 1);
-    return rd < 0 ? rd : 0;
+    else if (*truncated_out)
+        ac_periodic_mark_identity_group(manifests, nmanifests, primary, 0);
+    return rd;
 }
 
 /* Parse every enumerated manifest once, in batches of
