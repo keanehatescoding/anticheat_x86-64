@@ -1606,7 +1606,7 @@ static void test_privsep_policy(void)
             unlink(glink);
             unlink(good);
         }
-        {
+        do {
             /* If the freshness lock cannot be re-taken because another
              * permitted reader holds a conflicting lock, the record is
              * invalidated but a retry is scheduled: status must not stay
@@ -1619,7 +1619,10 @@ static void test_privsep_policy(void)
             CHECK(ac_privsep_state_publish("split", 1, 0, getpid()) == 0,
                   "state republished for reassert-retry test");
             ac_privsep_state_invalidate();
-            CHECK(pipe(pfd) == 0, "reassert-retry test pipe");
+            if (pipe(pfd) != 0) {
+                CHECK(0, "reassert-retry test pipe");
+                break;
+            }
             fflush(NULL);
             cpid = fork();
             if (cpid == 0) {
@@ -1676,8 +1679,8 @@ static void test_privsep_policy(void)
                       g_privsep_state_cur_fd >= 0,
                       "scheduled retry republishes the policy record");
             }
-        }
-        {
+        } while (0);
+        do {
             /* Published state/lock descriptors must stay above fd 2 when
              * the daemon starts with stdio closed: a stderr warning must
              * not append to the locked record and make status fall back
@@ -1690,7 +1693,10 @@ static void test_privsep_policy(void)
             snprintf(cpath, sizeof(cpath), "%s/closed_stdio.state",
                      state_dir);
             snprintf(clpath, sizeof(clpath), "%s.lock", cpath);
-            CHECK(pipe(pfd) == 0, "state fd-floor test pipe");
+            if (pipe(pfd) != 0) {
+                CHECK(0, "state fd-floor test pipe");
+                break;
+            }
             fflush(NULL);
             cpid = fork();
             if (cpid == 0) {
@@ -1737,8 +1743,8 @@ static void test_privsep_policy(void)
                   "above fd 2");
             unlink(cpath);
             unlink(clpath);
-        }
-        {
+        } while (0);
+        do {
             /* With fd 2 closed after the lock descriptor already exists,
              * the record temporary used to take fd 2 and a stderr warning
              * appended text to the published inode. */
@@ -1750,7 +1756,10 @@ static void test_privsep_policy(void)
             snprintf(cpath, sizeof(cpath), "%s/stderr_closed.state",
                      state_dir);
             snprintf(clpath, sizeof(clpath), "%s.lock", cpath);
-            CHECK(pipe(pfd) == 0, "state stderr-closed test pipe");
+            if (pipe(pfd) != 0) {
+                CHECK(0, "state stderr-closed test pipe");
+                break;
+            }
             fflush(NULL);
             cpid = fork();
             if (cpid == 0) {
@@ -1807,7 +1816,7 @@ static void test_privsep_policy(void)
                   "record does not take stderr fd 2 and stays readable");
             unlink(cpath);
             unlink(clpath);
-        }
+        } while (0);
         ac_privsep_state_invalidate();
         if (g_privsep_state_lock_fd >= 0) {
             close(g_privsep_state_lock_fd);
