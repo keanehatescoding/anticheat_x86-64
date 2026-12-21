@@ -3934,9 +3934,14 @@ static void test_worker_recv_fd(void)
     }
     fd = open("/proc/self/exe", O_RDONLY | O_CLOEXEC);
     clock_gettime(CLOCK_MONOTONIC, &start);
-    CHECK(fd >= 0 &&
-          ac_worker_send_fd(sv[0], pkt, sizeof(pkt), fd, &start, 1000) == 0,
-          "ac_worker_send_fd sends one packet with one descriptor");
+    /* Each exchange gets its own deadline, and a failed send ends the
+     * test before the blocking receive could wait forever. */
+    if (fd < 0 ||
+        ac_worker_send_fd(sv[0], pkt, sizeof(pkt), fd, &start, 1000) != 0) {
+        CHECK(0, "ac_worker_send_fd sends one packet with one descriptor");
+        goto out;
+    }
+    CHECK(1, "ac_worker_send_fd sends one packet with one descriptor");
     memset(got, 0, sizeof(got));
     n = ac_worker_recv_fd(sv[1], got, sizeof(got), &rfd);
     CHECK(n == (ssize_t)sizeof(pkt) && memcmp(got, pkt, sizeof(pkt)) == 0 &&
@@ -3946,8 +3951,12 @@ static void test_worker_recv_fd(void)
     if (rfd >= 0)
         close(rfd);
 
-    CHECK(ac_worker_send(sv[0], pkt, sizeof(pkt), &start, 1000) == 0,
-          "plain packet without a descriptor sent");
+    clock_gettime(CLOCK_MONOTONIC, &start);
+    if (ac_worker_send(sv[0], pkt, sizeof(pkt), &start, 1000) != 0) {
+        CHECK(0, "plain packet without a descriptor sent");
+        goto out;
+    }
+    CHECK(1, "plain packet without a descriptor sent");
     rfd = -1;
     errno = 0;
     CHECK(ac_worker_recv_fd(sv[1], got, sizeof(got), &rfd) < 0 &&
@@ -3979,8 +3988,11 @@ static void test_worker_recv_fd(void)
         c->cmsg_type = SCM_RIGHTS;
         c->cmsg_len = CMSG_LEN(sizeof(two));
         memcpy(CMSG_DATA(c), two, sizeof(two));
-        CHECK(sendmsg(sv[0], &msg, 0) == (ssize_t)sizeof(pkt),
-              "packet with two descriptors sent");
+        if (sendmsg(sv[0], &msg, MSG_DONTWAIT) != (ssize_t)sizeof(pkt)) {
+            CHECK(0, "packet with two descriptors sent");
+            goto out;
+        }
+        CHECK(1, "packet with two descriptors sent");
         before = elf_test_count_fds();
         rfd = -1;
         errno = 0;
@@ -3991,6 +4003,7 @@ static void test_worker_recv_fd(void)
         CHECK(before >= 0 && before == after,
               "refused descriptors are all closed (no fd leak)");
     }
+out:
     if (fd >= 0)
         close(fd);
     close(sv[0]);
@@ -4018,8 +4031,8 @@ static int fake_elf_worker_find(int fd, const char *symbol,
     return g_fake_elf_rc;
 }
 
-/* One periodic render-hook pass making `parses` routed lookups.
- * Returns the last routed result. */
+/* One periodic render-hook pass making `parses` routed lookups for
+ * one protected process.  Returns the last routed result. */
 static int elf_policy_pass(int fd, int parses, struct ac_elf_loc *loc)
 {
     uint64_t size = 0;
@@ -4027,9 +4040,20 @@ static int elf_policy_pass(int fd, int parses, struct ac_elf_loc *loc)
 
     ac_elf_render_pass_begin();
     for (i = 0; i < parses; i++)
-        rc = ac_elf_find_symbol_routed(fd, "puts", loc, &size);
+        rc = ac_elf_find_symbol_routed(100, fd, "puts", loc, &size);
     ac_elf_render_pass_end();
     return rc;
+}
+
+/* Injected worker that fails for the first `n` calls, then succeeds. */
+static int g_fake_elf_fail_first;
+
+static int fake_elf_worker_fail_first(int fd, const char *symbol,
+                                      struct ac_elf_loc *loc,
+                                      uint64_t *size_out)
+{
+    g_fake_elf_rc = g_fake_elf_calls < g_fake_elf_fail_first ? -2 : 0;
+    return fake_elf_worker_find(fd, symbol, loc, size_out);
 }
 
 static void test_elf_render_policy(void)
@@ -4068,7 +4092,7 @@ static void test_elf_render_policy(void)
     {
         uint64_t size = 0;
 
-        rc = ac_elf_find_symbol_routed(fd, "puts", &loc, &size);
+        rc = ac_elf_find_symbol_routed(100, fd, "puts", &loc, &size);
     }
     CHECK(rc == -1 && g_fake_elf_calls == 1 &&
           g_elf_privsep_policy.consecutive_failures == 0,
@@ -4118,6 +4142,48 @@ static void test_elf_render_policy(void)
     rc = elf_policy_pass(fd, 1, &loc);
     CHECK(rc == -1 && g_elf_privsep_policy.consecutive_failures == 0,
           "an ELF no-match reply counts as a healthy exchange");
+
+    /* A failure is contained to its own process: the same process's
+     * later lookups skip the worker, other processes still try it, and
+     * the policy steps once for the pass. */
+    memset(&g_elf_privsep_policy, 0, sizeof(g_elf_privsep_policy));
+    g_elf_worker_find_fn = fake_elf_worker_fail_first;
+    g_fake_elf_fail_first = 1;
+    g_fake_elf_calls = 0;
+    {
+        uint64_t size = 0;
+        int a1, a2, b1, c1;
+
+        ac_elf_render_pass_begin();
+        a1 = ac_elf_find_symbol_routed(100, fd, "puts", &loc, &size);
+        a2 = ac_elf_find_symbol_routed(100, fd, "puts", &loc, &size);
+        b1 = ac_elf_find_symbol_routed(200, fd, "puts", &loc, &size);
+        c1 = ac_elf_find_symbol_routed(300, fd, "puts", &loc, &size);
+        ac_elf_render_pass_end();
+        CHECK(a1 == -1 && a2 == -1 && b1 == 0 && c1 == 0 &&
+              g_fake_elf_calls == 3,
+              "ELF worker failure for one process does not skip the "
+              "worker for other processes in the pass");
+        CHECK(g_elf_privsep_policy.consecutive_failures == 1,
+              "a pass with a contained ELF failure still counts as one "
+              "failed pass");
+
+        /* Every process failing: each tries once, the policy still
+         * steps once. */
+        g_fake_elf_fail_first = 100;
+        g_fake_elf_calls = 0;
+        ac_elf_render_pass_begin();
+        a1 = ac_elf_find_symbol_routed(100, fd, "puts", &loc, &size);
+        a2 = ac_elf_find_symbol_routed(100, fd, "puts", &loc, &size);
+        b1 = ac_elf_find_symbol_routed(200, fd, "puts", &loc, &size);
+        ac_elf_render_pass_end();
+        CHECK(a1 == -1 && a2 == -1 && b1 == -1 && g_fake_elf_calls == 2 &&
+              g_elf_privsep_policy.consecutive_failures == 2,
+              "every process failing: one worker try each, one policy "
+              "step per pass");
+    }
+    g_elf_worker_find_fn = fake_elf_worker_find;
+    memset(&g_elf_privsep_policy, 0, sizeof(g_elf_privsep_policy));
 
     /* Required mode never falls back. */
     setenv(AC_PRIVSEP_ENV, "required", 1);

@@ -315,9 +315,16 @@ symbol name. The worker has the same sandbox as the manifest worker plus a
 256 MiB address-space limit, and its own seccomp allowlist lets it only
 `pread()` the descriptor, write one fixed reply, and allocate. The daemon
 validates the reply before using it. A missing symbol or a malformed file
-is inconclusive, exactly as before. A worker cannot hide a hook: the
-daemon compares the reference and the live memory at the same position,
-whatever position the worker names. The one-shot `scan --check-hooks`
+is inconclusive, exactly as before. Trust limit: the daemon does not
+verify that the offset the worker returns really is the requested
+symbol, so a lying worker could point the check at other, unchanged
+bytes of the same library and hide a hook (or at changed bytes and fake
+one). Making the worker lie requires a crafted library, the worker's
+only input, and a target that maps a crafted library already defeats
+this check without any exploit (the hook can live in the file itself),
+so the worker adds no new evasion; it removes root code execution from a
+parser bug. The check detects in-memory patching of an honestly mapped
+library. The one-shot `scan --check-hooks`
 treats a worker failure as inconclusive. The periodic check counts
 worker-failed passes separately from the Vulkan check: in
 `AC_PRIVSEP=auto` mode three consecutive failed passes switch it to

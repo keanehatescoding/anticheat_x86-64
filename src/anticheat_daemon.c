@@ -126,7 +126,7 @@ static const char *ac_privsep_mode_str(void);
 static void ac_privsep_reset_for_test(void);
 /* #161 ELF symbol worker (implementation alongside the Vulkan worker). */
 struct ac_elf_loc;
-static int ac_elf_find_symbol_routed(int fd, const char *symbol,
+static int ac_elf_find_symbol_routed(int pid, int fd, const char *symbol,
                                      struct ac_elf_loc *loc,
                                      uint64_t *size_out);
 static void ac_elf_render_pass_begin(void);
@@ -1611,7 +1611,7 @@ static int load_render_reference(int pid, const struct ac_render_map *m,
         if (fl >= 0)
             (void)fcntl(fd, F_SETFL, fl & ~O_NONBLOCK);
     }
-    if (ac_elf_find_symbol_routed(fd, symbol, loc, &size) != 0) {
+    if (ac_elf_find_symbol_routed(pid, fd, symbol, loc, &size) != 0) {
         close(fd);
         return -1;
     }
@@ -5973,10 +5973,23 @@ static void ac_privsep_publish_state(void)
 /* replies with where the symbol lives.                                */
 /*                                                                      */
 /* Every parse failure, a missing symbol included, stays inconclusive, */
-/* exactly as in-process.  A worker that lies can only point the check */
-/* at other bytes of the same file: the parent reads both the          */
-/* reference and the target's memory at that position, so it cannot   */
-/* hide a hook (a false "hooked" verdict is accepted, #161).           */
+/* exactly as in-process.                                               */
+/*                                                                      */
+/* Trust limit (#161): the parent checks the reply's shape and that    */
+/* file_off lies inside the reported segment, but it does NOT verify   */
+/* that file_off is the requested symbol.  A worker that lies can      */
+/* point the check at any other bytes of the same file: at unchanged   */
+/* code (hiding a hook on the real function) or at bytes that differ   */
+/* in memory (a false "hooked").  Accepted, because the only way to    */
+/* make a worker lie is a crafted library: each worker is a fresh      */
+/* process whose only input is that file (the symbol names are fixed   */
+/* constants), and the target controls which file it maps.  A target   */
+/* that maps a crafted library already defeats this check with no      */
+/* exploit at all -- it can carry the hook in the file itself (file    */
+/* and memory then match), or point the section headers, which the     */
+/* loader ignores, at a decoy -- so worker compromise adds no new      */
+/* evasion; what it no longer gets is code execution as root.  This    */
+/* check detects in-memory patching of an honestly mapped library.     */
 /* ------------------------------------------------------------------ */
 
 #define AC_ELF_WORKER_CMD "__ac_elf_symbol_worker"
@@ -6168,9 +6181,13 @@ static int (*g_elf_worker_find_fn)(int, const char *, struct ac_elf_loc *,
  * with the same rule -- a warning on every failed pass and, in auto
  * mode only, monolithic parsing after three consecutive failed passes;
  * the first pass with a successful exchange restores split parsing.
- * One worker failure decides the whole pass: later parses in that
- * pass do not retry the worker (each failure can cost the full
- * exchange deadline), they follow the action the failure selected.
+ * The first worker failure of a pass steps the policy once.  If that
+ * selects fallback, the rest of the pass parses in-process.  Otherwise
+ * the failure is contained to its own protected process: that
+ * process's remaining lookups in the pass are inconclusive without
+ * retrying (each failure can cost the full exchange deadline), while
+ * every other process still gets its own worker attempt, so one
+ * target's failing library cannot leave the others unchecked.
  * Not published to privsep.state in this slice (log only; the record
  * format changes once, with the #142 item). */
 static struct ac_privsep_policy_state g_elf_privsep_policy;
@@ -6178,6 +6195,7 @@ static struct ac_privsep_policy_state g_elf_privsep_policy;
 static struct {
     int active;             /* inside check_render_hooks_periodic() */
     int failed;             /* a worker failure already stepped policy */
+    int failed_pid;         /* process whose lookup failed most recently */
     int action;             /* AC_PRIVSEP_POLICY_* chosen by that step */
     int exchanged;          /* at least one valid worker reply */
     int before_consec;
@@ -6232,17 +6250,18 @@ static int ac_elf_render_pass_failed(int err)
  * 0 found, -1 inconclusive.  Outside a periodic pass (the one-shot
  * `scan --check-hooks`) a worker failure is simply inconclusive, like
  * the one-shot Vulkan worker; inside one it feeds the pass policy. */
-static int ac_elf_find_symbol_routed(int fd, const char *symbol,
+static int ac_elf_find_symbol_routed(int pid, int fd, const char *symbol,
                                      struct ac_elf_loc *loc,
                                      uint64_t *size_out)
 {
     if (ac_privsep_use_worker()) {
-        int rc;
+        int rc, action;
 
         if (g_elf_pass.active && g_elf_pass.failed) {
-            if (g_elf_pass.action != AC_PRIVSEP_POLICY_FALLBACK)
+            if (g_elf_pass.action == AC_PRIVSEP_POLICY_FALLBACK)
+                return elf_find_symbol_offset(fd, symbol, loc, size_out);
+            if (pid == g_elf_pass.failed_pid)
                 return -1;
-            return elf_find_symbol_offset(fd, symbol, loc, size_out);
         }
         rc = g_elf_worker_find_fn(fd, symbol, loc, size_out);
         if (rc != -2) {
@@ -6252,7 +6271,10 @@ static int ac_elf_find_symbol_routed(int fd, const char *symbol,
         }
         if (!g_elf_pass.active)
             return -1;
-        if (ac_elf_render_pass_failed(errno) != AC_PRIVSEP_POLICY_FALLBACK)
+        g_elf_pass.failed_pid = pid;
+        action = g_elf_pass.failed ? g_elf_pass.action
+                                   : ac_elf_render_pass_failed(errno);
+        if (action != AC_PRIVSEP_POLICY_FALLBACK)
             return -1;
     }
     return elf_find_symbol_offset(fd, symbol, loc, size_out);
