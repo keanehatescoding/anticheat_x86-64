@@ -3151,6 +3151,48 @@ multi_fail_cleanup:
     }
 
     {
+        /* An entry whose identity cannot be established is not admitted
+         * as a primary: a later spelling of the same inode would then be
+         * counted twice.  Its directory is marked incomplete and its
+         * cursor moves past it. */
+        char root[] = "/tmp/ac_periodic_noid_XXXXXX";
+        char d[300], p[400], link[400];
+        struct ac_periodic_dir_spec spec;
+        struct ac_periodic_manifest *m = NULL;
+        struct ac_periodic_dir_info *inf = NULL;
+        unsigned int n = 0, k;
+
+        CHECK(mkdtemp(root) != NULL, "no-identity test root");
+        snprintf(d, sizeof(d), "%s", root);
+        snprintf(p, sizeof(p), "%s/ok.json", d);
+        snprintf(link, sizeof(link), "%s/dangling.json", d);
+        {
+            FILE *fp = fopen(p, "w");
+
+            if (fp) {
+                fputs("{\"name\":\"VK_LAYER_OK\","
+                      "\"library_path\":\"/tmp/x.so\"}", fp);
+                fclose(fp);
+            }
+        }
+        CHECK(symlink("nowhere", link) == 0, "dangling manifest fixture");
+        spec.dir = d; spec.owner_home = -1; spec.owned = 0;
+        CHECK(ac_periodic_enumerate_manifests(&spec, 1, &m, &n, &inf) == 0 &&
+              n == 1 && inf && inf[0].io_failed,
+              "stat-failed manifest is skipped and marks coverage "
+              "incomplete");
+        if (m) {
+            for (k = 0; k < n; k++)
+                free(m[k].path);
+            free(m);
+        }
+        free(inf);
+        unlink(link);
+        unlink(p);
+        rmdir(root);
+    }
+
+    {
         /* Rotated partial-coverage passes must not lower a per-pid
          * baseline: with the sample 1 -> 0 -> 1 (the unknown layer
          * omitted on the middle pass) no growth may be reported, while

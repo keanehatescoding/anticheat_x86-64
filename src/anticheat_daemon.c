@@ -7723,6 +7723,8 @@ static int ac_periodic_enumerate_manifests(
         ino_t ino;
         int valid;
     } *selected_ids = NULL;
+    long *last_cookies;
+    int *have_last_cookie;
     unsigned int i, taken = 0, nprim = 0, stored_total = 0, cap;
     int saved = 0;
 
@@ -7735,8 +7737,10 @@ static int ac_periodic_enumerate_manifests(
     dir_cursors = calloc(nspec ? nspec : 1, sizeof(*dir_cursors));
     stored_counts = calloc(nspec ? nspec : 1, sizeof(*stored_counts));
     cursors = calloc(nspec ? nspec : 1, sizeof(*cursors));
+    last_cookies = calloc(nspec ? nspec : 1, sizeof(*last_cookies));
+    have_last_cookie = calloc(nspec ? nspec : 1, sizeof(*have_last_cookie));
     if (!infos || !stored || !seen_index || !dir_cursors ||
-        !stored_counts || !cursors) {
+        !stored_counts || !cursors || !last_cookies || !have_last_cookie) {
         saved = ENOMEM;
         goto fail;
     }
@@ -7920,18 +7924,33 @@ static int ac_periodic_enumerate_manifests(
                 continue;
             idx = cursors[i];
             path = stored[i][idx].path;
-            if (stat(path, &st) == 0 && S_ISREG(st.st_mode)) {
-                unsigned int p;
+            if (stat(path, &st) == 0) {
+                if (S_ISREG(st.st_mode)) {
+                    unsigned int p;
 
-                have_id = 1;
-                for (p = 0; p < nprim; p++) {
-                    if (selected_ids[p].valid &&
-                        selected_ids[p].dev == st.st_dev &&
-                        selected_ids[p].ino == st.st_ino) {
-                        dup = selected_ids[p].index;
-                        break;
+                    have_id = 1;
+                    for (p = 0; p < nprim; p++) {
+                        if (selected_ids[p].valid &&
+                            selected_ids[p].dev == st.st_dev &&
+                            selected_ids[p].ino == st.st_ino) {
+                            dup = selected_ids[p].index;
+                            break;
+                        }
                     }
                 }
+            } else {
+                /* Identity could not be established: admitting this as a
+                 * primary would let a later spelling of the same inode be
+                 * counted again.  Keep coverage incomplete and move past
+                 * it instead of pinning this directory's window. */
+                infos[i].io_failed = 1;
+                last_cookies[i] = stored[i][idx].next_cookie;
+                have_last_cookie[i] = 1;
+                cursors[i]++;
+                free(path);
+                stored[i][idx].path = NULL;
+                progressed = 1;
+                continue;
             }
             /* The pass bound limits distinct physical manifests, not
              * aliases of ones already selected: once it is reached,
@@ -7967,6 +7986,8 @@ static int ac_periodic_enumerate_manifests(
                 nprim++;
             }
             infos[i].taken++;
+            last_cookies[i] = stored[i][idx].next_cookie;
+            have_last_cookie[i] = 1;
             stored[i][idx].path = NULL; /* transferred to merged */
             taken++;
             progressed = 1;
@@ -7984,11 +8005,10 @@ static int ac_periodic_enumerate_manifests(
              * a complete directory can restart from the beginning. */
             dir_cursors[i]->pending = 1;
             dir_cursors[i]->pending_cookie = 0;
-        } else if (infos[i].taken > 0) {
-            /* Resume after the last entry actually supplied. */
+        } else if (have_last_cookie[i]) {
+            /* Resume after the last entry consumed (supplied or skipped). */
             dir_cursors[i]->pending = 2;
-            dir_cursors[i]->pending_cookie =
-                stored[i][infos[i].taken - 1].next_cookie;
+            dir_cursors[i]->pending_cookie = last_cookies[i];
         }
     }
     for (i = 0; i < nspec; i++) {
@@ -8004,6 +8024,8 @@ static int ac_periodic_enumerate_manifests(
     free(dir_cursors);
     free(stored_counts);
     free(cursors);
+    free(last_cookies);
+    free(have_last_cookie);
     free(selected_ids);
     *out_manifests = merged;
     *out_count = taken;
@@ -8031,6 +8053,8 @@ fail:
     free(dir_cursors);
     free(stored_counts);
     free(cursors);
+    free(last_cookies);
+    free(have_last_cookie);
     free(selected_ids);
     free(merged);
     free(infos);

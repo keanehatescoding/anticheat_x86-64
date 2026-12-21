@@ -550,14 +550,23 @@ enumeration or pass budget, a failed listing, or an unreadable or
 byte-capped manifest actually leaves layers unexamined, or an unproven
 disable key on an unrecognized layer leaves that layer's contribution to
 the unrecognized count uncertain; the partial-scan and
-unconfirmed-observation warnings describe those cases. When a directory
+unconfirmed-observation warnings describe those cases. A manifest whose
+every spelling is gone (`ENOENT`/`ENOTDIR`) is an intentional skip and
+does not mark its directory incomplete; read or identity failures do.
+An entry whose identity cannot be established at selection is not
+admitted as a new manifest and marks its directory incomplete. When a
+directory
 exceeds one pass's budget, successive passes examine rotating windows
 rather than a cumulative union: a layer added
 in one window can be masked by baseline layers omitted from the same
 pass even though the incomplete-coverage warning stays visible. A
-complete pass, when the directory fits the pass bounds, restores exact
-count comparison against the baseline. Directory entries that resolve
-to the same physical manifest (for example a home
+system directory that stays larger than the pass bound is never fully
+observed in one pass, so it cannot establish or lower a per-pid
+baseline; the flood and incomplete-coverage warnings stay visible, and
+confirmed growth above a baseline established earlier is still
+reported. A complete pass, when the directory fits the pass bounds,
+restores exact count comparison against the baseline. Directory
+entries that resolve to the same physical manifest (for example a home
 `implicit_layer.d` symlinked to a system directory) are selected and
 parsed once per pass, while every directory association is preserved:
 a manifest reachable from a home still applies to that home, and a
