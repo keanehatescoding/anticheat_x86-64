@@ -1607,6 +1607,77 @@ static void test_privsep_policy(void)
             unlink(good);
         }
         {
+            /* If the freshness lock cannot be re-taken because another
+             * permitted reader holds a conflicting lock, the record is
+             * invalidated but a retry is scheduled: status must not stay
+             * on its local probe until some unrelated publication. */
+            pid_t cpid;
+            int pfd[2], rfd = -1, rstatus = 0;
+            char ready = '0';
+            ssize_t got = 0;
+
+            CHECK(ac_privsep_state_publish("split", 1, 0, getpid()) == 0,
+                  "state republished for reassert-retry test");
+            ac_privsep_state_invalidate();
+            CHECK(pipe(pfd) == 0, "reassert-retry test pipe");
+            fflush(NULL);
+            cpid = fork();
+            if (cpid == 0) {
+                struct flock fl;
+                int cfd;
+
+                close(pfd[0]);
+                cfd = open(state_path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+                memset(&fl, 0, sizeof(fl));
+                fl.l_type = F_RDLCK;
+                fl.l_whence = SEEK_SET;
+                if (cfd >= 0 && fcntl(cfd, F_SETLK, &fl) == 0) {
+                    ssize_t wr = write(pfd[1], "1", 1);
+
+                    (void)wr;
+                    for (;;)
+                        pause();
+                }
+                _exit(0);
+            }
+            CHECK(cpid > 0, "fork reassert-retry test child");
+            if (cpid > 0) {
+                close(pfd[1]);
+                got = read(pfd[0], &ready, 1);
+                CHECK(got == 1 && ready == '1',
+                      "conflicting reader holds the record lock");
+                if (got == 1 && ready == '1') {
+                    struct stat st;
+
+                    rfd = open(state_path, O_RDWR | O_CLOEXEC | O_NOFOLLOW);
+                    CHECK(rfd >= 0,
+                          "record reopened for reassert-retry test");
+                    if (rfd >= 0) {
+                        g_privsep_state_cur_fd = rfd;
+                        g_privsep_state_id_valid = fstat(rfd, &st) == 0;
+                        if (g_privsep_state_id_valid) {
+                            g_privsep_state_dev = st.st_dev;
+                            g_privsep_state_ino = st.st_ino;
+                        }
+                        g_privsep_state_pending = 0;
+                        ac_privsep_state_reassert_lock();
+                        CHECK(g_privsep_state_cur_fd < 0 &&
+                              g_privsep_state_pending == 1,
+                              "failed lock reassert invalidates the record "
+                              "and schedules a retry");
+                    }
+                }
+                close(pfd[0]);
+                kill(cpid, SIGKILL);
+                while (waitpid(cpid, &rstatus, 0) < 0 && errno == EINTR)
+                    ;
+                ac_privsep_publish_state();
+                CHECK(g_privsep_state_pending == 0 &&
+                      g_privsep_state_cur_fd >= 0,
+                      "scheduled retry republishes the policy record");
+            }
+        }
+        {
             /* Published state/lock descriptors must stay above fd 2 when
              * the daemon starts with stdio closed: a stderr warning must
              * not append to the locked record and make status fall back

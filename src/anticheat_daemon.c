@@ -4619,6 +4619,9 @@ static int g_privsep_state_cur_fd = -1;
 static dev_t g_privsep_state_dev;
 static ino_t g_privsep_state_ino;
 static int g_privsep_state_id_valid;
+/* Set when the policy record needs (re)publication; the periodic pass
+ * retries at its start. */
+static int g_privsep_state_pending;
 
 static void ac_privsep_state_invalidate(void)
 {
@@ -4645,8 +4648,14 @@ static void ac_privsep_state_reassert_lock(void)
     do {
         r = fcntl(g_privsep_state_cur_fd, F_SETLK, &fl);
     } while (r < 0 && errno == EINTR);
-    if (r < 0)
+    if (r < 0) {
+        /* Someone else holds a conflicting lock on the record inode.
+         * The record is no longer provably current, so stop advertising
+         * it -- but schedule the same republish retry used for a failed
+         * publication instead of leaving status on its local probe. */
         ac_privsep_state_invalidate();
+        g_privsep_state_pending = 1;
+    }
 }
 
 static int ac_privsep_state_lock(void)
@@ -6642,7 +6651,6 @@ static const char *ac_privsep_mode_str(void)
  * and retried on a later periodic pass, so a transient write failure
  * during recovery cannot leave `status` showing fallback while the
  * worker is healthy (or split after a fallback). */
-static int g_privsep_state_pending;
 static unsigned long g_privsep_state_failures;
 
 static void ac_privsep_publish_state(void)
