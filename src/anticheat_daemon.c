@@ -8086,7 +8086,7 @@ static int ac_periodic_open_manifest(const char *path, dev_t *dev_out,
      * published state record.  Reading it is harmless, but closing any
      * descriptor for that inode releases the process-owned freshness
      * lock, so refuse it and make sure the lock is held. */
-    if (g_privsep_state_id_valid &&
+    if (g_privsep_state_cur_fd >= 0 && g_privsep_state_id_valid &&
         st.st_dev == g_privsep_state_dev &&
         st.st_ino == g_privsep_state_ino) {
         close(fd);

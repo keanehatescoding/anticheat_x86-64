@@ -1737,10 +1737,7 @@ static void test_privsep_policy(void)
             unlink(cpath);
             unlink(clpath);
         }
-        if (g_privsep_state_cur_fd >= 0) {
-            close(g_privsep_state_cur_fd);
-            g_privsep_state_cur_fd = -1;
-        }
+        ac_privsep_state_invalidate();
         if (g_privsep_state_lock_fd >= 0) {
             close(g_privsep_state_lock_fd);
             g_privsep_state_lock_fd = -1;
@@ -1863,10 +1860,7 @@ static void test_privsep_policy(void)
                                     &fallback, &pid_seen) == 0 &&
               strcmp(mode, "split") == 0 && consec == 1,
               "state record read back from the dedicated directory");
-        if (g_privsep_state_cur_fd >= 0) {
-            close(g_privsep_state_cur_fd);
-            g_privsep_state_cur_fd = -1;
-        }
+        ac_privsep_state_invalidate();
         if (g_privsep_state_lock_fd >= 0) {
             close(g_privsep_state_lock_fd);
             g_privsep_state_lock_fd = -1;
