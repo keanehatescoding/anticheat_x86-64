@@ -100,8 +100,8 @@ all: module daemon
 module:
 	$(MAKE) -C $(KDIR) M=$(PWD) LLVM=$(LLVM) $(if $(AC_MODULE_CC),CC="$(AC_MODULE_CC)") modules
 
-daemon: src/anticheat_daemon.c src/sha256.c src/sha256.h src/anticheat.h src/ac_open.c src/ac_open.h
-	$(CC) $(CFLAGS) -o anticheat src/anticheat_daemon.c src/sha256.c src/ac_open.c $(LDFLAGS) -pie
+daemon: src/anticheat_daemon.c src/sha256.c src/sha256.h src/anticheat.h src/ac_open.c src/ac_open.h src/ac_worker.c src/ac_worker.h
+	$(CC) $(CFLAGS) -o anticheat src/anticheat_daemon.c src/sha256.c src/ac_open.c src/ac_worker.c $(LDFLAGS) -pie
 
 mock: test/libmock_anticheat.so
 
@@ -233,8 +233,8 @@ test/ac_open_proc_regular_real: test/ac_open_proc_regular_real.c src/ac_open.c s
 baseline-test: test/baseline_test
 	./test/baseline_test
 
-test/baseline_test: test/baseline_test.c src/anticheat_daemon.c src/sha256.c src/sha256.h src/anticheat.h src/ac_open.c src/ac_open.h
-	$(CC) $(CFLAGS) -o $@ test/baseline_test.c src/sha256.c src/ac_open.c $(LDFLAGS)
+test/baseline_test: test/baseline_test.c src/anticheat_daemon.c src/sha256.c src/sha256.h src/anticheat.h src/ac_open.c src/ac_open.h src/ac_worker.c src/ac_worker.h
+	$(CC) $(CFLAGS) -o $@ test/baseline_test.c src/sha256.c src/ac_open.c src/ac_worker.c $(LDFLAGS)
 
 # ac_report() HTTP status-line parsing unit test (#57): pulls
 # anticheat_daemon.c in directly and proves ac_http_status_code() decides
@@ -244,8 +244,8 @@ test/baseline_test: test/baseline_test.c src/anticheat_daemon.c src/sha256.c src
 ac-report-status-test: test/ac_report_status_test
 	./test/ac_report_status_test
 
-test/ac_report_status_test: test/ac_report_status_test.c src/anticheat_daemon.c src/sha256.c src/sha256.h src/anticheat.h src/ac_open.c src/ac_open.h
-	$(CC) $(CFLAGS) -o $@ test/ac_report_status_test.c src/sha256.c src/ac_open.c $(LDFLAGS)
+test/ac_report_status_test: test/ac_report_status_test.c src/anticheat_daemon.c src/sha256.c src/sha256.h src/anticheat.h src/ac_open.c src/ac_open.h src/ac_worker.c src/ac_worker.h
+	$(CC) $(CFLAGS) -o $@ test/ac_report_status_test.c src/sha256.c src/ac_open.c src/ac_worker.c $(LDFLAGS)
 
 # ac_report() AC_REPORT_URL parsing unit test (#67): pulls
 # anticheat_daemon.c in directly and proves ac_report_parse_url() accepts
@@ -257,8 +257,8 @@ test/ac_report_status_test: test/ac_report_status_test.c src/anticheat_daemon.c 
 ac-report-url-test: test/ac_report_url_test
 	./test/ac_report_url_test
 
-test/ac_report_url_test: test/ac_report_url_test.c src/anticheat_daemon.c src/sha256.c src/sha256.h src/anticheat.h src/ac_open.c src/ac_open.h
-	$(CC) $(CFLAGS) -o $@ test/ac_report_url_test.c src/sha256.c src/ac_open.c $(LDFLAGS)
+test/ac_report_url_test: test/ac_report_url_test.c src/anticheat_daemon.c src/sha256.c src/sha256.h src/anticheat.h src/ac_open.c src/ac_open.h src/ac_worker.c src/ac_worker.h
+	$(CC) $(CFLAGS) -o $@ test/ac_report_url_test.c src/sha256.c src/ac_open.c src/ac_worker.c $(LDFLAGS)
 
 # daemon robustness unit test (#29): pulls anticheat_daemon.c in directly
 # and proves format_event_time() never crashes on an out-of-range kernel
@@ -275,8 +275,8 @@ daemon-robustness-test: test/daemon_robustness_test test/libwaitpid_eintr_fault.
 	./test/daemon_robustness_test
 	AC_WAITPID_FAULT_TEST=1 LD_PRELOAD=./test/libwaitpid_eintr_fault.so ./test/daemon_robustness_test
 
-test/daemon_robustness_test: test/daemon_robustness_test.c src/anticheat_daemon.c src/sha256.c src/sha256.h src/anticheat.h src/ac_open.c src/ac_open.h
-	$(CC) $(CFLAGS) -o $@ test/daemon_robustness_test.c src/sha256.c src/ac_open.c -ldl $(LDFLAGS)
+test/daemon_robustness_test: test/daemon_robustness_test.c src/anticheat_daemon.c src/sha256.c src/sha256.h src/anticheat.h src/ac_open.c src/ac_open.h src/ac_worker.c src/ac_worker.h
+	$(CC) $(CFLAGS) -o $@ test/daemon_robustness_test.c src/sha256.c src/ac_open.c src/ac_worker.c -ldl $(LDFLAGS)
 
 test/libwaitpid_eintr_fault.so: test/waitpid_eintr_fault.c
 	$(CC) $(CFLAGS) -shared -fPIC -o $@ test/waitpid_eintr_fault.c -ldl
@@ -290,8 +290,8 @@ test/libwaitpid_eintr_fault.so: test/waitpid_eintr_fault.c
 vklayer-privsep-test: test/vklayer_privsep_test
 	sudo ./test/vklayer_privsep_test
 
-test/vklayer_privsep_test: test/vklayer_privsep_test.c src/anticheat_daemon.c src/sha256.c src/sha256.h src/anticheat.h src/ac_open.c src/ac_open.h
-	$(CC) $(CFLAGS) -o $@ test/vklayer_privsep_test.c src/sha256.c src/ac_open.c -ldl $(LDFLAGS)
+test/vklayer_privsep_test: test/vklayer_privsep_test.c src/anticheat_daemon.c src/sha256.c src/sha256.h src/anticheat.h src/ac_open.c src/ac_open.h src/ac_worker.c src/ac_worker.h
+	$(CC) $(CFLAGS) -o $@ test/vklayer_privsep_test.c src/sha256.c src/ac_open.c src/ac_worker.c -ldl $(LDFLAGS)
 
 # Parser fuzz harnesses (#34 follow-up): libFuzzer + ASan + UBSan over the
 # three parsers that consume attacker-influenced bytes inside the
@@ -313,17 +313,17 @@ fuzz-environ: test/fuzz_environ
 
 fuzz-elf: test/fuzz_elf
 
-test/fuzz_manifest: test/fuzz/fuzz_manifest.c src/anticheat_daemon.c src/sha256.c src/sha256.h src/anticheat.h src/ac_open.c src/ac_open.h
+test/fuzz_manifest: test/fuzz/fuzz_manifest.c src/anticheat_daemon.c src/sha256.c src/sha256.h src/anticheat.h src/ac_open.c src/ac_open.h src/ac_worker.c src/ac_worker.h
 	@command -v $(FUZZ_CC) >/dev/null || { echo "fuzz targets need clang (libFuzzer): install clang or pass FUZZ_CC=<path>"; exit 1; }
-	$(FUZZ_CC) $(FUZZ_CFLAGS) -o $@ $< src/sha256.c src/ac_open.c -ldl
+	$(FUZZ_CC) $(FUZZ_CFLAGS) -o $@ $< src/sha256.c src/ac_open.c src/ac_worker.c -ldl
 
-test/fuzz_environ: test/fuzz/fuzz_environ.c src/anticheat_daemon.c src/sha256.c src/sha256.h src/anticheat.h src/ac_open.c src/ac_open.h
+test/fuzz_environ: test/fuzz/fuzz_environ.c src/anticheat_daemon.c src/sha256.c src/sha256.h src/anticheat.h src/ac_open.c src/ac_open.h src/ac_worker.c src/ac_worker.h
 	@command -v $(FUZZ_CC) >/dev/null || { echo "fuzz targets need clang (libFuzzer): install clang or pass FUZZ_CC=<path>"; exit 1; }
-	$(FUZZ_CC) $(FUZZ_CFLAGS) -o $@ $< src/sha256.c src/ac_open.c -ldl
+	$(FUZZ_CC) $(FUZZ_CFLAGS) -o $@ $< src/sha256.c src/ac_open.c src/ac_worker.c -ldl
 
-test/fuzz_elf: test/fuzz/fuzz_elf.c src/anticheat_daemon.c src/sha256.c src/sha256.h src/anticheat.h src/ac_open.c src/ac_open.h
+test/fuzz_elf: test/fuzz/fuzz_elf.c src/anticheat_daemon.c src/sha256.c src/sha256.h src/anticheat.h src/ac_open.c src/ac_open.h src/ac_worker.c src/ac_worker.h
 	@command -v $(FUZZ_CC) >/dev/null || { echo "fuzz targets need clang (libFuzzer): install clang or pass FUZZ_CC=<path>"; exit 1; }
-	$(FUZZ_CC) $(FUZZ_CFLAGS) -o $@ $< src/sha256.c src/ac_open.c -ldl
+	$(FUZZ_CC) $(FUZZ_CFLAGS) -o $@ $< src/sha256.c src/ac_open.c src/ac_worker.c -ldl
 
 # ELF seed corpus: a freshly compiled tiny shared library (valid ELF64
 # with the symbol names fuzz_elf looks up), generated into the build

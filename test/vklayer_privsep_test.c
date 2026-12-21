@@ -211,7 +211,7 @@ static pid_t spawn_blocked_worker(int *parent_sock)
     pid = fork();
     if (pid == 0) {
         close(sv[0]);
-        ac_vklayer_exec_worker(exe_fd, sv[1]);   /* noreturn */
+        ac_worker_exec(exe_fd, sv[1], AC_VKLAYER_WORKER_CMD);   /* noreturn */
     }
     close(sv[1]);
     close(exe_fd);
@@ -348,9 +348,9 @@ static void test_blocked_worker_status(void)
         reap_bounded(pid, 3000, &wstatus, NULL);
         return;
     }
-    CHECK(status_all_ids(status, "Uid", AC_VKLAYER_WORKER_UID),
+    CHECK(status_all_ids(status, "Uid", AC_WORKER_UID),
           "blocked worker Uid: all fields are the unprivileged worker uid");
-    CHECK(status_all_ids(status, "Gid", AC_VKLAYER_WORKER_GID),
+    CHECK(status_all_ids(status, "Gid", AC_WORKER_GID),
           "blocked worker Gid: all fields are the unprivileged worker gid");
     status_rc |= status_value(status, "CapEff", 16, &v);
     CHECK(status_rc == 0 && v == 0, "blocked worker CapEff: 0");
@@ -422,10 +422,10 @@ struct dumpable_probe_result {
 static int probe_drop_worker_uid(void)
 {
     if (setgroups(0, NULL) < 0 ||
-        setresgid(AC_VKLAYER_WORKER_GID, AC_VKLAYER_WORKER_GID,
-                  AC_VKLAYER_WORKER_GID) < 0 ||
-        setresuid(AC_VKLAYER_WORKER_UID, AC_VKLAYER_WORKER_UID,
-                  AC_VKLAYER_WORKER_UID) < 0)
+        setresgid(AC_WORKER_GID, AC_WORKER_GID,
+                  AC_WORKER_GID) < 0 ||
+        setresuid(AC_WORKER_UID, AC_WORKER_UID,
+                  AC_WORKER_UID) < 0)
         return -1;
     return 0;
 }
@@ -529,7 +529,7 @@ static int probe_wait_uid(pid_t pid)
         struct timespec req = { 0, 5000000L };
 
         if (read_proc_status(pid, status, sizeof(status)) == 0 &&
-            status_all_ids(status, "Uid", AC_VKLAYER_WORKER_UID))
+            status_all_ids(status, "Uid", AC_WORKER_UID))
             return 1;
         nanosleep(&req, NULL);
     }
@@ -661,7 +661,7 @@ static void test_non_dumpable_ancestor(void)
         wpid = fork();
         if (wpid == 0) {
             close(pipefd[1]);
-            ac_vklayer_exec_worker(exe_fd, sv[1]);  /* noreturn */
+            ac_worker_exec(exe_fd, sv[1], AC_VKLAYER_WORKER_CMD);  /* noreturn */
             _exit(126);
         }
         close(sv[1]);
@@ -794,7 +794,7 @@ static void test_non_dumpable_ancestor(void)
               "non-dumpable /proc owner is root where the kernel "
               "exposes that distinction");
     else
-        CHECK(result.worker_owner == AC_VKLAYER_WORKER_UID,
+        CHECK(result.worker_owner == AC_WORKER_UID,
               "worker /proc owner is cred uid (this kernel reports "
               "cred owner regardless of dumpable; environ check "
               "above discriminates)");
