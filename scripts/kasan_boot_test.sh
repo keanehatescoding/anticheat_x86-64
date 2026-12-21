@@ -306,6 +306,142 @@ elif [ "\$privsep_scan_rc" -eq 0 ] && ! printf '%s' "\$privsep_scan_output" | gr
 else
     echo "AC_KASAN_BOOT: privsep worker FAIL"
 fi
+# #34 slice 2 periodic split: run the real daemon briefly at a 1 s
+# implicit-layer interval with AC_PRIVSEP=required (no monolithic
+# fallback may invent the result).  The first pass sees an empty
+# scanned directory (baseline 0 for the already-protected sleep pid);
+# an unknown fixture layer then appears and a later pass must warn
+# on the baseline growth -- proof the periodic path itself parsed
+# via the batch worker, not only the one-shot scan above.  The log
+# lives in /var/tmp (/tmp itself is read-only in the guest, which
+# silently ate the daemon's redirect on the first KASAN run) and
+# the daemon runs --foreground: daemonized, it would redirect
+# stderr to /var/log/anticheat.log and the captured background pid
+# would be a short-lived parent, so neither the grep nor the kill
+# below would mean anything.  (No literal dollar-bang in comments
+# here: this payload heredoc is unquoted, so the host shell would
+# expand it at generation time.)
+#
+# Mask every scanned manifest directory (the system ones plus the
+# root home's per-user dirs, since the daemon and sleep run as root)
+# with a throwaway tmpfs, rather than only /usr/local/share: a
+# pre-existing guest manifest with a long name could otherwise fill the
+# bounded warning name list and hide the fixture name even though the
+# worker parsed it correctly.  Nonexistent directories are skipped
+# because the scanner skips them.
+periodic_fixture_ok=1
+periodic_mounts=
+periodic_log=/var/tmp/ac-periodic.log
+for d in /etc/vulkan/implicit_layer.d /usr/local/etc/vulkan/implicit_layer.d /usr/share/vulkan/implicit_layer.d /usr/local/share /root/.config/vulkan/implicit_layer.d /root/.local/share/vulkan/implicit_layer.d; do
+    if [ -d "\$d" ]; then
+        if mount -t tmpfs tmpfs "\$d" 2>/dev/null; then
+            periodic_mounts="\$periodic_mounts \$d"
+        else
+            periodic_fixture_ok=0
+        fi
+    fi
+done
+if [ "\$periodic_fixture_ok" -eq 1 ] && ! mkdir -p /usr/local/share/vulkan/implicit_layer.d 2>/dev/null; then
+    periodic_fixture_ok=0
+fi
+: > "\$periodic_log" 2>/dev/null || periodic_fixture_ok=0
+if [ "\$periodic_fixture_ok" -eq 1 ]; then
+    AC_IMPLICIT_LAYER_CHECK_INTERVAL=1 AC_PRIVSEP=required ./anticheat start --foreground >"\$periodic_log" 2>&1 &
+    periodic_pid=\$!
+    # One predicate for the whole proof: a single log line must name the
+    # protected sleep pid (\$V), the growth warning, and the fixture
+    # layer, and carry the daemon's positive evidence that this pass's
+    # parse went through the privsep Vulkan worker batch exchange (the
+    # suffix is emitted only when a real exchange completed, so a
+    # regression routing the periodic warning through monolithic parsing
+    # cannot satisfy it).  The daemon is itself protected and warns
+    # about its own pid too, so an "any warning line" grep could pass on
+    # the wrong process without the periodic path ever observing the
+    # fixture.
+    periodic_warned() {
+        grep -qE "^pid \${V} \(sleep\): [0-9]+ unrecognized implicit Vulkan layer\(s\) active \(.*VK_LAYER_AC_KASAN_PERIODIC_UNKNOWN.*\(parsed by privsep Vulkan worker batch exchange\)$" "\$periodic_log" &&
+            ! grep -q "falling back to monolithic" "\$periodic_log"
+    }
+    if ! printf '%s\n' '{"name":"VK_LAYER_AC_KASAN_PERIODIC_UNKNOWN","library_path":"/tmp/ac_kasan_periodic.so"}' > /usr/local/share/vulkan/implicit_layer.d/ac-kasan-periodic.json; then
+        periodic_fixture_ok=0
+    fi
+    # Bounded wait for the actual expected signal instead of fixed
+    # sleeps: a sleep long enough for a fast host is either too short
+    # on slow TCG (false FAIL) or wasted time.  The first pass records
+    # the empty directory as the baseline; if it happens to run only
+    # after the fixture is written, the fixture becomes the baseline
+    # silently and no warning would ever come.  So after the first
+    # bound, add a SECOND unknown layer: by then many passes must have
+    # run (interval is 1 s), so the baseline is 1 and 2 > 1 must warn
+    # on the next pass.  Only a first pass later than the whole bound
+    # would still miss it -- pathological, and reported as FAIL.
+    periodic_died_early=0
+    periodic_waited=0
+    while [ "\$periodic_waited" -lt 30 ] && ! periodic_warned; do
+        if ! kill -0 \$periodic_pid 2>/dev/null; then
+            periodic_died_early=1
+            break
+        fi
+        sleep 1
+        periodic_waited=\$((periodic_waited + 1))
+    done
+    if ! periodic_warned && [ "\$periodic_died_early" -eq 0 ]; then
+        if ! printf '%s\n' '{"name":"VK_LAYER_AC_KASAN_PERIODIC_SECOND","library_path":"/tmp/ac_kasan_periodic2.so"}' > /usr/local/share/vulkan/implicit_layer.d/ac-kasan-periodic2.json; then
+            periodic_fixture_ok=0
+        fi
+        periodic_waited=0
+        while [ "\$periodic_waited" -lt 60 ] && ! periodic_warned; do
+            if ! kill -0 \$periodic_pid 2>/dev/null; then
+                periodic_died_early=1
+                break
+            fi
+            sleep 1
+            periodic_waited=\$((periodic_waited + 1))
+        done
+    fi
+    if kill -0 \$periodic_pid 2>/dev/null; then
+        if ! kill -TERM \$periodic_pid 2>/dev/null; then
+            periodic_died_early=1
+        fi
+        periodic_shutdown_waited=0
+        while kill -0 \$periodic_pid 2>/dev/null && [ "\$periodic_shutdown_waited" -lt 10 ]; do
+            sleep 1
+            periodic_shutdown_waited=\$((periodic_shutdown_waited + 1))
+        done
+        if kill -0 \$periodic_pid 2>/dev/null; then
+            kill -KILL \$periodic_pid 2>/dev/null || true
+            periodic_died_early=1
+            periodic_kill_waited=0
+            while kill -0 \$periodic_pid 2>/dev/null && [ "\$periodic_kill_waited" -lt 10 ]; do
+                sleep 1
+                periodic_kill_waited=\$((periodic_kill_waited + 1))
+            done
+            if kill -0 \$periodic_pid 2>/dev/null; then
+                echo "AC_KASAN_BOOT: privsep periodic FAIL (daemon survived SIGKILL; shutdown failed)"
+                exit 1
+            fi
+        fi
+    else
+        periodic_died_early=1
+    fi
+    wait \$periodic_pid 2>/dev/null
+    periodic_rc=\$?
+fi
+for d in \$periodic_mounts; do
+    umount "\$d" 2>/dev/null
+done
+cat "\$periodic_log"
+if [ "\$periodic_fixture_ok" -ne 1 ]; then
+    echo "AC_KASAN_BOOT: privsep periodic fixture setup FAIL"
+elif [ "\${periodic_died_early:-0}" -eq 1 ]; then
+    echo "AC_KASAN_BOOT: privsep periodic FAIL (daemon exited early, rc=\${periodic_rc:-1})"
+elif [ "\${periodic_rc:-1}" -ne 0 ]; then
+    echo "AC_KASAN_BOOT: privsep periodic FAIL (daemon exit rc=\${periodic_rc:-1})"
+elif periodic_warned; then
+    echo "AC_KASAN_BOOT: privsep periodic ok"
+else
+    echo "AC_KASAN_BOOT: privsep periodic FAIL"
+fi
 ./anticheat scan --pid \$\$ --check-preload
 echo "AC_KASAN_BOOT: scan --check-preload exited \$?"
 ./anticheat scan --pid \$\$ --check-vklayers
@@ -432,6 +568,22 @@ if grep -q "AC_KASAN_BOOT: privsep worker FAIL" "$CONSOLE_LOG"; then
 fi
 if ! grep -q "AC_KASAN_BOOT: privsep worker ok" "$CONSOLE_LOG"; then
     echo "FAIL: payload completed without AC_KASAN_BOOT: privsep worker ok. See $CONSOLE_LOG." >&2
+    exit 1
+fi
+if grep -q "AC_KASAN_BOOT: privsep periodic fixture setup FAIL" "$CONSOLE_LOG"; then
+    echo "FAIL: KASAN privsep periodic fixture setup failed in the VM (tmpfs/mkdir/daemon run), not a worker failure. See $CONSOLE_LOG." >&2
+    exit 1
+fi
+if grep -q "AC_KASAN_BOOT: privsep periodic FAIL" "$CONSOLE_LOG"; then
+    # The guest's line carries the actual reason (missing warning,
+    # daemon exit rc, shutdown failure); a clean warning followed by a
+    # bad exit is still a failure, but not a missing-warning one.
+    periodic_fail_line=$(grep "AC_KASAN_BOOT: privsep periodic FAIL" "$CONSOLE_LOG" | tail -n1 | tr -d '\r')
+    echo "FAIL: periodic split-mode daemon check failed in the VM: ${periodic_fail_line}. See $CONSOLE_LOG." >&2
+    exit 1
+fi
+if ! grep -q "AC_KASAN_BOOT: privsep periodic ok" "$CONSOLE_LOG"; then
+    echo "FAIL: payload completed without AC_KASAN_BOOT: privsep periodic ok. See $CONSOLE_LOG." >&2
     exit 1
 fi
 

@@ -27,11 +27,13 @@
  *     transport failures may;
  *   - worker and monolithic paths agree on match vs no-match;
  *   - the untrusted-disable-key flag is set exactly when the raw
- *     disable key was substituted by sanitization, was unterminated
- *     (closing quote never seen), or filled the whole field (may be
- *     truncated) -- and only for a non-empty key. In particular the
- *     flag is never clear for a substituted or unterminated key,
- *     which is the case that must never reach an environment lookup.
+ *     disable key was substituted by sanitization, overflowed the field
+ *     (closing quote seen but bytes discarded), or was unterminated
+ *     (closing quote never seen, including an empty unclosed
+ *     declaration); a complete key that exactly fills the field stays
+ *     trusted. In particular the flag is never clear for a substituted,
+ *     overflowed, or unterminated key, which is the case that must
+ *     never reach an environment lookup.
  * A violated property abort()s, which libFuzzer reports as a crash
  * with the offending input saved -- triage it like any sanitizer bug.
  *
@@ -49,6 +51,63 @@
 #undef main
 
 #include <stdlib.h> /* abort() for violated properties */
+
+/* Re-scan the declared disable key independently of the extractor, so
+ * the oracle below cannot inherit a bug in the flags it is judging.
+ * Same rules as production (member name via json_find_member_colon,
+ * optional whitespace, '{', optional whitespace, opening quote; a
+ * backslash marks the key escaped and skips the byte after it), but the
+ * flags are derived here from the input bytes.  Returns 0 when the
+ * worker claimed a key this scan cannot find. */
+static int fuzz_scan_disable_key(const uint8_t *data, size_t size,
+                                char *raw, size_t rawsz,
+                                int *saw_closing_quote, int *overflowed,
+                                int *escaped)
+{
+    const char *json = (const char *)data, *end = json + size;
+    const char *hit, *q;
+    size_t oi = 0;
+    int member_escaped = 0;
+
+    *saw_closing_quote = 0;
+    *overflowed = 0;
+    *escaped = 0;
+    raw[0] = '\0';
+    hit = json_find_member_colon(json, size, "disable_environment",
+                                &member_escaped);
+    if (!hit)
+        return 0;
+    if (member_escaped) {
+        *escaped = 1;
+        return 1;
+    }
+    q = hit + 1;
+    while (q < end && isspace((unsigned char)*q))
+        q++;
+    if (q >= end || *q != '{')
+        return 0;
+    q++;
+    while (q < end && isspace((unsigned char)*q))
+        q++;
+    if (q >= end || *q != '"')
+        return 0;
+    q++;
+    while (q < end && *q != '"') {
+        if (*q == '\\') {
+            *escaped = 1;
+            if (q + 1 < end)
+                q++;
+        }
+        if (oi + 1 < rawsz)
+            raw[oi++] = *q;
+        else
+            *overflowed = 1;
+        q++;
+    }
+    *saw_closing_quote = (q < end && *q == '"') ? 1 : 0;
+    raw[oi < rawsz ? oi : rawsz - 1] = '\0';
+    return 1;
+}
 
 /* Assert the #141-review properties for one honest worker reply
  * against the monolithic result on the same bytes. */
@@ -68,19 +127,19 @@ static void fuzz_manifest_check_reply(const uint8_t *data, size_t size,
 
     /* Property 3: untrusted-flag exactness for a present disable key
      * on a match. Re-extract the raw key and re-derive, independently
-     * of the handler, whether it was substituted, unterminated, or
-     * field-filling; the sanitized copy must also be byte-identical
-     * to the worker's field. */
+     * of the handler, whether it was substituted, overflowed the field,
+     * or was unterminated; the sanitized copy must also be
+     * byte-identical to the worker's field. */
     if (out->status == 1 && out->disable_environment) {
     char raw[AC_MANIFEST_STR_LEN];
     char clean[AC_MANIFEST_STR_LEN];
-    int saw_closing_quote = 0, changed = 0, flag, expect;
+    int saw_closing_quote = 0, overflowed = 0, escaped = 0, changed = 0;
+    int flag, expect;
     uint32_t clean_len;
 
-    if (!json_extract_disable_env_ex((const char *)data, size,
-                     raw, sizeof(raw),
-                     &saw_closing_quote))
-        abort();    /* worker claimed a key re-extraction cannot find */
+    if (!fuzz_scan_disable_key(data, size, raw, sizeof(raw),
+                   &saw_closing_quote, &overflowed, &escaped))
+        abort();    /* worker claimed a key the independent scan cannot find */
     memcpy(clean, raw, sizeof(clean));
     clean_len = ac_vklayer_sanitize_field(clean, sizeof(clean),
                           &changed);
@@ -88,9 +147,8 @@ static void fuzz_manifest_check_reply(const uint8_t *data, size_t size,
         memcmp(clean, out->disable_env, clean_len) != 0)
         abort();
     flag = (out->reserved & AC_VKLAYER_FLAG_DISABLE_ENV_UNTRUSTED) != 0;
-    expect = out->disable_env_len > 0 &&
-         (changed || !saw_closing_quote ||
-          out->disable_env_len == sizeof(out->disable_env) - 1);
+    expect = !saw_closing_quote || overflowed || escaped ||
+         (out->disable_env_len > 0 && changed);
     if (flag != expect)
         abort();
     }
@@ -131,7 +189,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
                   scratch, sizeof(scratch));
     (void)json_extract_disable_env_ex((const char *)data, size,
                       scratch, sizeof(scratch),
-                      &saw_closing_quote);
+                      &saw_closing_quote, NULL, NULL);
 
     /* Sanitizer over fuzzer bytes copied into a field-shaped buffer:
      * production only ever hands it extractor output capped at

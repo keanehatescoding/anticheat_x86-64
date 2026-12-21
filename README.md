@@ -202,9 +202,10 @@ same unchanging values every cycle forever would be pure noise. Every
 each protected process's *implicit* Vulkan layer manifests
 (`check_implicit_layers_periodic()`) — see below; this one re-checks every
 cycle rather than once per pid (manifest files can change while a session
-is running, unlike environ), but only warns on a *growth* in the
+is running, unlike environ), but only warns on a confirmed *growth* in the
 unrecognized-layer count for a pid, same baseline-delta design as
-anon-exec detection above. Alerts go to syslog (`LOG_AUTH`) and
+anon-exec detection above (incomplete scans are reported separately and
+never establish or lower a baseline). Alerts go to syslog (`LOG_AUTH`) and
 `/var/log/anticheat.log`.
 
 Baselines are stored in `/var/lib/anticheat/baselines/` (one file per path,
@@ -470,9 +471,40 @@ capabilities, seccomp, and the post-exec non-dumpable flag (which blocks
 same-uid ptrace), not from uid uniqueness; and the installed daemon binary
 must be world-executable (mode `0755`, as `make install` and the packages
 install it), because the worker `fexecve`s it as uid 65534 after dropping
-privileges — a `0700` install makes the probe fail with `EACCES` and the
-check silently degrades to the monolithic fallback above. Periodic checks
-are not converted and still parse monolithically.
+privileges — a `0700` install makes the probe fail with `EACCES`; in
+`AC_PRIVSEP=auto` mode the failed probe prints the warning described
+above before selecting monolithic parsing, while `AC_PRIVSEP=required`
+keeps worker failures inconclusive and never selects monolithic
+parsing.
+Periodic implicit-layer checks use the same batch worker: each pass sends
+its manifests in up to eight batches to fresh sandboxed workers. In
+`AC_PRIVSEP=auto` mode, a failed startup probe selects the monolithic
+fallback above for the rest of the daemon's lifetime, and three
+consecutive worker-failed periodic passes switch a started daemon to
+in-process monolithic parsing with a loud warning (and the fallback flag
+is published for `status`); `AC_PRIVSEP=required` never falls back and
+keeps failed passes inconclusive. One exception to the startup-probe
+wording above: under `AC_PRIVSEP=required`, a failed startup probe does
+not stop periodic passes from trying the worker, and a later successful
+pass restores and publishes `split` mode without a restart. A pass counts
+as successful only when at least one batch exchange completed and the
+whole split parse succeeded: a first batch that completes followed by a
+later batch that fails is a failed pass and does not publish `split`.
+This is separate from `AC_PRIVSEP=auto` startup fallback. `status` reads
+the live daemon's published policy record (mode, consecutive failure
+count, fallback flag) rather than probing the worker itself, and accepts
+it as current only when the daemon's live record lock on that inode
+confirms it still matches in-memory policy; otherwise (no record,
+invalid/stale record, or a publication failure that released the old
+lock) it falls back to its own startup-probe result, labeled as a local
+probe (not the daemon's policy). The daemon holds that lock while the
+record matches its policy, releases it before each attempted update,
+logs failed publications and retries them, and removes a stale record
+when it can. A manifest path resolving to the record inode is refused
+(and the lock re-taken), so a symlink planted in a scanned directory
+cannot release the freshness lock by closing that inode. The
+startup-probe fallback described above remains separate from this
+per-pass policy.
 
 **A small, explicitly non-exhaustive allowlist** of common legitimate
 overlay/vendor layer name prefixes (MangoHud, `vkBasalt`, RenderDoc,
@@ -492,10 +524,59 @@ environ-based checks above, manifest files live on disk and can change
 while a session is already running, so treating environ's "fixed at
 exec()" logic as an excuse to check once wouldn't be correct here. Instead
 it reuses `anon_baseline_check()`'s exact design: whatever unrecognized
-layers are already active the first time a pid is observed become that
-pid's baseline, silently, and only a *later increase* — a new
+layers are already active the first time a pid is *completely* observed
+become that pid's baseline, silently, and only a *later increase* — a new
 unrecognized layer appearing mid-session — is the signal worth a
-`LOG_WARNING`. `test.sh` proves this baseline-then-growth behavior
+`LOG_WARNING`. A baseline belongs to that process instance (pid plus
+start time): a successor reusing the same numeric pid does not inherit
+its predecessor's threshold. A partial observation (a directory whose
+listing failed or hit the enumeration budget, manifests not selected
+because the pass bound was reached, an unreadable or byte-capped
+manifest, or a disable key on an unrecognized layer that could not be
+proven) can never establish or lower a baseline. Disable-state
+uncertainty on an allowlisted layer alone does not change the
+unrecognized-layer count and does not block a baseline update.
+Flood, excess-layer, and unconfirmed-observation warnings do not by
+themselves confirm growth: they can appear without any growth. An
+excess-layer warning alone means the per-pid display limit (64) was
+reached after classification counted every active layer, not that
+classification was incomplete: a complete pass can classify every
+allowlisted layer, list 64, warn that further observations were omitted
+from the listing, and still establish a baseline. A flood warning
+alone only reports a directory above the flood threshold: it does not by
+itself mean coverage was incomplete or confirm growth, since a pass can
+still read every manifest in it. Coverage is incomplete only when the
+enumeration or pass budget, a failed listing, or an unreadable or
+byte-capped manifest actually leaves layers unexamined, or an unproven
+disable key on an unrecognized layer leaves that layer's contribution to
+the unrecognized count uncertain; the partial-scan and
+unconfirmed-observation warnings describe those cases. A manifest whose
+every spelling is gone (`ENOENT`/`ENOTDIR`) is an intentional skip and
+does not mark its directory incomplete; read or identity failures do.
+An entry whose identity cannot be established at selection is not
+admitted as a new manifest and marks its directory incomplete. When a
+directory
+exceeds one pass's budget, successive passes examine rotating windows
+rather than a cumulative union: a layer added
+in one window can be masked by baseline layers omitted from the same
+pass even though the incomplete-coverage warning stays visible. A
+system directory that stays larger than the pass bound is never fully
+observed in one pass, so it cannot establish or lower a per-pid
+baseline; the flood and incomplete-coverage warnings stay visible, and
+confirmed growth above a baseline established earlier is still
+reported. A complete pass, when the directory fits the pass bounds,
+restores exact count comparison against the baseline. Directory
+entries that resolve to the same physical manifest (for example a home
+`implicit_layer.d` symlinked to a system directory) are selected and
+parsed once per pass, while every directory association is preserved:
+a manifest reachable from a home still applies to that home, and a
+system copy still applies to every target. The recorded identity is
+re-verified on the opened file before a shared result is attributed,
+owner associations are kept only for spellings that still match, and a
+readable alias is tried when the selecting spelling cannot be opened
+(magic links stay rejected); if no spelling can supply it, every
+associated directory is marked incomplete and retried. `test.sh` proves this
+baseline-then-growth behavior
 directly: protects a victim with no manifest present yet, confirms the
 periodic check logs nothing on its first pass, drops the manifest in
 while the daemon is still running, and confirms the very next cycle logs

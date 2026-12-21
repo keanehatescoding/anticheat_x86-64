@@ -114,6 +114,13 @@ static void ac_report(const char *event_type, const char *detail);
 #define AC_PRIVSEP_MODE_UNAVAILABLE_REQUIRED 4 /* probe failed, fallback forbidden */
 static int ac_privsep_probe(void);
 static int ac_privsep_use_worker(void);
+static int ac_privsep_state_read(char *mode_buf, size_t mode_bufsz,
+                                 int *consecutive_out, int *fallback_out,
+                                 pid_t *pid_out);
+static int ac_privsep_state_read_current(char *mode_buf, size_t mode_bufsz,
+                                         int *consecutive_out,
+                                         int *fallback_out, pid_t *pid_out,
+                                         int *current_out);
 static const char *ac_privsep_mode_str(void);
 static void ac_privsep_reset_for_test(void);
 
@@ -304,6 +311,39 @@ static void print_event(const struct ac_event *e)
     fflush(stdout);
 }
 
+/* 1 = zombie/dead, 0 = readable and not zombie, -1 = unknown. */
+static int ac_pid_is_unreaped_zombie(pid_t pid)
+{
+    char path[64], buf[512];
+    FILE *f;
+    char *rparen;
+    size_t n = 0;
+
+    snprintf(path, sizeof(path), "/proc/%d/stat", (int)pid);
+    f = fopen(path, "r");
+    if (!f)
+        return -1;
+    /* Read a bounded byte prefix across embedded newlines (comm may
+     * contain one) before locating the final ')'. */
+    while (n < sizeof(buf) - 1) {
+        size_t got = fread(buf + n, 1, sizeof(buf) - 1 - n, f);
+
+        if (got == 0)
+            break;
+        n += got;
+    }
+    if (ferror(f) || n == 0) {
+        fclose(f);
+        return -1;
+    }
+    fclose(f);
+    buf[n] = '\0';
+    rparen = strrchr(buf, ')');
+    if (!rparen || rparen[1] != ' ' || !rparen[2])
+        return -1;
+    return (rparen[2] == 'Z' || rparen[2] == 'X') ? 1 : 0;
+}
+
 /* ------------------------------------------------------------------ */
 /* command: status                                                     */
 /* ------------------------------------------------------------------ */
@@ -322,16 +362,42 @@ static int cmd_status(void)
     printf("  locked            : %u\n", st.locked);
     printf("  syscall hooks     : %u (last check)\n", st.syscall_hook_count);
     {
-        int privsep_mode = ac_privsep_probe();
+        char daemon_mode[64];
+        int daemon_consec = 0, daemon_fallback = 0, daemon_current = 0;
+        pid_t daemon_pid = -1;
 
-        printf("  privsep (vulkan json): %s%s\n",
-               ac_privsep_mode_str(),
-               privsep_mode == AC_PRIVSEP_MODE_UNAVAILABLE ?
-                   " (unavailable; monolithic fallback)" :
-               privsep_mode == AC_PRIVSEP_MODE_UNAVAILABLE_REQUIRED ?
-                   " (unavailable; AC_PRIVSEP=required, per-call failures inconclusive)" :
-               privsep_mode == AC_PRIVSEP_MODE_MONOLITHIC ?
-                   " (off via AC_VKLAYER_SPLIT/AC_PRIVSEP)" : "");
+        /* Prefer the running daemon's published state (mode +
+         * consecutive worker-failure count + fallback flag): this
+         * status process probe alone cannot see daemon-resident
+         * degradation.  Accept the record as current only when the
+         * daemon holds its live record lock on that exact inode (which
+         * it releases before attempting a policy update, so a failed
+         * publication leaves any leftover record visibly stale rather
+         * than looking live); also keep the liveness/zombie check. */
+        if (ac_privsep_state_read_current(daemon_mode, sizeof(daemon_mode),
+                                          &daemon_consec, &daemon_fallback,
+                                          &daemon_pid, &daemon_current) == 0 &&
+            daemon_current &&
+            daemon_pid > 0 &&
+            (kill(daemon_pid, 0) == 0 || errno == EPERM) &&
+            ac_pid_is_unreaped_zombie(daemon_pid) == 0) {
+            printf("  privsep (vulkan json): %s (daemon pid %ld, "
+                   "consecutive worker failures %d%s)\n",
+                   daemon_mode, (long)daemon_pid, daemon_consec,
+                   daemon_fallback ? ", monolithic fallback active" : "");
+        } else {
+            int privsep_mode = ac_privsep_probe();
+
+            printf("  privsep (vulkan json): %s%s "
+                   "(local probe; no current live daemon policy record)\n",
+                   ac_privsep_mode_str(),
+                   privsep_mode == AC_PRIVSEP_MODE_UNAVAILABLE ?
+                       " (unavailable; monolithic fallback)" :
+                   privsep_mode == AC_PRIVSEP_MODE_UNAVAILABLE_REQUIRED ?
+                       " (unavailable; AC_PRIVSEP=required, per-call failures inconclusive)" :
+                   privsep_mode == AC_PRIVSEP_MODE_MONOLITHIC ?
+                       " (off via AC_VKLAYER_SPLIT/AC_PRIVSEP)" : "");
+        }
     }
     ac_close();
     return 0;
@@ -3254,12 +3320,57 @@ static void ac_environ_append_value(struct ac_environ_query *q,
     snprintf(q->value + have, sizeof(q->value) - have, "%s", val);
 }
 
+/* Applies one matching environment entry to its query, honouring the
+ * repeated-name policy described in struct ac_environ_query. */
+static void ac_environ_store(struct ac_environ_query *q, const char *val)
+{
+    q->occurrences++;
+    /* A repeated name: act on the entry (or entries) its consumer
+     * does. Taking the first LD_PRELOAD= let a benign one in front
+     * hide the one ld.so actually loads (#29); LD_AUDIT= entries
+     * all accumulate in ld.so's audit list, so none may hide
+     * another. */
+    if (q->found && q->collect_all) {
+        ac_environ_append_value(q, val);
+        return;
+    }
+    if (q->found && !q->last_wins)
+        return;
+    snprintf(q->value, sizeof(q->value), "%s", val);
+    q->truncated = strlen(val) >= sizeof(q->value);
+    q->found = 1;
+}
+
+/* Upper bound on the query keys the bucket index below can hold. Every
+ * call site passes a small fixed array; a larger nvars falls back to a
+ * linear scan rather than growing the stack. */
+#define AC_ENVIRON_INDEX_MAX 32U
+
 static void ac_parse_environ_buf(const char *buf, size_t total,
                                  struct ac_environ_query *vars,
                                  unsigned int nvars)
 {
+    size_t klen[AC_ENVIRON_INDEX_MAX];
+    unsigned int first[256], next[AC_ENVIRON_INDEX_MAX];
+    int indexed = nvars <= AC_ENVIRON_INDEX_MAX;
     size_t pos;
     unsigned int i;
+
+    /* Index the distinct keys once by their first byte, so each
+     * environment entry is looked up in a single bucket instead of
+     * being compared against every key: environ can hold thousands of
+     * entries while there are only a handful of keys. */
+    if (indexed) {
+        for (i = 0; i < 256; i++)
+            first[i] = AC_ENVIRON_INDEX_MAX;    /* chain terminator */
+        for (i = 0; i < nvars; i++) {
+            unsigned int c = (unsigned char)vars[i].name[0];
+
+            klen[i] = strlen(vars[i].name);
+            next[i] = first[c];
+            first[c] = i;
+        }
+    }
 
     for (pos = 0; pos < total; ) {
         const char *entry = buf + pos;
@@ -3273,35 +3384,41 @@ static void ac_parse_environ_buf(const char *buf, size_t total,
             pos++;
             continue;
         }
-        for (i = 0; i < nvars; i++) {
-            size_t nlen = strlen(vars[i].name);
-            const char *val = entry + nlen + 1;
-
-            if (entry_len <= nlen ||
-                strncmp(entry, vars[i].name, nlen) != 0 || entry[nlen] != '=')
-                continue;
-            vars[i].occurrences++;
-            /* A repeated name: act on the entry (or entries) its consumer
-             * does. Taking the first LD_PRELOAD= let a benign one in front
-             * hide the one ld.so actually loads (#29); LD_AUDIT= entries
-             * all accumulate in ld.so's audit list, so none may hide
-             * another. */
-            if (vars[i].found && vars[i].collect_all) {
-                ac_environ_append_value(&vars[i], val);
-                continue;
+        if (indexed) {
+            /* Match the full query name and require '=' immediately
+             * after it, exactly like the linear path below: a query
+             * name may itself contain '=', so splitting the entry at
+             * its first '=' would reject valid keys with '=' and
+             * disagree with the linear path (used when there are more
+             * than AC_ENVIRON_INDEX_MAX queries).  The value starts
+             * after the name's terminating '=', including any later
+             * '=' characters. */
+            for (i = first[(unsigned char)entry[0]];
+                 i < AC_ENVIRON_INDEX_MAX; i = next[i]) {
+                if (entry_len <= klen[i] ||
+                    entry[klen[i]] != '=' ||
+                    memcmp(entry, vars[i].name, klen[i]) != 0)
+                    continue;
+                ac_environ_store(&vars[i], entry + klen[i] + 1);
             }
-            if (vars[i].found && !vars[i].last_wins)
-                continue;
-            snprintf(vars[i].value, sizeof(vars[i].value), "%s", val);
-            vars[i].truncated = strlen(val) >= sizeof(vars[i].value);
-            vars[i].found = 1;
+        } else {
+            for (i = 0; i < nvars; i++) {
+                size_t nlen = strlen(vars[i].name);
+
+                if (entry_len <= nlen ||
+                    strncmp(entry, vars[i].name, nlen) != 0 ||
+                    entry[nlen] != '=')
+                    continue;
+                ac_environ_store(&vars[i], entry + nlen + 1);
+            }
         }
         pos += entry_len + 1;
     }
 }
 
-static int ac_read_environ_vars(int pid, struct ac_environ_query *vars,
-                                 unsigned int nvars)
+static int ac_read_environ_vars_at(int pid, struct ac_environ_query *vars,
+                                    unsigned int nvars,
+                                    unsigned long long expected_start)
 {
     char *buf;
     size_t total = 0;
@@ -3317,7 +3434,7 @@ static int ac_read_environ_vars(int pid, struct ac_environ_query *vars,
     }
 
     fd = ac_open_proc_regular(pid, "environ", O_RDONLY,
-                              AC_START_CAPTURE, NULL);
+                              expected_start, NULL);
     if (fd < 0)
         return -1;
     buf = malloc(AC_ENVIRON_BUF);
@@ -3365,6 +3482,12 @@ static int ac_read_environ_vars(int pid, struct ac_environ_query *vars,
         return -1;
     }
     return 0;
+}
+
+static int ac_read_environ_vars(int pid, struct ac_environ_query *vars,
+                                 unsigned int nvars)
+{
+    return ac_read_environ_vars_at(pid, vars, nvars, AC_START_CAPTURE);
 }
 
 /* Fills vars[AC_LD_INJECT_ENV_VARS_COUNT], one per AC_LD_INJECT_ENV_VARS
@@ -3650,10 +3773,40 @@ static int ac_vk_layer_check_interval(void)
 #define AC_MANIFEST_STR_LEN 256
 #define AC_MAX_IMPLICIT_LAYERS 64
 
+/* Parent-side trust flags for one parsed layer.  A name whose bytes
+ * were substituted by worker sanitization, or that overflowed its
+ * field (bytes discarded, so it may have been truncated), is
+ * display-only: it must never match the known-layer allowlist,
+ * however benign its visible prefix looks.  A complete name that
+ * exactly fills the field with its closing quote seen stays trusted.
+ * Mirrors the disable-key rule below. */
+#define AC_LAYER_NAME_UNTRUSTED 0x1U
+/* The layer came from a manifest read that was cut short (byte cap),
+ * so its "active" classification is a prefix observation: the loader
+ * may still find a disable_environment key past the cap.  Keep it as
+ * an observation, but do not count it as proof of baseline growth. */
+#define AC_LAYER_OBSERVATION_PARTIAL 0x2U
+/* The manifest declares a disable_environment key, but its name could
+ * not be trusted for a lookup (sanitized/substituted, overflowed the
+ * field cap, or unterminated, hence discarded by either parse path).
+ * The layer must stay listed, but an absent key was never proven: its
+ * active state is unproven, so it cannot establish or overwrite a
+ * baseline. */
+#define AC_LAYER_DISABLE_UNPROVEN 0x4U
+/* Set on the retained observation when its active classification is
+ * unconfirmed even though the manifest itself was read whole: the
+ * disable-key lookup could not be completed (unreadable/empty/truncated
+ * environ), so an absent key was never proven.  Kept separate from
+ * AC_LAYER_OBSERVATION_PARTIAL so the periodic report can name both
+ * kinds of unconfirmed observation without inflating the confirmed
+ * growth count. */
+#define AC_LAYER_OBSERVATION_UNCERTAIN 0x8U
+
 struct ac_implicit_layer {
     char name[AC_MANIFEST_STR_LEN];
     char library_path[AC_MANIFEST_STR_LEN];
     char disable_env[AC_MANIFEST_STR_LEN];   /* empty if manifest has none */
+    uint32_t flags;
 };
 
 /* Known-legitimate implicit overlay/compat/vendor layer name prefixes.
@@ -3688,23 +3841,41 @@ static int ac_layer_name_known(const char *name)
     return 0;
 }
 
+/* Allowlist membership for a parsed layer, with trust enforced: an
+ * untrusted (sanitized or possibly truncated) name never counts as
+ * known, even when its displayed prefix matches a known entry. */
+static int ac_layer_counts_known(const struct ac_implicit_layer *layer)
+{
+    return !(layer->flags & AC_LAYER_NAME_UNTRUSTED) &&
+           ac_layer_name_known(layer->name);
+}
+
 /* Finds "key" as a JSON object key (a targeted extractor for the small,
  * well-defined Vulkan layer manifest schema, not a general JSON parser)
  * followed by ':' and a quoted string, and copies the string's content
  * into out. Returns 1 if found, 0 if not. Bounded and defensive
  * throughout: the manifest is attacker-influenceable content, never
  * trusted structure. Minimal escape handling -- a backslash-escaped
- * character is copied verbatim, which is close enough for the plain
- * ASCII paths/names these manifests contain in practice; a value using
- * more exotic JSON escapes just won't match cleanly, a safe failure
- * mode (skip, not misread). */
-static int json_extract_string(const char *json, size_t json_len,
-                                const char *key, char *out, size_t outsz)
+ * character is copied without decoding it.  When escaped is non-NULL it
+ * is set if any escape was seen, because the copied bytes then need not
+ * be the loader's decoded value (e.g. "\f" copies as "f", while the
+ * loader sees a form feed); callers use that to keep such a name out of
+ * the allowlist rather than misreading it as a known layer. */
+static int json_extract_string_ex(const char *json, size_t json_len,
+                                   const char *key, char *out, size_t outsz,
+                                   int *saw_closing_quote,
+                                   int *overflowed, int *escaped)
 {
     char needle[64];
     int needle_len;
     const char *p = json, *end = json + json_len;
 
+    if (saw_closing_quote)
+        *saw_closing_quote = 0;
+    if (overflowed)
+        *overflowed = 0;
+    if (escaped)
+        *escaped = 0;
     needle_len = snprintf(needle, sizeof(needle), "\"%s\"", key);
     if (needle_len <= 0 || (size_t)needle_len >= sizeof(needle))
         return 0;
@@ -3733,16 +3904,146 @@ static int json_extract_string(const char *json, size_t json_len,
         q++;
         oi = 0;
         while (q < end && *q != '"') {
-            if (*q == '\\' && q + 1 < end)
-                q++;
+            if (*q == '\\') {
+                if (escaped)
+                    *escaped = 1;
+                if (q + 1 < end)
+                    q++;
+            }
             if (oi + 1 < outsz)
                 out[oi++] = *q;
+            else if (overflowed)
+                *overflowed = 1;
             q++;
         }
+        if (saw_closing_quote)
+            *saw_closing_quote = (q < end && *q == '"') ? 1 : 0;
         out[oi < outsz ? oi : outsz - 1] = '\0';
         return 1;
     }
     return 0;
+}
+
+__attribute__((unused))
+static int json_extract_string(const char *json, size_t json_len,
+                                const char *key, char *out, size_t outsz)
+{
+    return json_extract_string_ex(json, json_len, key, out, outsz,
+                                  NULL, NULL, NULL);
+}
+
+/* Compare the contents of a JSON string literal (without quotes) to
+ * target after decoding JSON escapes.  Only ASCII target strings are
+ * needed here ("disable_environment"); a non-ASCII code point or an
+ * invalid escape cannot equal one and fails closed.  Bounded by len;
+ * never reads past the terminator. */
+static int json_string_decodes_to(const char *s, size_t len,
+                                  const char *target)
+{
+    size_t ti = 0, tlen = strlen(target);
+    const char *p = s, *end = s + len;
+
+    while (p < end) {
+        unsigned int c;
+
+        if (*p == '\\') {
+            p++;
+            if (p >= end)
+                return 0;
+            switch (*p) {
+            case '"': c = '"'; break;
+            case '\\': c = '\\'; break;
+            case '/': c = '/'; break;
+            case 'b': c = '\b'; break;
+            case 'f': c = '\f'; break;
+            case 'n': c = '\n'; break;
+            case 'r': c = '\r'; break;
+            case 't': c = '\t'; break;
+            case 'u': {
+                unsigned int v = 0;
+                int k;
+
+                if (end - p < 5)
+                    return 0;
+                for (k = 1; k <= 4; k++) {
+                    char h = p[k];
+                    int d;
+
+                    if (h >= '0' && h <= '9')
+                        d = h - '0';
+                    else if (h >= 'a' && h <= 'f')
+                        d = h - 'a' + 10;
+                    else if (h >= 'A' && h <= 'F')
+                        d = h - 'A' + 10;
+                    else
+                        return 0;
+                    v = (v << 4) | (unsigned int)d;
+                }
+                if (v > 0x7f)
+                    return 0;
+                c = v;
+                p += 4;
+                break;
+            }
+            default:
+                return 0;
+            }
+        } else {
+            c = (unsigned char)*p;
+        }
+        if (ti >= tlen || c != (unsigned char)target[ti])
+            return 0;
+        ti++;
+        p++;
+    }
+    return ti == tlen;
+}
+
+/* Find a JSON object member name in json that decodes to name and return
+ * a pointer to its ':' separator.  Strings are scanned with quote/escape
+ * awareness so text inside a string value cannot masquerade as a member
+ * name.  *escaped is set when the matched member name used any JSON
+ * escape, i.e. its literal spelling differs from the loader's decoded
+ * name. */
+static const char *json_find_member_colon(const char *json, size_t json_len,
+                                          const char *name, int *escaped)
+{
+    const char *p = json, *end = json + json_len;
+
+    if (escaped)
+        *escaped = 0;
+    while (p < end) {
+        const char *start, *q, *r;
+        int had_escape = 0;
+
+        if (*p != '"') {
+            p++;
+            continue;
+        }
+        start = ++p;
+        while (p < end && *p != '"') {
+            if (*p == '\\') {
+                had_escape = 1;
+                if (p + 1 < end)
+                    p++;
+            }
+            p++;
+        }
+        if (p >= end)
+            return NULL;
+        q = p + 1;
+        r = q;
+        while (r < end && isspace((unsigned char)*r))
+            r++;
+        if (r < end && *r == ':' &&
+            json_string_decodes_to(start, (size_t)(p - start), name)) {
+            if (escaped)
+                *escaped = had_escape;
+            return r;
+        }
+        p = q;
+    }
+    return NULL;
 }
 
 /* Same idea as json_extract_string(), but "disable_environment"'s JSON
@@ -3754,30 +4055,46 @@ static int json_extract_string(const char *json, size_t json_len,
  * closing quote was seen before the input ended.  That distinction
  * matters when the manifest read was capped at AC_MANIFEST_MAX_BYTES
  * mid-key: the extractor then returns a short ASCII prefix that is
- * neither sanitized nor field-filling, so the caller's other
+ * neither sanitized nor overflowed, so the caller's other
  * untrusted-key checks do not fire -- but the real loader reads the
  * whole file and sees a different, full key, so the prefix must never
- * be used for an environment lookup. */
+ * be used for an environment lookup.
+ *
+ * When overflowed is non-NULL it is set to 1 if any key byte did not
+ * fit in out (beyond outsz-1 bytes).  A complete key that exactly
+ * fills the buffer with its closing quote seen is therefore not
+ * truncated, while any longer key is distinguishable from it. */
 static int json_extract_disable_env_ex(const char *json, size_t json_len,
                                        char *out, size_t outsz,
-                                       int *saw_closing_quote)
+                                       int *saw_closing_quote,
+                                       int *overflowed, int *escaped)
 {
-    static const char needle[] = "\"disable_environment\"";
     const char *hit, *end = json + json_len;
     const char *q;
     size_t oi;
+    int member_escaped = 0;
 
     if (saw_closing_quote)
         *saw_closing_quote = 0;
-    hit = memmem(json, json_len, needle, sizeof(needle) - 1);
+    if (overflowed)
+        *overflowed = 0;
+    if (escaped)
+        *escaped = 0;
+    hit = json_find_member_colon(json, json_len, "disable_environment",
+                                 &member_escaped);
     if (!hit)
         return 0;
-    q = hit + sizeof(needle) - 1;
-    while (q < end && isspace((unsigned char)*q))
-        q++;
-    if (q >= end || *q != ':')
-        return 0;
-    q++;
+    if (member_escaped) {
+        /* The member name decodes to disable_environment only because
+         * of escapes and we do not decode it for lookup: treat the key
+         * as declared but unusable/unproven rather than as absent. */
+        if (escaped)
+            *escaped = 1;
+        if (outsz)
+            out[0] = '\0';
+        return 1;
+    }
+    q = hit + 1;
     while (q < end && isspace((unsigned char)*q))
         q++;
     if (q >= end || *q != '{')
@@ -3790,10 +4107,21 @@ static int json_extract_disable_env_ex(const char *json, size_t json_len,
     q++;
     oi = 0;
     while (q < end && *q != '"') {
-        if (*q == '\\' && q + 1 < end)
-            q++;
+        if (*q == '\\') {
+            /* We do not decode JSON escapes, so an escaped key's bytes
+             * are not the loader's real variable name (e.g. "X\u0041"
+             * copies as "Xu0041" but the loader decodes "XA").  Flag
+             * any escape so both parse paths treat the key as unproven
+             * rather than letting it suppress an active layer. */
+            if (escaped)
+                *escaped = 1;
+            if (q + 1 < end)
+                q++;
+        }
         if (oi + 1 < outsz)
             out[oi++] = *q;
+        else if (overflowed)
+            *overflowed = 1;
         q++;
     }
     if (saw_closing_quote)
@@ -3806,8 +4134,11 @@ __attribute__((unused))
 static int json_extract_disable_env(const char *json, size_t json_len,
                                      char *out, size_t outsz)
 {
-    return json_extract_disable_env_ex(json, json_len, out, outsz, NULL);
+    return json_extract_disable_env_ex(json, json_len, out, outsz,
+                                       NULL, NULL, NULL);
 }
+
+static size_t ac_vklayer_utf8_seq_len(const unsigned char *s);
 
 /* Monolithic layer extraction from one manifest buffer, shared by the
  * directory scan and the tests.  Both paths agree on the
@@ -3821,22 +4152,100 @@ static int ac_layer_from_manifest_monolithic(const char *json,
                                              size_t json_len,
                                              struct ac_implicit_layer *layer)
 {
-    int saw_closing_quote = 0;
+    int saw_closing_quote = 0, name_closed = 0;
+    int name_overflow = 0, name_escaped = 0;
+    int disable_overflow = 0, disable_escaped = 0;
 
     memset(layer, 0, sizeof(*layer));
-    if (!json_extract_string(json, json_len, "name", layer->name,
-                             sizeof(layer->name)) ||
+    if (!json_extract_string_ex(json, json_len, "name", layer->name,
+                                sizeof(layer->name), &name_closed,
+                                &name_overflow, &name_escaped) ||
         !json_extract_string(json, json_len, "library_path",
                              layer->library_path,
                              sizeof(layer->library_path)))
         return 0;
     if (json_extract_disable_env_ex(json, json_len, layer->disable_env,
                                     sizeof(layer->disable_env),
-                                    &saw_closing_quote) &&
-        (!saw_closing_quote ||
-         strlen(layer->disable_env) == sizeof(layer->disable_env) - 1))
-        layer->disable_env[0] = '\0';   /* unterminated/truncated: never look up */
+                                    &saw_closing_quote, &disable_overflow,
+                                    &disable_escaped) &&
+        (!saw_closing_quote || disable_overflow || disable_escaped)) {
+        layer->disable_env[0] = '\0';   /* unusable key: never look up */
+        /* A key was declared but its name is not usable (unterminated,
+         * overflowed even with a raw NUL first byte, or escaped and not
+         * decoded): remember that this is unproven, not the same as
+         * "no key". */
+        layer->flags |= AC_LAYER_DISABLE_UNPROVEN;
+    }
+    if (layer->disable_env[0]) {
+        /* Same never-suppress rule as the split path, applied to the
+         * raw bytes here: an invalid-UTF-8 key is not the loader's real
+         * variable name, so it may not hide this layer.  A complete
+         * key that exactly fills the field (closing quote seen, no
+         * bytes discarded, no escapes) stays trusted. */
+        size_t dl = strlen(layer->disable_env);
+        size_t k = 0;
+        int bad = 0;
+
+        while (!bad && k < dl) {
+            size_t n = ac_vklayer_utf8_seq_len(
+                (const unsigned char *)layer->disable_env + k);
+
+            if (n == 0 || k + n > dl) {
+                bad = 1;
+                break;
+            }
+            k += n;
+        }
+        if (bad) {
+            layer->disable_env[0] = '\0';
+            layer->flags |= AC_LAYER_DISABLE_UNPROVEN;
+        }
+    }
+    {
+        /* Name trust on this path: an overflowing name may have been
+         * truncated, an invalid UTF-8 sequence means the raw bytes
+         * are not the name a strict reader sees, an escaped value was
+         * copied without decoding (so it need not be the loader's
+         * name), and an unterminated value (input cut inside the name)
+         * is only a prefix that a full read may extend.  Any of these
+         * and the name is display-only: it must not match the allowlist
+         * (ac_layer_counts_known).  A complete unescaped name stays
+         * trusted even if the manifest is cut later in the file,
+         * including a name that exactly fills the field with its
+         * closing quote seen and no bytes discarded. */
+        size_t nl = strlen(layer->name);
+        size_t k = 0;
+        int bad = name_overflow || name_escaped;
+
+        while (!bad && k < nl) {
+            size_t n = ac_vklayer_utf8_seq_len(
+                (const unsigned char *)layer->name + k);
+
+            if (n == 0 || k + n > nl) {
+                bad = 1;
+                break;
+            }
+            k += n;
+        }
+        if (bad || (!name_closed && layer->name[0]))
+            layer->flags |= AC_LAYER_NAME_UNTRUSTED;
+    }
     return 1;
+}
+
+/* Account-database lookup, injectable in the included-source tests (same
+ * test-seam pattern as ac_set_start_time_reader()) so an account backend
+ * failure can be simulated without a fake NSS module. */
+typedef int (*ac_pwuid_reader_fn)(uid_t, struct passwd *, char *, size_t,
+                                  struct passwd **);
+static ac_pwuid_reader_fn g_pwuid_reader;
+
+static int ac_pwuid_read(uid_t uid, struct passwd *pwbuf, char *pwdata,
+                         size_t pwdata_sz, struct passwd **pw)
+{
+    if (g_pwuid_reader)
+        return g_pwuid_reader(uid, pwbuf, pwdata, pwdata_sz, pw);
+    return getpwuid_r(uid, pwbuf, pwdata, pwdata_sz, pw);
 }
 
 /* Resolves the target process's real uid (from /proc/<pid>/status,
@@ -3844,11 +4253,18 @@ static int ac_layer_from_manifest_monolithic(const char *json,
  * per-user implicit-layer manifest paths can be checked correctly --
  * the daemon runs as root, so its own $HOME is irrelevant to what a
  * game running as a different, unprivileged user would actually have
- * loaded. Returns 0 on success (fills home), -1 otherwise. The scan
- * caller makes inconclusive (EAGAIN/ESRCH/ENOENT) resolve failures
- * fatal; other failures (e.g. no passwd entry) fall back to
- * system-wide directories as before. */
-static int ac_resolve_pid_home(int pid, char *home, size_t homesz)
+ * loaded. Returns 0 on success (fills home), -1 otherwise, with errno
+ * distinguishing "this uid has no account/home" (EINVAL: there is
+ * simply nothing per-user to check) from every other failure (gone or
+ * unconfirmed target, unreadable /proc entry, failed account lookup:
+ * the target was not observed).  account_lookup_failed_out separates a
+ * failed account lookup after identity/start-time was verified, so the
+ * periodic caller can still observe system directories while treating
+ * that target's home coverage as incomplete. */
+static int ac_resolve_pid_home_start_uid(int pid, char *home, size_t homesz,
+                                         unsigned long long *start_out,
+                                         int *account_lookup_failed_out,
+                                         uid_t *uid_out)
 {
     char line[256];
     uid_t uid = (uid_t)-1;
@@ -3857,11 +4273,20 @@ static int ac_resolve_pid_home(int pid, char *home, size_t homesz)
     FILE *f;
     int fd;
 
+    if (start_out)
+        *start_out = 0;
+    if (account_lookup_failed_out)
+        *account_lookup_failed_out = 0;
+    if (uid_out)
+        *uid_out = (uid_t)-1;
     /* Identity is checked around the open (start-time), so a reused PID
      * cannot make us scan some other user's home. A failure to confirm
      * identity is EAGAIN (see ac_open_proc_regular()); "no such user" is
-     * EINVAL, so callers can tell "inconclusive" from "no home". */
-    fd = ac_open_proc_regular(pid, "status", O_RDONLY, AC_START_CAPTURE, NULL);
+     * EINVAL, so callers can tell "inconclusive" from "no home".  The
+     * captured start-time lets the periodic pass re-check later that
+     * the same instance whose home was scanned supplies its environ. */
+    fd = ac_open_proc_regular(pid, "status", O_RDONLY, AC_START_CAPTURE,
+                              start_out);
     if (fd < 0)
         return -1;
     f = fdopen(fd, "r");
@@ -3896,13 +4321,74 @@ static int ac_resolve_pid_home(int pid, char *home, size_t homesz)
         errno = EINVAL;
         return -1;
     }
-    if (getpwuid_r(uid, &pwbuf, pwdata, sizeof(pwdata), &pw) != 0 ||
-        !pw || !pw->pw_dir) {
+    if (uid_out)
+        *uid_out = uid;         /* kept even when the account lookup fails */
+    {
+        int rc = ac_pwuid_read(uid, &pwbuf, pwdata, sizeof(pwdata), &pw);
+
+        if (rc != 0) {
+            /* The account database could not be consulted: unlike "no
+             * such account", this says nothing about the target's
+             * directories, so the caller must treat the pid as
+             * unobserved.  EINVAL is reserved for the no-account
+             * result, so a backend that returns it is reported as a
+             * generic lookup failure instead. */
+            errno = rc == EINVAL ? EIO : rc;
+            if (account_lookup_failed_out)
+                *account_lookup_failed_out = 1;
+            return -1;
+        }
+    }
+    if (!pw || !pw->pw_dir) {   /* read completed; no account/home */
         errno = EINVAL;
         return -1;
     }
     snprintf(home, homesz, "%s", pw->pw_dir);
     return 0;
+}
+
+static int ac_resolve_pid_home_start(int pid, char *home, size_t homesz,
+                                     unsigned long long *start_out,
+                                     int *account_lookup_failed_out)
+{
+    return ac_resolve_pid_home_start_uid(pid, home, homesz, start_out,
+                                         account_lookup_failed_out, NULL);
+}
+
+/* Current real uid of a live process (/proc/<pid>/status, first "Uid:"
+ * field).  Start-time alone does not identify a launcher that changes
+ * its real uid in place: the periodic pass compares this against the
+ * uid captured when it resolved the target's home, so results found
+ * under the old account's home are never applied to the new account.
+ * Returns 0 and fills *uid, or -1 (target gone or unreadable). */
+static int ac_proc_real_uid(int pid, uid_t *uid)
+{
+    char line[256];
+    FILE *f;
+    int fd, found = 0;
+
+    fd = ac_open_proc_regular(pid, "status", O_RDONLY, AC_START_CAPTURE,
+                              NULL);
+    if (fd < 0)
+        return -1;
+    f = fdopen(fd, "r");
+    if (!f) {
+        close(fd);
+        return -1;
+    }
+    while (fgets(line, sizeof(line), f)) {
+        unsigned long v;
+
+        if (sscanf(line, "Uid: %lu", &v) == 1) {
+            *uid = (uid_t)v;
+            found = 1;
+            break;
+        }
+    }
+    if (ferror(f))
+        found = 0;
+    fclose(f);
+    return found ? 0 : -1;
 }
 
 /* ------------------------------------------------------------------ */
@@ -3914,8 +4400,70 @@ static int ac_resolve_pid_home(int pid, char *home, size_t homesz)
 #define AC_VKLAYER_WORKER_KIND 0x564b4a31U /* "VKJ1" */
 /* reserved bit 0 (wire_out): the disable_environment key was sanitized
  * or truncated, so it is display-only and must never feed the parent's
- * environment lookup -- only this bit is ever valid in `reserved`. */
+ * environment lookup.  Bit 1: the layer name was substituted or may
+ * have been truncated (field-filling), so it must never match the
+ * known-layer allowlist.  Only these bits are ever valid in
+ * `reserved`. */
 #define AC_VKLAYER_FLAG_DISABLE_ENV_UNTRUSTED 0x1U
+#define AC_VKLAYER_FLAG_NAME_UNTRUSTED 0x2U
+#define AC_VKLAYER_FLAGS_MASK \
+    (AC_VKLAYER_FLAG_DISABLE_ENV_UNTRUSTED | AC_VKLAYER_FLAG_NAME_UNTRUSTED)
+/* Batch protocol (version 2), used by the periodic pass: one spawn
+ * serves up to AC_VKLAYER_BATCH_MAX_ITEMS manifests.  The parent
+ * sends one header packet, then one packet per manifest in a fixed
+ * order, and the worker replies with one fixed record per manifest
+ * in the same order.  Each item packet stays within the single-shot
+ * per-manifest wire size; the batch deadline is a quarter-second
+ * base plus five milliseconds per manifest. */
+#define AC_VKLAYER_BATCH_VERSION 2U
+#define AC_VKLAYER_BATCH_KIND_HDR 0x564b4a48U  /* "VKJH" */
+#define AC_VKLAYER_BATCH_KIND_ITEM 0x564b4a49U /* "VKJI" */
+#define AC_VKLAYER_BATCH_KIND_OUT 0x564b4a4fU  /* "VKJO" */
+#define AC_VKLAYER_BATCH_MAX_ITEMS 64U
+#define AC_VKLAYER_BATCH_DEADLINE_BASE_MS 250U
+#define AC_VKLAYER_BATCH_DEADLINE_PER_ITEM_MS 5U
+
+struct ac_vklayer_batch_hdr {
+    uint32_t version;
+    uint32_t kind;
+    uint32_t count;
+    uint32_t total_bytes;
+    uint32_t deadline_ms;
+    uint32_t reserved;
+};
+
+struct ac_vklayer_batch_in {
+    uint32_t version;
+    uint32_t kind;
+    uint32_t index;
+    uint32_t len;
+    uint32_t truncated;
+    uint32_t reserved;
+    char json[AC_MANIFEST_MAX_BYTES];
+};
+
+struct ac_vklayer_batch_out {
+    uint32_t version;
+    uint32_t kind;
+    uint32_t index;
+    int32_t status;             /* 1 match, 0 no match, -1 worker error */
+    int32_t errno_;
+    uint32_t truncated;
+    uint32_t disable_environment;
+    uint32_t flags;             /* AC_VKLAYER_FLAG_* bits */
+    uint32_t name_len;
+    uint32_t library_path_len;
+    uint32_t disable_env_len;
+    char name[AC_MANIFEST_STR_LEN];
+    char library_path[AC_MANIFEST_STR_LEN];
+    char disable_env[AC_MANIFEST_STR_LEN];
+};
+
+static uint32_t ac_vklayer_batch_deadline_ms(unsigned int count)
+{
+    return AC_VKLAYER_BATCH_DEADLINE_BASE_MS +
+           AC_VKLAYER_BATCH_DEADLINE_PER_ITEM_MS * count;
+}
 /* 65534 is the conventional nobody/nogroup id, SHARED with every other
  * nobody process -- it is not a unique dedicated identity, and isolation
  * must not be read as coming from the uid.  It comes from zero
@@ -3981,6 +4529,603 @@ static pid_t g_vklayer_stale_pids[AC_VKLAYER_MAX_STALE];
  * inconclusive, exactly as designed. */
 static int g_privsep_mode = AC_PRIVSEP_MODE_UNPROBED;
 static int g_privsep_probe_errno;
+
+/* Periodic-pass failure policy (#144): a global count of consecutive
+ * passes in which split mode was selected and the worker failed.
+ * Three in a row switches the periodic check to monolithic parsing
+ * (auto mode only; required mode never falls back), while the worker
+ * is still attempted once per batch and the first fully successful
+ * pass restores split mode.  Factored as a small state machine so
+ * the mock suite can drive it with injected results. */
+#define AC_PRIVSEP_FALLBACK_AFTER_FAILURES 3
+#define AC_PRIVSEP_POLICY_SPLIT 0
+#define AC_PRIVSEP_POLICY_INCONCLUSIVE 1
+#define AC_PRIVSEP_POLICY_FALLBACK 2
+
+struct ac_privsep_policy_state {
+    int consecutive_failures;
+    int fallback_active;
+};
+
+static struct ac_privsep_policy_state g_privsep_policy;
+
+static int ac_privsep_policy_step(struct ac_privsep_policy_state *pol,
+                                  int required, int worker_failed)
+{
+    if (!worker_failed) {
+        pol->consecutive_failures = 0;
+        pol->fallback_active = 0;
+        return AC_PRIVSEP_POLICY_SPLIT;
+    }
+    pol->consecutive_failures++;
+    if (required)
+        return AC_PRIVSEP_POLICY_INCONCLUSIVE;
+    if (pol->fallback_active ||
+        pol->consecutive_failures >= AC_PRIVSEP_FALLBACK_AFTER_FAILURES) {
+        pol->fallback_active = 1;
+        return AC_PRIVSEP_POLICY_FALLBACK;
+    }
+    return AC_PRIVSEP_POLICY_INCONCLUSIVE;
+}
+
+/* Operator-visible daemon state: the consecutive-failure counter is
+ * daemon-resident, and the standalone status command runs in its own
+ * process, so the daemon publishes mode + count to a small file on
+ * every change and status reads it back.  No kernel state involved.
+ * The path is a variable only so tests (which include this file) can
+ * point it at a temporary file.
+ *
+ * The record lives in a directory of its own, /run/anticheat-daemon,
+ * owned by the publishing euid (root, for the daemon).  It must not
+ * share a directory with either of the other services:
+ *   - /run/anticheat is documented (README.md) as owned by the
+ *     non-root report account, and publication requires the parent to
+ *     be owned by the publishing euid, so every publish would fail
+ *     with EPERM;
+ *   - /var/lib/anticheat is the report service's database directory
+ *     (server/ac_server.service: owned by the `anticheat` account,
+ *     0700/0750, ReadWritePaths=), so a root-owned requirement there
+ *     would break the report server, and an account-owned one would
+ *     break publication.
+ * /run is tmpfs: a record never outlives a reboot, and status already
+ * treats a record whose pid is not live as stale.
+ *
+ * Settled hardening (#144): the directory must be owned by the
+ * publishing euid and not group/other-writable (never a symlink); the
+ * file is created private (0600) with O_EXCL so the publisher never
+ * writes into a file it did not create and local readers cannot open
+ * the replacement before its write lock is held; only after writing
+ * and acquiring that whole-file POSIX write lock is it fchmod'd 0644
+ * and installed by rename from the same-directory temporary.  status
+ * reads it with O_NOFOLLOW (below), so a planted symlink can neither
+ * redirect the daemon's write nor status's read. */
+#define AC_PRIVSEP_STATE_PATH "/run/anticheat-daemon/privsep.state"
+static const char *g_privsep_state_path = AC_PRIVSEP_STATE_PATH;
+static int ac_vklayer_move_fd_above_2(int *fd);
+static int g_privsep_state_lock_fd = -1;
+static char g_privsep_state_lock_path[PATH_MAX];
+/* POSIX write record lock held on the currently published state-record
+ * inode while it matches the daemon's in-memory policy.  status treats
+ * the lock as the live proof that the record is current; it is released
+ * before any attempted policy update so a failed publication (for
+ * example a read-only /run) leaves the old record visibly stale even if
+ * it cannot be unlinked.  POSIX record locks are process-owned, not
+ * inherited across fork(), so resolver/worker children can never keep an
+ * invalidated record looking current. */
+static int g_privsep_state_cur_fd = -1;
+/* Identity of the record inode carrying the freshness lock.  Manifest
+ * reads must never close a descriptor for this inode: POSIX record locks
+ * are process-owned and any close releases them. */
+static dev_t g_privsep_state_dev;
+static ino_t g_privsep_state_ino;
+static int g_privsep_state_id_valid;
+/* Set when the policy record needs (re)publication; the periodic pass
+ * retries at its start. */
+static int g_privsep_state_pending;
+
+static void ac_privsep_state_invalidate(void)
+{
+    g_privsep_state_id_valid = 0;
+    if (g_privsep_state_cur_fd >= 0) {
+        close(g_privsep_state_cur_fd);
+        g_privsep_state_cur_fd = -1;
+    }
+}
+
+/* Re-take the freshness write lock after a close that may have dropped
+ * it (a manifest path resolving to the record inode).  A failure means
+ * the record can no longer be proven current, so stop advertising it. */
+static void ac_privsep_state_reassert_lock(void)
+{
+    struct flock fl;
+    int r;
+
+    if (g_privsep_state_cur_fd < 0 || !g_privsep_state_id_valid)
+        return;
+    memset(&fl, 0, sizeof(fl));
+    fl.l_type = F_WRLCK;
+    fl.l_whence = SEEK_SET;
+    do {
+        r = fcntl(g_privsep_state_cur_fd, F_SETLK, &fl);
+    } while (r < 0 && errno == EINTR);
+    if (r < 0) {
+        /* Someone else holds a conflicting lock on the record inode.
+         * The record is no longer provably current, so stop advertising
+         * it -- but schedule the same republish retry used for a failed
+         * publication instead of leaving status on its local probe. */
+        ac_privsep_state_invalidate();
+        g_privsep_state_pending = 1;
+    }
+}
+
+static int ac_privsep_state_lock(void)
+{
+    char lock_path[PATH_MAX];
+    int fd;
+
+    if (snprintf(lock_path, sizeof(lock_path), "%s.lock", g_privsep_state_path)
+        >= (int)sizeof(lock_path)) {
+        errno = ENAMETOOLONG;
+        return -1;
+    }
+    if (g_privsep_state_lock_fd >= 0 &&
+        strcmp(g_privsep_state_lock_path, lock_path) == 0)
+        return 0;
+    if (g_privsep_state_lock_fd >= 0) {
+        close(g_privsep_state_lock_fd);
+        g_privsep_state_lock_fd = -1;
+        g_privsep_state_lock_path[0] = '\0';
+    }
+    fd = open(lock_path, O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600);
+    if (fd < 0)
+        return -1;
+    /* A daemon started with stdio closed must not put the lock or the
+     * published record on fd 0-2: a warning written to stderr would
+     * otherwise land in the record and corrupt it. */
+    if (ac_vklayer_move_fd_above_2(&fd) < 0) {
+        int saved = errno;
+
+        close(fd);
+        errno = saved;
+        return -1;
+    }
+    /* Tighten an existing inode without replacing it (replacement would
+     * let concurrent publishers lock different files). The state record
+     * itself remains 0644/readable. */
+    if (fchmod(fd, 0600) < 0) {
+        int saved = errno;
+        close(fd);
+        errno = saved;
+        return -1;
+    }
+    if (flock(fd, LOCK_EX | LOCK_NB) != 0) {
+        int saved = errno;
+        close(fd);
+        errno = saved;
+        return -1;
+    }
+    snprintf(g_privsep_state_lock_path, sizeof(g_privsep_state_lock_path),
+             "%s", lock_path);
+    g_privsep_state_lock_fd = fd;
+    return 0;
+}
+
+static int ac_privsep_state_publish(const char *mode_name,
+                                    int consecutive_failures,
+                                    int fallback_active, pid_t pid)
+{
+    char tmp_path[PATH_MAX];
+    char dir_path[PATH_MAX];
+    char *slash;
+    int fd, saved;
+
+    /* Any previously published record stops being confirmed current as
+     * soon as a new policy is about to be written: the live lock moves
+     * to the replacement only after a successful rename. */
+    ac_privsep_state_invalidate();
+    snprintf(dir_path, sizeof(dir_path), "%s", g_privsep_state_path);
+    slash = strrchr(dir_path, '/');
+    if (slash && slash != dir_path) {
+        struct stat st;
+        mode_t old_umask;
+        int mk;
+
+        *slash = '\0';
+        /* Create it 0755 whatever the daemon's umask is: a 002 umask
+         * would otherwise yield a group-writable directory that the
+         * check below (correctly) refuses. */
+        old_umask = umask(022);
+        mk = mkdir(dir_path, 0755);
+        saved = errno;
+        (void)umask(old_umask);
+        if (mk < 0 && saved != EEXIST) {
+            errno = saved;
+            return -1;
+        }
+        if (lstat(dir_path, &st) < 0)
+            return -1;
+        if (S_ISLNK(st.st_mode)) {
+            errno = ELOOP;
+            return -1;
+        }
+        if (!S_ISDIR(st.st_mode)) {
+            errno = ENOTDIR;
+            return -1;
+        }
+        if (st.st_uid != geteuid() ||
+            (st.st_mode & (S_IWGRP | S_IWOTH))) {
+            errno = EPERM;
+            return -1;
+        }
+    }
+    /* One publisher at a time: a second daemon must not overwrite a
+     * live daemon's record (status would then lose the first daemon's
+     * actual mode/failure state).  The flock is held for process
+     * lifetime and released automatically on exit. */
+    if (ac_privsep_state_lock() < 0)
+        return -1;
+    if (snprintf(tmp_path, sizeof(tmp_path), "%s.tmp%ld",
+                 g_privsep_state_path, (long)pid) >=
+        (int)sizeof(tmp_path)) {
+        errno = ENAMETOOLONG;
+        goto publish_failed;
+    }
+    /* O_EXCL, never O_TRUNC: write only into a file this call created.
+     * A leftover temporary (same pid reused after a crash) is removed
+     * once and recreated; anything else that still collides is an
+     * error rather than a file we would truncate.  Keep the temporary
+     * private (0600) until the daemon's write lock is held on it, so a
+     * local reader holding a conflicting lock cannot make publication
+     * fail in an otherwise healthy, writable state directory. */
+    fd = open(tmp_path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC |
+              O_NOFOLLOW, 0600);
+    if (fd < 0 && errno == EEXIST) {
+        (void)unlink(tmp_path);
+        fd = open(tmp_path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC |
+                  O_NOFOLLOW, 0600);
+    }
+    if (fd < 0)
+        goto publish_failed;
+    if (ac_vklayer_move_fd_above_2(&fd) < 0) {
+        saved = errno;
+        close(fd);
+        unlink(tmp_path);
+        errno = saved;
+        goto publish_failed;
+    }
+    if (fchmod(fd, 0600) < 0) {
+        saved = errno;
+        close(fd);
+        unlink(tmp_path);
+        errno = saved;
+        goto publish_failed;
+    }
+    {
+        char buf[256];
+        int len = snprintf(buf, sizeof(buf),
+                           "mode=%s\nconsecutive_failures=%d\n"
+                           "fallback=%d\npid=%ld\n",
+                           mode_name, consecutive_failures,
+                           fallback_active, (long)pid);
+        ssize_t written = 0;
+        sigset_t xfsz_set, old_set, pending_set;
+        int had_pending = 0, write_errno = 0;
+
+        /* A soft RLIMIT_FSIZE below the record size makes write() fail
+         * with EFBIG and raises SIGXFSZ, whose default action would
+         * terminate the daemon (the state record is advisory; startup
+         * must continue monitoring).  Block only this signal around
+         * this write, consume the pending signal generated here, and
+         * restore the previous mask -- never change the process-wide
+         * disposition for unrelated writes. */
+        sigemptyset(&xfsz_set);
+        sigaddset(&xfsz_set, SIGXFSZ);
+        if (sigprocmask(SIG_BLOCK, &xfsz_set, &old_set) < 0) {
+            saved = errno;
+            close(fd);
+            unlink(tmp_path);
+            errno = saved;
+            goto publish_failed;
+        }
+        if (sigpending(&pending_set) == 0)
+            had_pending = sigismember(&pending_set, SIGXFSZ) ? 1 : -1;
+        while (len > 0 && written < len) {
+            ssize_t n = write(fd, buf + written, (size_t)(len - written));
+
+            if (n < 0) {
+                if (errno == EINTR)
+                    continue;
+                write_errno = errno;
+                break;
+            }
+            written += n;
+        }
+        if (sigpending(&pending_set) == 0 &&
+            sigismember(&pending_set, SIGXFSZ) && had_pending != 1) {
+            struct timespec zero = { 0, 0 };
+
+            while (sigtimedwait(&xfsz_set, NULL, &zero) < 0 &&
+                   errno == EINTR)
+                ;
+        }
+        if (sigprocmask(SIG_SETMASK, &old_set, NULL) < 0 && !write_errno)
+            write_errno = errno;
+        if (write_errno) {
+            close(fd);
+            unlink(tmp_path);
+            errno = write_errno;
+            goto publish_failed;
+        }
+        /* Lock the replacement inode before exposing it: status only
+         * trusts a record while the daemon holds its POSIX write record
+         * lock, and taking the lock while the temporary is still private
+         * (0600) means no local reader can already hold a conflicting
+         * lock on this inode.  Process-owned POSIX locks are not
+         * inherited by fork(), unlike flock/open-file-description locks. */
+        {
+            struct flock fl;
+            int lr;
+
+            memset(&fl, 0, sizeof(fl));
+            fl.l_type = F_WRLCK;
+            fl.l_whence = SEEK_SET;
+            do {
+                lr = fcntl(fd, F_SETLK, &fl);
+            } while (lr < 0 && errno == EINTR);
+            if (lr < 0) {
+                saved = errno;
+                close(fd);
+                unlink(tmp_path);
+                errno = saved;
+                goto publish_failed;
+            }
+        }
+        /* Now that the write lock is held, publish the record readable
+         * (0644) just before installing it by rename. */
+        if (fchmod(fd, 0644) < 0) {
+            saved = errno;
+            close(fd);
+            unlink(tmp_path);
+            errno = saved;
+            goto publish_failed;
+        }
+    }
+    if (rename(tmp_path, g_privsep_state_path) < 0) {
+        saved = errno;
+        close(fd);
+        unlink(tmp_path);
+        errno = saved;
+        goto publish_failed;
+    }
+    {
+        struct stat st;
+
+        if (fstat(fd, &st) == 0) {
+            g_privsep_state_dev = st.st_dev;
+            g_privsep_state_ino = st.st_ino;
+            g_privsep_state_id_valid = 1;
+        }
+    }
+    g_privsep_state_cur_fd = fd;
+    return 0;
+
+publish_failed:
+    /* The previous inode was already unlocked on entry (and any temp
+     * fd closed here), so even if this best-effort removal fails on a
+     * read-only /run, status can no longer confirm the old snapshot as
+     * current and uses its labeled local probe. */
+    {
+        int saved = errno;
+
+        (void)unlink(g_privsep_state_path);
+        errno = saved;
+        return -1;
+    }
+}
+
+/* Strict decimal field parser for the state file: the whole token must
+ * be a number in [min, max], followed by nothing but trailing
+ * whitespace.  atoi()/atol() silently turned "oops" into 0 and
+ * "12junk" into 12, which displayed defaults for a corrupt record. */
+static int ac_state_parse_long(const char *tok, long min, long max,
+                               long *out)
+{
+    char *end;
+    long v;
+
+    errno = 0;
+    v = strtol(tok, &end, 10);
+    if (errno != 0 || end == tok || v < min || v > max)
+        return -1;
+    while (*end == ' ' || *end == '\t' || *end == '\n' || *end == '\r')
+        end++;
+    if (*end != '\0')
+        return -1;
+    *out = v;
+    return 0;
+}
+
+/* The mode names ac_privsep_mode_name() publishes.  Anything else in
+ * the file is corrupt (or from an incompatible build), not a mode. */
+static int ac_privsep_state_mode_valid(const char *mode)
+{
+    return strcmp(mode, "split") == 0 ||
+           strcmp(mode, "monolithic") == 0 ||
+           strcmp(mode, "unavailable") == 0;
+}
+
+/* A published record is trusted by a reader running as `euid` only if
+ * it is a regular file owned by root or by that same account, and not
+ * group/other-writable.  Root-owned records are trusted by non-root
+ * readers: a non-root account cannot create one in a root-owned state
+ * directory, and root is the daemon's normal publishing account.  A
+ * record owned by any other account is refused -- a service account
+ * that owns a socket directory must not be able to plant a record that
+ * a privileged `status` displays, attributed to any live pid.  The
+ * impact is limited to status output, but a forged record can hide a
+ * monolithic fallback, so it is not trusted. */
+static int ac_privsep_state_trusted(const struct stat *st, uid_t euid)
+{
+    return S_ISREG(st->st_mode) &&
+           (st->st_uid == 0 || st->st_uid == euid) &&
+           (st->st_mode & (S_IWGRP | S_IWOTH)) == 0;
+}
+
+/* Parse the published state file.  Returns 0 on success (any output
+ * may be NULL), -1 when the file is absent or malformed.  Every field
+ * is required and validated: a record with a valid mode but
+ * "consecutive_failures=oops", a negative count, a fallback flag
+ * outside {0,1}, or a non-positive pid is rejected as a whole rather
+ * than displayed with defaults.  Opened O_NOFOLLOW and O_NONBLOCK and
+ * required to be a regular file: a symlinked state path is refused,
+ * never followed (settled #144 hardening), and a FIFO planted at the
+ * path is rejected instead of blocking status in open(). */
+static int ac_privsep_state_read_ex(char *mode_buf, size_t mode_bufsz,
+                                    int *consecutive_out, int *fallback_out,
+                                    pid_t *pid_out, int *current_out)
+{
+    struct stat st;
+    FILE *f;
+    char *line = NULL;
+    size_t linecap = 0;
+    ssize_t linelen;
+    char mode[64] = "";
+    long consec = 0, fallback = 0, pid = 0;
+    int seen_mode = 0, seen_consec = 0, seen_fallback = 0, seen_pid = 0;
+    int bad = 0, current = 0;
+    int fd;
+
+    if (current_out)
+        *current_out = 0;
+    fd = open(g_privsep_state_path,
+              O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+    if (fd < 0)
+        return -1;
+    if (fstat(fd, &st) < 0 ||
+        !ac_privsep_state_trusted(&st, geteuid())) {
+        close(fd);
+        return -1;
+    }
+    f = fdopen(fd, "r");
+    if (!f) {
+        close(fd);
+        return -1;
+    }
+    while (!bad && (linelen = getline(&line, &linecap, f)) != -1) {
+        long v;
+
+        if (linelen <= 0 || (size_t)linelen > 255 ||
+            memchr(line, '\0', (size_t)linelen) != NULL) {
+            bad = 1;
+            break;
+        }
+
+        if (strncmp(line, "mode=", 5) == 0) {
+            size_t n = strlen(line + 5);
+
+            if (seen_mode) {
+                bad = 1;
+            } else {
+                while (n > 0 && (line[5 + n - 1] == '\n' ||
+                                 line[5 + n - 1] == '\r'))
+                    line[5 + --n] = '\0';
+                if (strlen(line + 5) >= sizeof(mode) ||
+                    !ac_privsep_state_mode_valid(line + 5))
+                    bad = 1;
+                else {
+                    snprintf(mode, sizeof(mode), "%s", line + 5);
+                    seen_mode = 1;
+                }
+            }
+        } else if (strncmp(line, "consecutive_failures=", 21) == 0) {
+            if (seen_consec || ac_state_parse_long(line + 21, 0, INT_MAX, &v) < 0)
+                bad = 1;
+            else {
+                consec = v;
+                seen_consec = 1;
+            }
+        } else if (strncmp(line, "fallback=", 9) == 0) {
+            if (seen_fallback || ac_state_parse_long(line + 9, 0, 1, &v) < 0)
+                bad = 1;
+            else {
+                fallback = v;
+                seen_fallback = 1;
+            }
+        } else if (strncmp(line, "pid=", 4) == 0) {
+            if (seen_pid || ac_state_parse_long(line + 4, 1, INT_MAX, &v) < 0)
+                bad = 1;
+            else {
+                pid = v;
+                seen_pid = 1;
+            }
+        } else {
+            /* Reject malformed or unknown lines: the state record is a
+             * small fixed schema published by this daemon. */
+            bad = 1;
+        }
+    }
+    if (current_out) {
+        struct flock fl;
+        int gr;
+
+        /* F_GETLK reports only a conflicting lock held by another
+         * process, and never blocks.  Only the daemon's own whole-file
+         * write record lock (F_WRLCK owned by the pid recorded in this
+         * file) proves the record still matches in-memory policy: a
+         * reader's F_RDLCK or a lock held by any other pid must not make
+         * an invalidated leftover record look current.  Check after
+         * reading the content so a concurrent replacement cannot
+         * validate stale content. */
+        memset(&fl, 0, sizeof(fl));
+        fl.l_type = F_WRLCK;
+        fl.l_whence = SEEK_SET;
+        do {
+            gr = fcntl(fd, F_GETLK, &fl);
+        } while (gr < 0 && errno == EINTR);
+        if (gr < 0) {
+            int saved = errno;
+
+            free(line);
+            fclose(f);
+            errno = saved;
+            return -1;
+        }
+        current = fl.l_type == F_WRLCK && fl.l_pid == (pid_t)pid;
+    }
+    free(line);
+    fclose(f);
+    if (bad || !seen_mode || !seen_consec || !seen_fallback || !seen_pid)
+        return -1;
+    if (mode_buf && mode_bufsz > 0)
+        snprintf(mode_buf, mode_bufsz, "%s", mode);
+    if (consecutive_out)
+        *consecutive_out = (int)consec;
+    if (fallback_out)
+        *fallback_out = (int)fallback;
+    if (pid_out)
+        *pid_out = (pid_t)pid;
+    if (current_out)
+        *current_out = current;
+    return 0;
+}
+
+__attribute__((unused))
+static int ac_privsep_state_read(char *mode_buf, size_t mode_bufsz,
+                                 int *consecutive_out, int *fallback_out,
+                                 pid_t *pid_out)
+{
+    return ac_privsep_state_read_ex(mode_buf, mode_bufsz, consecutive_out,
+                                    fallback_out, pid_out, NULL);
+}
+
+static int ac_privsep_state_read_current(char *mode_buf, size_t mode_bufsz,
+                                         int *consecutive_out,
+                                         int *fallback_out, pid_t *pid_out,
+                                         int *current_out)
+{
+    return ac_privsep_state_read_ex(mode_buf, mode_bufsz, consecutive_out,
+                                    fallback_out, pid_out, current_out);
+}
 
 static int ac_privsep_required(void)
 {
@@ -4151,33 +5296,41 @@ static void ac_vklayer_worker_handle(const char *json, size_t json_len,
     out->errno_ = 0;
     out->status = 0;
 
-    if (json_extract_string(json, json_len, "name", out->name,
-                             sizeof(out->name)) &&
+    int name_closed = 0, name_overflow = 0, name_escaped = 0;
+
+    if (json_extract_string_ex(json, json_len, "name", out->name,
+                                sizeof(out->name), &name_closed,
+                                &name_overflow, &name_escaped) &&
         json_extract_string(json, json_len, "library_path", out->library_path,
                              sizeof(out->library_path))) {
         {
-            int saw_closing_quote = 0;
+            int saw_closing_quote = 0, disable_overflow = 0;
+            int disable_escaped = 0;
 
             out->disable_environment =
                 json_extract_disable_env_ex(json, json_len, out->disable_env,
                                             sizeof(out->disable_env),
-                                            &saw_closing_quote) ? 1U : 0U;
-            /* Unterminated key (input capped mid-key): the prefix is
-             * valid ASCII and far from the field cap, so only the
-             * missing closing quote reveals it is not the loader's
-             * real key.  Flag it like the sanitized/truncated cases
-             * below (non-empty keys only: an empty prefix needs no
-             * flag, the parent looks up nothing for it anyway). */
-            if (out->disable_environment && !saw_closing_quote &&
-                out->disable_env[0] != '\0')
+                                            &saw_closing_quote,
+                                            &disable_overflow,
+                                            &disable_escaped) ? 1U : 0U;
+            /* Declared key is unusable for lookup if its closing quote
+             * was never seen (input capped mid-key, including EOF right
+             * after the opening quote leaves an empty prefix), key
+             * bytes were discarded at the field cap, or it contained
+             * JSON escapes that this extractor does not decode.  Flag
+             * it so the parent keeps "declared but unproven" distinct
+             * from "no key" for baseline decisions -- an empty unclosed
+             * key must not look like an absent one. */
+            if (out->disable_environment &&
+                (!saw_closing_quote || disable_overflow || disable_escaped))
                 out->reserved |= AC_VKLAYER_FLAG_DISABLE_ENV_UNTRUSTED;
         }
         {
-            int ignored_changed = 0, disable_changed = 0;
+            int name_changed = 0, ignored_changed = 0, disable_changed = 0;
 
             out->name_len = ac_vklayer_sanitize_field(out->name,
                                                       sizeof(out->name),
-                                                      &ignored_changed);
+                                                      &name_changed);
             out->library_path_len =
                 ac_vklayer_sanitize_field(out->library_path,
                                           sizeof(out->library_path),
@@ -4188,16 +5341,28 @@ static void ac_vklayer_worker_handle(const char *json, size_t json_len,
                                           &disable_changed);
             /* The disable key feeds the parent's environment lookup, so
              * it is lookup identity, not just display: if sanitization
-             * substituted a byte, or the key filled the whole field
-             * (cap-1: it may have been truncated -- an exactly-cap-1
-             * key is conservatively treated the same), flag it so the
-             * parent discards it instead of looking up the sanitized
-             * or truncated bytes.  Display fields above keep the '?'
-             * substitution without any such consequence. */
-            if (out->disable_env_len &&
-                (disable_changed ||
-                 out->disable_env_len == sizeof(out->disable_env) - 1))
+             * substituted a byte, flag it so the parent discards it
+             * instead of looking up the sanitized bytes.  Truncation
+             * was already detected at extraction (overflowed field),
+             * so a complete key that exactly fills the field is
+             * trusted; display fields above keep the '?' substitution
+             * without any such consequence. */
+            if (out->disable_env_len && disable_changed)
                 out->reserved |= AC_VKLAYER_FLAG_DISABLE_ENV_UNTRUSTED;
+            /* The name feeds the parent's allowlist comparison, so it
+             * is lookup identity too: substituted, overflowing (bytes
+             * discarded at the field cap), escaped without decoding
+             * (the copied bytes need not equal the loader's name), or
+             * unterminated (input cut inside the name, leaving only a
+             * prefix) names are flagged so the parent never counts
+             * them as known layers.  A complete unescaped name stays
+             * trusted even if the manifest is cut after it, including
+             * a name that exactly fills the field with its closing
+             * quote seen and no bytes discarded. */
+            if (out->name_len &&
+                (name_changed || name_overflow || name_escaped ||
+                 !name_closed))
+                out->reserved |= AC_VKLAYER_FLAG_NAME_UNTRUSTED;
         }
         out->status = 1;
     } else {
@@ -4675,6 +5840,86 @@ static int ac_vklayer_worker_main(int sock_fd)
     /* MSG_TRUNC reports the true packet length: an oversized packet is
      * rejected by the exact-length check below, never silently cut. */
     nread = recv(sock_fd, &in, sizeof(in), MSG_TRUNC);
+    if (nread < (ssize_t)(sizeof(in.version) + sizeof(in.kind)))
+        _exit(1);
+    if (in.kind == AC_VKLAYER_BATCH_KIND_HDR) {
+        /* Batch protocol: header, then one item packet in and one
+         * fixed reply out, in order, until the announced count is
+         * served.  The pre-exec 1 s alarm and CPU limit already bound
+         * this worker's life (the batch deadline for a full batch is
+         * 570 ms, so the rounded-up alarm is the existing one); the
+         * parent enforces the exact deadline and closes the socket
+         * on expiry, which ends any blocked recv here. */
+        struct ac_vklayer_batch_hdr hdr;
+        static struct ac_vklayer_batch_in item;
+        struct ac_vklayer_batch_out bout;
+        uint32_t total = 0;
+        uint32_t i;
+
+        /* Check the received length before touching any header field,
+         * then decode into an object of the header's own type: reading
+         * the wire_in storage through a batch_hdr pointer would be
+         * type punning (and could read past the packet). */
+        if (nread != (ssize_t)sizeof(hdr))
+            _exit(1);
+        memset(&hdr, 0, sizeof(hdr));
+        memcpy(&hdr, &in, sizeof(hdr));
+        if (hdr.version != AC_VKLAYER_BATCH_VERSION ||
+            hdr.kind != AC_VKLAYER_BATCH_KIND_HDR ||
+            hdr.reserved != 0 || hdr.count == 0 ||
+            hdr.count > AC_VKLAYER_BATCH_MAX_ITEMS ||
+            hdr.deadline_ms != ac_vklayer_batch_deadline_ms(hdr.count) ||
+            hdr.total_bytes >
+                hdr.count * (uint32_t)AC_MANIFEST_MAX_BYTES)
+            _exit(1);
+        for (i = 0; i < hdr.count; i++) {
+            struct ac_vklayer_wire_out out;
+            ssize_t nitem;
+
+            memset(&item, 0, sizeof(item));
+            nitem = recv(sock_fd, &item, sizeof(item), MSG_TRUNC);
+            if (nitem < (ssize_t)offsetof(struct ac_vklayer_batch_in,
+                                         json) ||
+                item.version != AC_VKLAYER_BATCH_VERSION ||
+                item.kind != AC_VKLAYER_BATCH_KIND_ITEM ||
+                item.index != i || item.reserved != 0 ||
+                item.len > AC_MANIFEST_MAX_BYTES ||
+                item.truncated > 1U ||
+                item.len > sizeof(item.json) ||
+                (size_t)nitem != offsetof(struct ac_vklayer_batch_in,
+                                           json) + item.len)
+                _exit(1);
+            total += item.len;
+            if (total > hdr.total_bytes)
+                _exit(1);
+            if (i + 1 == hdr.count && total != hdr.total_bytes)
+                _exit(1);
+            ac_vklayer_worker_handle(item.json, item.len,
+                                     (int)item.truncated, &out);
+            memset(&bout, 0, sizeof(bout));
+            bout.version = AC_VKLAYER_BATCH_VERSION;
+            bout.kind = AC_VKLAYER_BATCH_KIND_OUT;
+            bout.index = i;
+            bout.status = out.status;
+            bout.errno_ = out.errno_;
+            bout.truncated = out.truncated;
+            bout.disable_environment = out.disable_environment;
+            bout.flags = out.reserved;
+            bout.name_len = out.name_len;
+            bout.library_path_len = out.library_path_len;
+            bout.disable_env_len = out.disable_env_len;
+            memcpy(bout.name, out.name, sizeof(bout.name));
+            memcpy(bout.library_path, out.library_path,
+                   sizeof(bout.library_path));
+            memcpy(bout.disable_env, out.disable_env,
+                   sizeof(bout.disable_env));
+            nwritten = write(sock_fd, &bout, sizeof(bout));
+            if (nwritten != (ssize_t)sizeof(bout))
+                _exit(1);
+        }
+        (void)close(sock_fd);
+        _exit(0);
+    }
     if (nread < (ssize_t)offsetof(struct ac_vklayer_wire_in, json))
         _exit(1);
     if (in.version != AC_VKLAYER_WORKER_VERSION ||
@@ -4776,8 +6021,8 @@ static int ac_vklayer_output_valid(const struct ac_vklayer_wire_out *r,
 
     if (r->version != AC_VKLAYER_WORKER_VERSION ||
         r->kind != AC_VKLAYER_WORKER_KIND ||
-        (r->reserved & ~AC_VKLAYER_FLAG_DISABLE_ENV_UNTRUSTED) != 0U)
-        return 0;       /* only the untrusted-disable-key bit may be set */
+        (r->reserved & ~AC_VKLAYER_FLAGS_MASK) != 0U)
+        return 0;       /* only the two untrusted bits may be set */
     if (r->status < -1 || r->status > 1 || r->errno_ < 0)
         return 0;
     if (r->truncated != (truncated_in ? 1U : 0U) || r->truncated > 1U ||
@@ -4806,13 +6051,20 @@ static int ac_vklayer_output_valid(const struct ac_vklayer_wire_out *r,
          * the legacy scan listed such a layer (as "(unnamed)"), so the
          * parent must accept a zero length here -- only errno_ rejects
          * a match.  Length/terminator/UTF-8 checks already ran above.
-         * The untrusted-disable-key flag is only meaningful on a match
-         * with a non-empty key: flag set with an empty key is a
-         * malformed reply, caught here rather than silently trusted. */
+         * The untrusted-disable-key flag means the manifest declared
+         * disable_environment but its key was unusable; that includes
+         * an unclosed declaration with an empty key, so the flag is
+         * valid whenever disable_environment is set (and malformed
+         * when no key was declared at all). */
         if (r->errno_ != 0)
             return 0;
+        if (!r->disable_environment && r->disable_env_len)
+            return 0;
         if ((r->reserved & AC_VKLAYER_FLAG_DISABLE_ENV_UNTRUSTED) &&
-            !r->disable_env_len)
+            !r->disable_environment)
+            return 0;
+        if ((r->reserved & AC_VKLAYER_FLAG_NAME_UNTRUSTED) &&
+            !r->name_len)
             return 0;
     } else if (r->status == 0) {
         if (r->errno_ != 0 || r->name_len || r->library_path_len ||
@@ -4828,13 +6080,77 @@ static int ac_vklayer_output_valid(const struct ac_vklayer_wire_out *r,
     return 1;
 }
 
+/* Spawn one sandboxed worker and hand the parent its socket and pid.
+ * Shared by the single-shot and batch exchanges; the caller owns the
+ * socket and must reap (bounded) the pid.  Returns 0 or -1 with errno
+ * set (EAGAIN when no stale-reap slot is free, in which case an
+ * earlier abandoned worker could not be tracked if we forked). */
+static int ac_vklayer_spawn_worker(int *sock_out, pid_t *pid_out)
+{
+    int socks[2] = { -1, -1 };
+    int exe_fd = -1;
+    pid_t pid;
+    int saved;
+
+    ac_vklayer_reap_stale();
+    if (!ac_vklayer_stale_slot_free()) {
+        errno = EAGAIN;     /* inconclusive; a later sweep frees a slot */
+        return -1;
+    }
+    if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, socks) < 0)
+        return -1;
+    exe_fd = open("/proc/self/exe", O_RDONLY | O_CLOEXEC);
+    if (exe_fd < 0)
+        goto fail;
+    /* Retained fds above 2 before forking (a caller with closed stdio
+     * recycles those slots in socketpair()/open()); the child also
+     * re-checks in ac_vklayer_exec_worker(). */
+    if (ac_vklayer_move_fd_above_2(&socks[1]) < 0 ||
+        ac_vklayer_move_fd_above_2(&exe_fd) < 0)
+        goto fail;      /* closes every fd still >= 0, incl. any
+                         * descriptor a failed move left untouched */
+    pid = fork();
+    if (pid < 0)
+        goto fail;
+    if (pid == 0) {
+        if (close(socks[0]) < 0)
+            _exit(126);
+        ac_vklayer_exec_worker(exe_fd, socks[1]);
+    }
+    close(socks[1]);
+    close(exe_fd);
+    *sock_out = socks[0];
+    *pid_out = pid;
+    return 0;
+
+fail:
+    saved = errno;
+    if (socks[0] >= 0)
+        close(socks[0]);
+    if (socks[1] >= 0)
+        close(socks[1]);
+    if (exe_fd >= 0)
+        close(exe_fd);
+    errno = saved;
+    return -1;
+}
+
+/* Bounded reap shared by both exchanges: closing the socket also
+ * disarms a worker waiting for input; a stuck worker is tracked in
+ * the stale table rather than blocking the scan. */
+static void ac_vklayer_reap_worker(pid_t pid)
+{
+    if (pid > 0 &&
+        ac_vklayer_waitpid(pid, 250) < 0 && errno == ETIMEDOUT)
+        ac_vklayer_abandon(pid);
+}
+
 /* Returns 1 match, 0 no match, -1 worker/transport/parse-format failure.
  * No caller can turn a worker problem into disabled/clean/finding. */
 static int ac_vklayer_worker_scan(const char *json, size_t json_len,
                                    int truncated, struct ac_implicit_layer *layer)
 {
-    int socks[2] = { -1, -1 };
-    int exe_fd = -1;
+    int sock = -1;
     pid_t pid = -1;
     int result = -1;
     int sent = 0;
@@ -4846,26 +6162,8 @@ static int ac_vklayer_worker_scan(const char *json, size_t json_len,
     int deadline_ms = AC_VKLAYER_WORKER_TIMEOUT_MS;
     struct timespec start, now;
 
-    ac_vklayer_reap_stale();
-    if (!ac_vklayer_stale_slot_free()) {
-        errno = EAGAIN;     /* inconclusive; a later sweep frees a slot */
-        return -1;
-    }
     if (json_len > AC_MANIFEST_MAX_BYTES)
         return -1;
-    if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, socks) < 0)
-        return -1;
-    exe_fd = open("/proc/self/exe", O_RDONLY | O_CLOEXEC);
-    if (exe_fd < 0)
-        goto out;
-    /* Retained fds above 2 before forking (a caller with closed stdio
-     * recycles those slots in socketpair()/open()); the child also
-     * re-checks in ac_vklayer_exec_worker(). */
-    if (ac_vklayer_move_fd_above_2(&socks[1]) < 0 ||
-        ac_vklayer_move_fd_above_2(&exe_fd) < 0)
-        goto out;       /* out: closes every fd still >= 0, incl. any
-                         * descriptor a failed move left untouched */
-
     memset(&in, 0, sizeof(in));
     in.version = AC_VKLAYER_WORKER_VERSION;
     in.kind = AC_VKLAYER_WORKER_KIND;
@@ -4875,28 +6173,18 @@ static int ac_vklayer_worker_scan(const char *json, size_t json_len,
         memcpy(in.json, json, json_len);
     send_len = offsetof(struct ac_vklayer_wire_in, json) + json_len;
 
-    pid = fork();
-    if (pid < 0)
-        goto out;
-    if (pid == 0) {
-        if (close(socks[0]) < 0)
-            _exit(126);
-        ac_vklayer_exec_worker(exe_fd, socks[1]);
-    }
-    close(socks[1]);
-    socks[1] = -1;
-    close(exe_fd);
-    exe_fd = -1;
+    if (ac_vklayer_spawn_worker(&sock, &pid) < 0)
+        return -1;
 
     /* Bounded SOCK_SEQPACKET send.  EAGAIN/EINTR/short packets are
      * inconclusive; no partial JSON is ever parsed. */
     {
-        ssize_t n = send(socks[0], &in, send_len, MSG_NOSIGNAL | MSG_DONTWAIT);
+        ssize_t n = send(sock, &in, send_len, MSG_NOSIGNAL | MSG_DONTWAIT);
 
         if (n == (ssize_t)send_len)
             sent = 1;
         else if (n < 0 && errno == EINTR) {
-            ssize_t retry = send(socks[0], &in, send_len, MSG_NOSIGNAL | MSG_DONTWAIT);
+            ssize_t retry = send(sock, &in, send_len, MSG_NOSIGNAL | MSG_DONTWAIT);
 
             if (retry == (ssize_t)send_len)
                 sent = 1;
@@ -4908,7 +6196,7 @@ static int ac_vklayer_worker_scan(const char *json, size_t json_len,
     memset(&out, 0, sizeof(out));
     if (clock_gettime(CLOCK_MONOTONIC, &start) < 0)
         goto out;
-    pfd.fd = socks[0];
+    pfd.fd = sock;
     pfd.events = POLLIN;
     pfd.revents = 0;
     for (;;) {
@@ -4934,7 +6222,7 @@ static int ac_vklayer_worker_scan(const char *json, size_t json_len,
             goto out;
         }
         {
-            ssize_t nread = recv(socks[0], &out, sizeof(out), MSG_TRUNC);
+            ssize_t nread = recv(sock, &out, sizeof(out), MSG_TRUNC);
 
             if (nread == (ssize_t)sizeof(out)) {
                 received = 1;
@@ -4953,6 +6241,8 @@ static int ac_vklayer_worker_scan(const char *json, size_t json_len,
         result = 0;
     } else if (out.status == 1) {
         memset(layer, 0, sizeof(*layer));
+        if (out.reserved & AC_VKLAYER_FLAG_NAME_UNTRUSTED)
+            layer->flags |= AC_LAYER_NAME_UNTRUSTED;
         memcpy(layer->name, out.name, out.name_len);
         layer->name[out.name_len] = '\0';
         memcpy(layer->library_path, out.library_path, out.library_path_len);
@@ -4961,32 +6251,338 @@ static int ac_vklayer_worker_scan(const char *json, size_t json_len,
             !(out.reserved & AC_VKLAYER_FLAG_DISABLE_ENV_UNTRUSTED)) {
             memcpy(layer->disable_env, out.disable_env, out.disable_env_len);
             layer->disable_env[out.disable_env_len] = '\0';
+        } else if (out.reserved & AC_VKLAYER_FLAG_DISABLE_ENV_UNTRUSTED) {
+            /* Flagged key: sanitized or truncated, so its bytes are not
+             * the manifest's real disable_environment name.  Keep the
+             * layer listed (never suppress on an unusable key), but
+             * record that a key was declared and could not be checked:
+             * "unproven" is not the same as "no disable key", so this
+             * observation cannot establish or lower a baseline. */
+            layer->flags |= AC_LAYER_DISABLE_UNPROVEN;
         }
-        /* Flagged key: sanitized or truncated, so its bytes are not the
-         * manifest's real disable_environment name.  layer->disable_env
-         * stays empty (the memset above), i.e. "not provably disabled":
-         * the layer is listed as active.  This deliberately differs
-         * from the monolithic path, which compares the raw bytes --
-         * conservative in the split direction only, because a miss is
-         * an evasion while a spurious listing is merely noise. */
         result = 1;
     }
 
 out:
-    if (socks[0] >= 0)
-        close(socks[0]);
-    if (socks[1] >= 0)
-        close(socks[1]);
-    if (exe_fd >= 0)
-        close(exe_fd);
-    if (pid > 0) {
-        /* Closing the socket also disarms a worker waiting for input.
-         * Bound reaping; recoverable self-killed workers are reaped,
-         * stuck kernel-D workers are tracked rather than blocking scan. */
-        if (ac_vklayer_waitpid(pid, 250) < 0 && errno == ETIMEDOUT)
-            ac_vklayer_abandon(pid);
-    }
+    if (sock >= 0)
+        close(sock);
+    ac_vklayer_reap_worker(pid);
     return result;
+}
+
+struct ac_vklayer_batch_item {
+    const char *json;
+    uint32_t len;
+    uint32_t truncated;
+};
+
+struct ac_vklayer_batch_result {
+    int32_t status;     /* 1 match, 0 no match, -1 worker error */
+    struct ac_implicit_layer layer;
+};
+
+/* Absolute-deadline helpers for the batch exchange.  SEQPACKET sends
+ * are all-or-nothing packets: poll for writability, then one
+ * non-blocking send must carry the whole packet, or the exchange is
+ * inconclusive.  Received packets are size-checked with MSG_TRUNC so
+ * an oversized reply is rejected, never silently cut. */
+static int ac_vklayer_batch_remaining_ms(const struct timespec *start,
+                                         uint32_t deadline_ms)
+{
+    struct timespec now, deadline;
+    long rem_ms;
+    long rem_ns;
+
+    if (clock_gettime(CLOCK_MONOTONIC, &now) < 0)
+        return -1;
+    deadline.tv_sec = start->tv_sec + (time_t)(deadline_ms / 1000U);
+    deadline.tv_nsec = start->tv_nsec +
+                       (long)(deadline_ms % 1000U) * 1000000L;
+    if (deadline.tv_nsec >= 1000000000L) {
+        deadline.tv_sec++;
+        deadline.tv_nsec -= 1000000000L;
+    }
+    if (now.tv_sec > deadline.tv_sec ||
+        (now.tv_sec == deadline.tv_sec && now.tv_nsec >= deadline.tv_nsec))
+        return 0;
+    rem_ns = (long)(deadline.tv_sec - now.tv_sec) * 1000000000L +
+             (deadline.tv_nsec - now.tv_nsec);
+    if (rem_ns <= 0)
+        return 0;
+    /* Round up fractional ms so poll does not expire before the deadline. */
+    rem_ms = (rem_ns + 999999L) / 1000000L;
+    if (rem_ms > INT_MAX)
+        rem_ms = INT_MAX;
+    return (int)rem_ms;
+}
+
+static int ac_vklayer_batch_send(int sock, const void *buf, size_t len,
+                                 const struct timespec *start,
+                                 uint32_t deadline_ms)
+{
+    for (;;) {
+        int remaining = ac_vklayer_batch_remaining_ms(start, deadline_ms);
+        struct pollfd pfd;
+        ssize_t n;
+        int rc;
+
+        if (remaining <= 0) {
+            errno = ETIMEDOUT;
+            return -1;
+        }
+        pfd.fd = sock;
+        pfd.events = POLLOUT;
+        pfd.revents = 0;
+        rc = poll(&pfd, 1, remaining);
+        if (rc == 0) {
+            if (ac_vklayer_batch_remaining_ms(start, deadline_ms) > 0)
+                continue;
+            errno = ETIMEDOUT;
+            return -1;
+        }
+        if (rc < 0) {
+            if (errno == EINTR)
+                continue;
+            return -1;
+        }
+        if (!(pfd.revents & POLLOUT)) {
+            errno = EIO;
+            return -1;
+        }
+        if (ac_vklayer_batch_remaining_ms(start, deadline_ms) <= 0) {
+            errno = ETIMEDOUT;
+            return -1;
+        }
+        n = send(sock, buf, len, MSG_NOSIGNAL | MSG_DONTWAIT);
+        if (n == (ssize_t)len) {
+            /* Resumed after the deadline between the clock check and
+             * send(): a full packet still transferred is not a timely
+             * exchange.  The next receive would reject the expired
+             * batch anyway, so report ETIMEDOUT and let the caller close
+             * the exchange rather than retrying a packet already sent. */
+            if (ac_vklayer_batch_remaining_ms(start, deadline_ms) <= 0) {
+                errno = ETIMEDOUT;
+                return -1;
+            }
+            return 0;
+        }
+        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK ||
+                      errno == EINTR))
+            continue;
+        if (n >= 0 && n < (ssize_t)len)
+            errno = EIO;    /* short packet: stream alignment lost */
+        return -1;
+    }
+}
+
+static int ac_vklayer_batch_recv(int sock, void *buf, size_t len,
+                                 const struct timespec *start,
+                                 uint32_t deadline_ms)
+{
+    for (;;) {
+        int remaining = ac_vklayer_batch_remaining_ms(start, deadline_ms);
+        struct pollfd pfd;
+        ssize_t n;
+        int rc;
+
+        if (remaining <= 0) {
+            errno = ETIMEDOUT;
+            return -1;
+        }
+        pfd.fd = sock;
+        pfd.events = POLLIN;
+        pfd.revents = 0;
+        rc = poll(&pfd, 1, remaining);
+        if (rc == 0) {
+            if (ac_vklayer_batch_remaining_ms(start, deadline_ms) > 0)
+                continue;
+            errno = ETIMEDOUT;
+            return -1;
+        }
+        if (rc < 0) {
+            if (errno == EINTR)
+                continue;
+            return -1;
+        }
+        /* A worker that has sent its final reply closes the socket
+         * and exits, so the last batch reply legitimately arrives
+         * with POLLIN|POLLHUP together.  Drain the queued packet
+         * first (exactly as the single-shot exchange does); only a
+         * hangup/error with nothing readable is a failure.  A recv
+         * that returns 0 (EOF, no packet) falls through to EIO. */
+        if (!(pfd.revents & POLLIN)) {
+            if (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) {
+                errno = EIO;
+                return -1;
+            }
+            continue;
+        }
+        n = recv(sock, buf, len, MSG_TRUNC | MSG_DONTWAIT);
+        if (n == (ssize_t)len) {
+            /* Readiness can arrive just as the budget expires: a reply
+             * accepted after the deadline must not count, or a late
+             * batch could report the worker as recovered.  A reply
+             * still within budget (including POLLIN|POLLHUP drained
+             * above) is accepted. */
+            if (ac_vklayer_batch_remaining_ms(start, deadline_ms) <= 0) {
+                errno = ETIMEDOUT;
+                return -1;
+            }
+            return 0;
+        }
+        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK ||
+                      errno == EINTR))
+            continue;
+        errno = (n > (ssize_t)len) ? EMSGSIZE : EIO;
+        return -1;
+    }
+}
+
+/* Drive one batch exchange over an already-spawned worker socket.
+ * Split out from the spawning wrapper so tests can fault-inject with
+ * a fake (unsandboxed) peer.  Returns 0 when every reply was
+ * received and validated (individual results may still be status
+ * -1), or -1 on any transport, framing, deadline, or validation
+ * failure, which makes the whole pass inconclusive. */
+static int ac_vklayer_batch_exchange(int sock,
+                                     const struct ac_vklayer_batch_item *items,
+                                     unsigned int count,
+                                     struct ac_vklayer_batch_result *results,
+                                     uint32_t deadline_ms)
+{
+    struct ac_vklayer_batch_hdr hdr;
+    struct timespec start;
+    uint32_t total = 0;
+    unsigned int i;
+
+    if (count == 0 || count > AC_VKLAYER_BATCH_MAX_ITEMS) {
+        errno = EINVAL;
+        return -1;
+    }
+    for (i = 0; i < count; i++) {
+        if (items[i].len > AC_MANIFEST_MAX_BYTES ||
+            items[i].truncated > 1U) {
+            errno = EINVAL;
+            return -1;
+        }
+        total += items[i].len;
+    }
+    if (clock_gettime(CLOCK_MONOTONIC, &start) < 0)
+        return -1;
+    memset(&hdr, 0, sizeof(hdr));
+    hdr.version = AC_VKLAYER_BATCH_VERSION;
+    hdr.kind = AC_VKLAYER_BATCH_KIND_HDR;
+    hdr.count = count;
+    hdr.total_bytes = total;
+    hdr.deadline_ms = deadline_ms;
+    if (ac_vklayer_batch_send(sock, &hdr, sizeof(hdr), &start,
+                              deadline_ms) < 0)
+        return -1;
+    for (i = 0; i < count; i++) {
+        static struct ac_vklayer_batch_in in;
+        struct ac_vklayer_batch_out bout;
+        struct ac_vklayer_wire_out out;
+        size_t send_len;
+
+        memset(&in, 0, sizeof(in));
+        in.version = AC_VKLAYER_BATCH_VERSION;
+        in.kind = AC_VKLAYER_BATCH_KIND_ITEM;
+        in.index = i;
+        in.len = items[i].len;
+        in.truncated = items[i].truncated;
+        if (items[i].len)
+            memcpy(in.json, items[i].json, items[i].len);
+        send_len = offsetof(struct ac_vklayer_batch_in, json) +
+                   items[i].len;
+        if (ac_vklayer_batch_send(sock, &in, send_len, &start,
+                                  deadline_ms) < 0)
+            return -1;
+        memset(&bout, 0, sizeof(bout));
+        if (ac_vklayer_batch_recv(sock, &bout, sizeof(bout), &start,
+                                  deadline_ms) < 0)
+            return -1;
+        if (bout.version != AC_VKLAYER_BATCH_VERSION ||
+            bout.kind != AC_VKLAYER_BATCH_KIND_OUT || bout.index != i) {
+            errno = EIO;
+            return -1;
+        }
+        /* Reuse the single-shot field validation verbatim: translate
+         * the batch record into the v1 shape (version/kind checked
+         * above in batch terms) and let ac_vklayer_output_valid
+         * judge status, lengths, terminators, UTF-8, and flags. */
+        memset(&out, 0, sizeof(out));
+        out.version = AC_VKLAYER_WORKER_VERSION;
+        out.kind = AC_VKLAYER_WORKER_KIND;
+        out.status = bout.status;
+        out.errno_ = bout.errno_;
+        out.truncated = bout.truncated;
+        out.disable_environment = bout.disable_environment;
+        out.reserved = bout.flags;
+        out.name_len = bout.name_len;
+        out.library_path_len = bout.library_path_len;
+        out.disable_env_len = bout.disable_env_len;
+        memcpy(out.name, bout.name, sizeof(out.name));
+        memcpy(out.library_path, bout.library_path,
+               sizeof(out.library_path));
+        memcpy(out.disable_env, bout.disable_env,
+               sizeof(out.disable_env));
+        if (!ac_vklayer_output_valid(&out, (int)items[i].truncated)) {
+            errno = EIO;
+            return -1;
+        }
+        memset(&results[i], 0, sizeof(results[i]));
+        results[i].status = out.status;
+        if (out.status == 1) {
+            struct ac_implicit_layer *layer = &results[i].layer;
+
+            if (out.reserved & AC_VKLAYER_FLAG_NAME_UNTRUSTED)
+                layer->flags |= AC_LAYER_NAME_UNTRUSTED;
+            memcpy(layer->name, out.name, out.name_len);
+            layer->name[out.name_len] = '\0';
+            memcpy(layer->library_path, out.library_path,
+                   out.library_path_len);
+            layer->library_path[out.library_path_len] = '\0';
+            if (out.disable_env_len &&
+                !(out.reserved &
+                  AC_VKLAYER_FLAG_DISABLE_ENV_UNTRUSTED)) {
+                memcpy(layer->disable_env, out.disable_env,
+                       out.disable_env_len);
+                layer->disable_env[out.disable_env_len] = '\0';
+            } else if (out.reserved &
+                       AC_VKLAYER_FLAG_DISABLE_ENV_UNTRUSTED) {
+                /* Keep the declared-but-unusable key distinct from an
+                 * absent one (see the single-shot decode above). */
+                layer->flags |= AC_LAYER_DISABLE_UNPROVEN;
+            }
+        }
+    }
+    return 0;
+}
+
+/* One sandboxed batch round trip.  Returns 0 when all replies were
+ * received and validated, -1 (errno set) on any spawn, transport,
+ * deadline, or validation failure. */
+static int ac_vklayer_worker_batch_scan(
+    const struct ac_vklayer_batch_item *items, unsigned int count,
+    struct ac_vklayer_batch_result *results)
+{
+    int sock = -1;
+    pid_t pid = -1;
+    int rc;
+
+    if (ac_vklayer_spawn_worker(&sock, &pid) < 0)
+        return -1;
+    rc = ac_vklayer_batch_exchange(sock, items, count, results,
+                                   ac_vklayer_batch_deadline_ms(count));
+    {
+        int saved = errno;
+
+        close(sock);
+        ac_vklayer_reap_worker(pid);
+        if (rc < 0)
+            errno = saved;
+    }
+    return rc;
 }
 
 /* One-time privsep probe: a real sandboxed round trip with a fixed
@@ -5046,6 +6642,42 @@ static int ac_privsep_use_worker(void)
 static const char *ac_privsep_mode_str(void)
 {
     return ac_privsep_mode_name(ac_privsep_probe());
+}
+
+/* Publish the daemon's current privsep mode + policy counters for
+ * the status command.  Best-effort for detection, but not silently
+ * dropped: a failed publication removes any stale record, is logged
+ * on the first failure and periodically afterward, and is remembered
+ * and retried on a later periodic pass, so a transient write failure
+ * during recovery cannot leave `status` showing fallback while the
+ * worker is healthy (or split after a fallback). */
+static unsigned long g_privsep_state_failures;
+
+static void ac_privsep_publish_state(void)
+{
+    int mode = (g_privsep_mode != AC_PRIVSEP_MODE_UNPROBED)
+               ? g_privsep_mode : ac_privsep_probe();
+
+    if (ac_privsep_state_publish(ac_privsep_mode_name(mode),
+                                 g_privsep_policy.consecutive_failures,
+                                 g_privsep_policy.fallback_active,
+                                 getpid()) == 0) {
+        if (g_privsep_state_pending)
+            logmsg(LOG_INFO, "privsep: daemon state record published "
+                   "after earlier failure");
+        g_privsep_state_pending = 0;
+        g_privsep_state_failures = 0;
+    } else {
+        int saved = errno;
+        int was_pending = g_privsep_state_pending;
+
+        g_privsep_state_failures++;
+        if (!was_pending || g_privsep_state_failures % 60 == 0)
+            logmsg(LOG_WARNING, "privsep: daemon state record publication "
+                   "failed (%s); status falls back to a labeled local probe "
+                   "until a retry succeeds", strerror(saved));
+        g_privsep_state_pending = 1;
+    }
 }
 
 /* Scans one implicit_layer.d directory for *.json manifests, appending
@@ -5137,10 +6769,15 @@ static int ac_scan_implicit_layer_dir(const char *dir,
                 free(buf);
                 break;
             }
-            if (rc > 0)
+            if (rc > 0) {
+                if (truncated)
+                    layer->flags |= AC_LAYER_OBSERVATION_PARTIAL;
                 (*count)++;
+            }
         } else if (ac_layer_from_manifest_monolithic(buf, (size_t)n,
                                                      layer)) {
+            if (truncated)
+                layer->flags |= AC_LAYER_OBSERVATION_PARTIAL;
             (*count)++;
         }
         free(buf);
@@ -5197,35 +6834,180 @@ static enum ac_layer_verdict ac_layer_env_verdict(int rc, int err, int found)
  * synthetic found[] (produced through the real worker exchange)
  * against a real child environment, without writing fixture files
  * into real scanned directories. */
+/* Counted variant: *total_out (when non-NULL) receives the true
+ * number of active layers, including any beyond outcap that are
+ * counted but not stored, so callers can report the excess instead
+ * of silently stopping at the storage cap; *unknown_out (when
+ * non-NULL) receives the number of active layers whose name is not
+ * allowlist-known, counted over every active layer -- before the
+ * storage cap -- so listing-cap excess never inflates it;
+ * *confirmed_unknown_out (when non-NULL) is the subset of those
+ * active unknown layers that came from a complete manifest read (not
+ * cut at the byte cap), so a partial prefix match cannot prove
+ * baseline growth.  *disable_unproven_out (when non-NULL) is set when
+ * at least one active UNKNOWN layer had to be kept because its disable
+ * state could not be proven (environ unreadable/empty/truncated): the
+ * layer is still listed, and the unknown count is uncertain, so the
+ * observation cannot establish or lower a baseline.  An allowlisted
+ * layer's unproven disable state does not set it, because that
+ * uncertainty cannot change the unknown count.  Returns the number
+ * stored, or -1 inconclusive. */
+static int ac_filter_active_layers_counted_at(
+    int pid, const struct ac_implicit_layer *found, unsigned int nfound,
+    struct ac_implicit_layer *out, unsigned int outcap,
+    unsigned int *total_out, unsigned int *unknown_out,
+    unsigned int *confirmed_unknown_out, int *disable_unproven_out,
+    unsigned long long expected_start)
+{
+    unsigned int nactive = 0, total = 0, unknown = 0;
+    unsigned int confirmed_unknown = 0, i, nq = 0;
+    int disable_unproven = 0;
+    struct ac_environ_query *qs = NULL;
+    unsigned int *qmap = NULL;   /* found[i] -> qs[] index */
+    int env_rc = 0, env_err = 0;
+
+    /* Read the target's environment once for all disable keys: the
+     * scan can hand this 512 entries per pid, and duplicate keys
+     * across manifests used to force one /proc/<pid>/environ read
+     * each.  The multi-query reader applies the same per-name rules
+     * (first occurrence, value truncation, oversized-environment
+     * prefix) as the single-query calls it replaces. */
+    if (nfound > 0) {
+        qs = calloc(nfound, sizeof(*qs));
+        qmap = malloc((size_t)nfound * sizeof(*qmap));
+        if (qs && qmap) {
+            for (i = 0; i < nfound; i++) {
+                unsigned int k;
+
+                qmap[i] = 0;
+                if (!found[i].disable_env[0])
+                    continue;
+                for (k = 0; k < nq; k++)
+                    if (strcmp(qs[k].name, found[i].disable_env) == 0)
+                        break;
+                if (k == nq) {
+                    qs[nq].name = found[i].disable_env;
+                    nq++;
+                }
+                qmap[i] = k;
+            }
+            if (nq > 0) {
+                env_rc = ac_read_environ_vars_at(pid, qs, nq,
+                                                 expected_start);
+                env_err = errno;
+            }
+        } else {
+            /* Out of memory for the bookkeeping: keep the old
+             * one-read-per-key behavior rather than hiding layers. */
+            free(qs);
+            qs = NULL;
+            free(qmap);
+            qmap = NULL;
+        }
+    }
+    for (i = 0; i < nfound; i++) {
+        int disable_proven = 1;
+
+        if (found[i].disable_env[0]) {
+            int rc, err, is_found;
+
+            if (qs) {
+                rc = env_rc;
+                err = env_err;
+                is_found = qs[qmap[i]].found;
+            } else {
+                struct ac_environ_query q;
+
+                memset(&q, 0, sizeof(q));
+                q.name = found[i].disable_env;
+                rc = ac_read_environ_vars_at(pid, &q, 1, expected_start);
+                err = errno;
+                is_found = q.found;
+            }
+            switch (ac_layer_env_verdict(rc, err, is_found)) {
+            case AC_LAYER_DISABLED:
+                continue;       /* explicitly disabled for this process */
+            case AC_LAYER_INCONCLUSIVE:
+                free(qs);
+                free(qmap);
+                return -1;
+            case AC_LAYER_ACTIVE:
+                /* Only a complete read proves the key is really absent;
+                 * an EMSGSIZE prefix or an unreadable/empty environ
+                 * leaves the disable state unprovable (the layer is
+                 * still listed, but cannot prove growth on its own). */
+                if (rc != 0)
+                    disable_proven = 0;
+                break;
+            }
+        } else if (found[i].flags & AC_LAYER_DISABLE_UNPROVEN) {
+            /* The manifest declared a disable_environment key whose
+             * name could not be trusted for lookup (sanitized,
+             * overflowing the field cap, or unterminated): its bytes
+             * were discarded so the layer stays listed, but the disable
+             * state was never checked.  Keep that distinct from a
+             * manifest with no key at all: an unknown layer in this
+             * state cannot establish or lower a baseline, and cannot
+             * prove growth on its own. */
+            disable_proven = 0;
+        }
+        total++;
+        if (!ac_layer_counts_known(&found[i])) {
+            unknown++;
+            if (!(found[i].flags & AC_LAYER_OBSERVATION_PARTIAL) &&
+                disable_proven)
+                confirmed_unknown++;
+            else if (!disable_proven)
+                /* Uncertainty matters to the baseline gate only where
+                 * it can change the unknown count: an allowlisted
+                 * layer's disable state never affects that count, so
+                 * its uncertainty must not block establishing a
+                 * baseline for the target. */
+                disable_unproven = 1;
+        }
+        if (nactive < outcap) {
+            out[nactive] = found[i];
+            if (!disable_proven)
+                out[nactive].flags |= AC_LAYER_OBSERVATION_UNCERTAIN;
+            nactive++;
+        }
+    }
+    free(qs);
+    free(qmap);
+    if (total_out)
+        *total_out = total;
+    if (unknown_out)
+        *unknown_out = unknown;
+    if (confirmed_unknown_out)
+        *confirmed_unknown_out = confirmed_unknown;
+    if (disable_unproven_out)
+        *disable_unproven_out = disable_unproven;
+    return (int)nactive;
+}
+
+static int ac_filter_active_layers_counted(int pid,
+                                           const struct ac_implicit_layer *found,
+                                           unsigned int nfound,
+                                           struct ac_implicit_layer *out,
+                                           unsigned int outcap,
+                                           unsigned int *total_out,
+                                           unsigned int *unknown_out,
+                                           unsigned int *confirmed_unknown_out,
+                                           int *disable_unproven_out)
+{
+    return ac_filter_active_layers_counted_at(
+        pid, found, nfound, out, outcap, total_out, unknown_out,
+        confirmed_unknown_out, disable_unproven_out, AC_START_CAPTURE);
+}
+
 static int ac_filter_active_layers(int pid,
                                    const struct ac_implicit_layer *found,
                                    unsigned int nfound,
                                    struct ac_implicit_layer *out,
                                    unsigned int outcap)
 {
-    unsigned int nactive = 0, i;
-
-    for (i = 0; i < nfound && nactive < outcap; i++) {
-        if (found[i].disable_env[0]) {
-            struct ac_environ_query q;
-            int rc, err;
-
-            memset(&q, 0, sizeof(q));
-            q.name = found[i].disable_env;
-            rc = ac_read_environ_vars(pid, &q, 1);
-            err = errno;
-            switch (ac_layer_env_verdict(rc, err, q.found)) {
-            case AC_LAYER_DISABLED:
-                continue;       /* explicitly disabled for this process */
-            case AC_LAYER_INCONCLUSIVE:
-                return -1;
-            case AC_LAYER_ACTIVE:
-                break;
-            }
-        }
-        out[nactive++] = found[i];
-    }
-    return (int)nactive;
+    return ac_filter_active_layers_counted(pid, found, nfound, out, outcap,
+                                           NULL, NULL, NULL, NULL);
 }
 
 /* Enumerates every standard implicit_layer.d directory and returns the
@@ -5235,17 +7017,26 @@ static int ac_filter_active_layers(int pid,
  * found (0 is normal and common), or -1 if target identity, a manifest
  * worker, or disable-state evaluation could not be verified mid-scan:
  * inconclusive, so nothing may be reported or dropped on that evidence
- * (see ac_layer_env_verdict()). */
-static int ac_scan_active_implicit_layers_mode(int pid,
-                                                struct ac_implicit_layer *out,
-                                                unsigned int outcap,
-                                                int use_worker)
+ * (see ac_layer_env_verdict()).
+ * If home_unobserved_out is non-NULL, *home_unobserved_out is set to 1
+ * when the target's identity was verified but its per-user directories
+ * could not be resolved (account backend failure): system directories
+ * were still examined and any findings returned, but coverage is
+ * incomplete and must not be presented as a complete "none active"
+ * result. */
+static int ac_scan_active_implicit_layers_mode_ex(
+    int pid, struct ac_implicit_layer *out, unsigned int outcap,
+    int use_worker, int *home_unobserved_out)
 {
     struct ac_implicit_layer found[AC_MAX_IMPLICIT_LAYERS];
     unsigned int nfound = 0;
     char home[PATH_MAX];
+    int lookup_failed = 0, home_unobserved = 0;
 
-    if (ac_resolve_pid_home(pid, home, sizeof(home)) == 0) {
+    if (home_unobserved_out)
+        *home_unobserved_out = 0;
+    if (ac_resolve_pid_home_start(pid, home, sizeof(home), NULL,
+                                  &lookup_failed) == 0) {
         char dir[PATH_MAX + 64];   /* home[] + the longest suffix below, with headroom */
 
         snprintf(dir, sizeof(dir), "%s/.config/vulkan/implicit_layer.d", home);
@@ -5254,8 +7045,19 @@ static int ac_scan_active_implicit_layers_mode(int pid,
         snprintf(dir, sizeof(dir), "%s/.local/share/vulkan/implicit_layer.d", home);
         if (ac_scan_implicit_layer_dir(dir, found, &nfound, use_worker) < 0)
             return -1;
-    } else if (ac_errno_target_gone(errno)) {
-        return -1;      /* inconclusive, not "only system layers" */
+    } else if (lookup_failed) {
+        /* Identity and start-time were verified, but the account
+         * database could not be consulted: per-user directories were
+         * not observed, while system directories remain independently
+         * checkable.  Keep those findings but mark coverage incomplete
+         * so the caller cannot claim "none active" for the whole host. */
+        home_unobserved = 1;
+    } else if (errno != EINVAL) {
+        /* Gone or unconfirmed target, or unreadable /proc entry:
+         * inconclusive, never "only system layers".  EINVAL means the
+         * uid simply has no account/home to check (including an
+         * unreadable-but-complete status without a Uid field). */
+        return -1;
     }
     if (ac_scan_implicit_layer_dir("/etc/vulkan/implicit_layer.d", found, &nfound, use_worker) < 0 ||
         ac_scan_implicit_layer_dir("/usr/local/etc/vulkan/implicit_layer.d", found, &nfound, use_worker) < 0 ||
@@ -5263,11 +7065,28 @@ static int ac_scan_active_implicit_layers_mode(int pid,
         ac_scan_implicit_layer_dir("/usr/local/share/vulkan/implicit_layer.d", found, &nfound, use_worker) < 0)
         return -1;
 
-    return ac_filter_active_layers(pid, found, nfound, out, outcap);
+    {
+        int n = ac_filter_active_layers(pid, found, nfound, out, outcap);
+
+        if (n >= 0 && home_unobserved && home_unobserved_out)
+            *home_unobserved_out = 1;
+        return n;
+    }
 }
 
-/* Existing callers (including periodic checks) retain monolithic parsing.
- * Only the explicitly approved first slice opts its own check in. */
+static int ac_scan_active_implicit_layers_mode(int pid,
+                                                struct ac_implicit_layer *out,
+                                                unsigned int outcap,
+                                                int use_worker)
+{
+    return ac_scan_active_implicit_layers_mode_ex(pid, out, outcap,
+                                                  use_worker, NULL);
+}
+
+/* Retained for the robustness tests, which drive the per-pid
+ * monolithic scan directly; the periodic pass uses its own
+ * batch-enumerating implementation above. */
+__attribute__((unused))
 static int ac_scan_active_implicit_layers(int pid,
                                            struct ac_implicit_layer *out,
                                            unsigned int outcap)
@@ -5281,8 +7100,10 @@ static int ac_scan_active_implicit_layers(int pid,
 static int check_implicit_layers(int pid)
 {
     struct ac_implicit_layer layers[AC_MAX_IMPLICIT_LAYERS];
-    int n = ac_scan_active_implicit_layers_mode(pid, layers,
-                                                 AC_MAX_IMPLICIT_LAYERS, 1);
+    int home_unobserved = 0;
+    int n = ac_scan_active_implicit_layers_mode_ex(pid, layers,
+                                                   AC_MAX_IMPLICIT_LAYERS, 1,
+                                                   &home_unobserved);
     int i, unknown = 0;
 
     /* The mode is part of this scan's own output (not only status):
@@ -5299,6 +7120,14 @@ static int check_implicit_layers(int pid)
         return -1;
     }
     if (n == 0) {
+        if (home_unobserved) {
+            printf("  Implicit Vulkan-layer check (privsep: %s): no active "
+                   "layers in the system directories, but inconclusive for "
+                   "this process (account lookup failed; per-user manifest "
+                   "directories were not examined)\n",
+                   ac_privsep_mode_str());
+            return -1;
+        }
         printf("  Implicit Vulkan-layer check (privsep: %s): none active "
                "for this process\n", ac_privsep_mode_str());
         return 0;
@@ -5306,15 +7135,27 @@ static int check_implicit_layers(int pid)
     printf("  Implicit Vulkan-layer check (privsep: %s):\n",
            ac_privsep_mode_str());
     for (i = 0; i < n; i++) {
-        int known = ac_layer_name_known(layers[i].name);
+        int known = ac_layer_counts_known(&layers[i]);
+        /* A retained layer whose disable state could not be proven is
+         * listed but was not verified active: say so, so an operator
+         * can tell it from a confirmed layer.  Confirmed results keep
+         * the exact output they always had. */
+        int unconfirmed = (layers[i].flags &
+                           (AC_LAYER_OBSERVATION_PARTIAL |
+                            AC_LAYER_OBSERVATION_UNCERTAIN)) != 0;
 
-        printf("  Implicit Vulkan-layer: %s -> %s%s\n",
+        printf("  Implicit Vulkan-layer: %s -> %s%s%s\n",
                layers[i].name[0] ? layers[i].name : "(unnamed)",
                layers[i].library_path[0] ? layers[i].library_path : "(no library_path)",
-               known ? "" : "  [not in the known-overlay allowlist]");
+               known ? "" : "  [not in the known-overlay allowlist]",
+               unconfirmed ? "  [active state unconfirmed]" : "");
         if (!known)
             unknown++;
     }
+    if (home_unobserved)
+        printf("    (incomplete coverage: account lookup failed; only "
+               "system-wide manifest directories were examined, not the "
+               "target's per-user directories)\n");
     printf("    (informational only -- also used by legitimate overlay tools\n"
            "     like MangoHud; not a verdict. Name-based allowlist matching\n"
            "     can be spoofed by a layer that names itself similarly)\n");
@@ -5333,10 +7174,115 @@ static int check_implicit_layers(int pid)
  * the signal. */
 struct ac_implicit_layer_baseline {
     int pid;
+    unsigned long long start_time;   /* process instance identity */
     unsigned int count;
     int in_use;
 };
+
+/* Bounded-rate diagnostic for a target whose account lookup failed, so
+ * its per-user manifest directories were not examined this pass.  One
+ * warning per AC_PERIODIC_LOOKUP_WARN_SECS at most, carrying the first
+ * affected pid and how many were skipped since the last warning, so a
+ * persistent backend failure is visible without flooding the log.  A
+ * lookup that succeeds and finds no account is a different case
+ * (EINVAL: nothing per-user to check) and never reaches this. */
+#define AC_PERIODIC_LOOKUP_WARN_SECS 300
+static struct timespec g_lookup_warn_last;
+static unsigned int g_lookup_warn_suppressed;
+
+static void ac_periodic_note_home_lookup_failed(int pid)
+{
+    struct timespec now;
+
+    if (clock_gettime(CLOCK_MONOTONIC, &now) != 0) {
+        logmsg(LOG_WARNING, "periodic implicit-layer check: account "
+               "lookup failed for pid %d; per-user manifest directories "
+               "were not examined", pid);
+        return;
+    }
+    if (g_lookup_warn_last.tv_sec != 0 &&
+        now.tv_sec - g_lookup_warn_last.tv_sec <
+            AC_PERIODIC_LOOKUP_WARN_SECS) {
+        g_lookup_warn_suppressed++;
+        return;
+    }
+    logmsg(LOG_WARNING, "periodic implicit-layer check: account lookup "
+           "failed for pid %d; per-user manifest directories were not "
+           "examined (%u further target(s) skipped since the last "
+           "report)", pid, g_lookup_warn_suppressed);
+    g_lookup_warn_last = now;
+    g_lookup_warn_suppressed = 0;
+}
 static struct ac_implicit_layer_baseline g_implicit_layer_baseline[AC_MAX_PROTS];
+
+/* Find this process instance's baseline slot and report an unused slot
+ * for a new baseline.  A slot left by a predecessor that used the same
+ * numeric PID has a different start time: release it instead of
+ * inheriting its threshold, or a partially observed successor could be
+ * judged against the old process's higher count and miss growth. */
+static unsigned int
+ac_implicit_layer_baseline_lookup(int pid, unsigned long long start_time,
+                                  unsigned int *free_slot_out)
+{
+    unsigned int j, slot = AC_MAX_PROTS, free_slot = AC_MAX_PROTS;
+
+    for (j = 0; j < AC_MAX_PROTS; j++) {
+        if (g_implicit_layer_baseline[j].in_use &&
+            g_implicit_layer_baseline[j].pid == pid) {
+            if (g_implicit_layer_baseline[j].start_time == start_time) {
+                if (slot == AC_MAX_PROTS)
+                    slot = j;
+            } else {
+                g_implicit_layer_baseline[j].in_use = 0;
+            }
+        }
+        if (free_slot == AC_MAX_PROTS &&
+            !g_implicit_layer_baseline[j].in_use)
+            free_slot = j;
+    }
+    if (free_slot_out)
+        *free_slot_out = free_slot;
+    return slot;
+}
+
+/* One per-pid unknown-layer baseline decision.  A capped, rotating pass
+ * examines a different sample of manifests each time, so a lower count
+ * on a partial-coverage pass can mean "that manifest was not sampled",
+ * not "layers were removed": only a complete-coverage pass may
+ * establish or lower the baseline.  A partial pass may still raise it
+ * -- an observed count above the stored baseline is real growth -- so
+ * the same observation does not warn again on every later pass.  The
+ * cap warning already tells the operator when coverage was incomplete. */
+struct ac_layer_baseline_decision {
+    int establish;           /* no baseline yet: create one at count */
+    int warn;                /* unknown exceeds the stored baseline */
+    unsigned int count;      /* baseline to store after this observation */
+};
+
+static struct ac_layer_baseline_decision
+ac_implicit_layer_baseline_decide(int have_baseline, unsigned int count,
+                                  unsigned int unknown,
+                                  unsigned int confirmed_unknown, int complete)
+{
+    struct ac_layer_baseline_decision d;
+
+    d.establish = !have_baseline && complete;
+    /* Growth is proven by active unknown layers from complete manifest
+     * reads; a prefix match from a byte-capped manifest stays an
+     * observation (listed) but cannot establish growth on its own.
+     * Confirmed layers still prove growth on a partial pass even when
+     * unrelated manifests or directories were omitted. */
+    d.warn = have_baseline && confirmed_unknown > count;
+    if (complete)
+        d.count = unknown;
+    else if (!have_baseline)
+        d.count = unknown;
+    else if (d.warn)
+        d.count = confirmed_unknown;   /* raise only to proven count */
+    else
+        d.count = count;
+    return d;
+}
 
 static void implicit_layer_baseline_forget_stale(const struct ac_prot_list *pl)
 {
@@ -5353,73 +7299,1835 @@ static void implicit_layer_baseline_forget_stale(const struct ac_prot_list *pl)
     }
 }
 
+/* Periodic pass, restructured (#144 slice 2): enumerate every
+ * distinct manifest once per pass (round-robin across directories,
+ * in bounded batches), parse each once -- through the sandboxed
+ * batch worker ordinarily -- then filter the parsed layers per
+ * protected process against that process's own environment, which
+ * is the only genuinely per-process step.  Flooding one directory
+ * must never blind the check: overflow is another batch, a reported
+ * flood finding, or a counted excess -- never an inconclusive pass
+ * that reports nothing. */
+#define AC_PERIODIC_MAX_BATCHES 8U
+#define AC_PERIODIC_MAX_MANIFESTS \
+    (AC_VKLAYER_BATCH_MAX_ITEMS * AC_PERIODIC_MAX_BATCHES)
+#define AC_PERIODIC_FLOOD_DIR_THRESHOLD 256U
+#define AC_PERIODIC_PER_DIR_STORE 512U
+
+struct ac_periodic_manifest {
+    char *path;
+    const char *dir_path;   /* source directory (for cursor retry matching) */
+    int owner_home;     /* index into the pass's home list, -1 system */
+    unsigned int dir;   /* index of the source directory spec */
+    long self_cookie;   /* directory position at this entry */
+    long next_cookie;   /* directory position after this entry */
+    int io_failed;      /* parser: read failed or byte-capped (coverage) */
+    int read_failed;    /* parser: read error only (retryable, not a cap) */
+    /* Physical-manifest dedup: a directory symlink can expose the same
+     * inode through several directory specs.  The first selected copy
+     * is parsed once; later copies are aliases that preserve their own
+     * directory applicability (and cursor/retry metadata) without
+     * consuming another selection slot or being parsed again. */
+    unsigned int alias_of;  /* 0 = primary, else primary index + 1 */
+    uint64_t owner_mask;    /* homes this primary applies to */
+    int owner_system;       /* primary also applies to all targets */
+    dev_t identity_dev;     /* identity recorded at selection (stat) */
+    ino_t identity_ino;
+    int has_identity;       /* identity_dev/ino are valid */
+};
+_Static_assert(AC_MAX_PROTS <= 64,
+               "owner_mask must cover every protected-home index");
+
+static void ac_periodic_manifest_add_owner(struct ac_periodic_manifest *m,
+                                           int owner_home)
+{
+    if (owner_home < 0)
+        m->owner_system = 1;
+    else if (owner_home < AC_MAX_PROTS)
+        m->owner_mask |= (uint64_t)1 << (unsigned int)owner_home;
+}
+
+struct ac_periodic_dir_spec {
+    const char *dir;
+    int owner_home;
+    int owned;          /* dir is malloc'd and freed by the caller */
+};
+
+struct ac_periodic_dir_info {
+    unsigned int total_json;    /* .json entries seen (lower bound if partial_scan) */
+    unsigned int taken;         /* entries consumed this pass (merged or
+                                 * observed and intentionally skipped) */
+    unsigned int skipped;       /* subset of taken that was not selected:
+                                 * non-regular, unidentifiable, or the
+                                 * daemon's own state record */
+    int flood;
+    int io_failed;              /* opendir/readdir failed (not "absent") */
+    int partial_scan;           /* budget/instability stopped before a full
+                                 * traversal: total_json is a lower bound */
+};
+
+/* A directory counts as fully observed only if every .json entry in it
+ * was merged into this pass and neither enumerating nor reading it hit
+ * an I/O error or stopped at the enumeration budget.  A missing
+ * directory is fully observed (it has nothing to examine); an
+ * unreadable one is not. */
+static int ac_periodic_dir_complete(const struct ac_periodic_dir_info *info)
+{
+    return !info->io_failed && !info->partial_scan &&
+           info->taken == info->total_json;
+}
+
+/* Per-directory enumeration is bounded so one huge directory cannot
+ * stall the monitor: each directory visits at most this many readdir
+ * entries per pass and resumes from its saved position next time. */
+#define AC_PERIODIC_ENUM_BUDGET 1024U
+#define AC_PERIODIC_DIR_STATE_MAX 256U
+
+struct ac_periodic_stored_manifest {
+    char *path;
+    long self_cookie;   /* directory position at this entry (retry point) */
+    long next_cookie;   /* directory position after this entry */
+};
+
+struct ac_periodic_dir_cursor {
+    char *path;
+    long cookie;
+    int has_cookie;     /* resume mid-directory at cookie; 0 = beginning */
+    /* Staged by enumeration and applied only once the selected slice
+     * was actually parsed: an inconclusive pass retries the same
+     * window instead of skipping manifests that never contributed an
+     * observation.  0 = nothing staged, 1 = restart at beginning,
+     * 2 = resume at pending_cookie. */
+    int pending;
+    long pending_cookie;
+    /* Bounded retry state for the earliest manifest whose read failed:
+     * the next pass resumes at retry_cookie (that entry's own position)
+     * up to AC_PERIODIC_READ_RETRY_LIMIT times, then skips past just
+     * that entry so later failed entries still get retried in turn and
+     * one persistently unreadable manifest cannot pin the directory. */
+    long retry_cookie;
+    unsigned int retry_count;
+    unsigned long long last_use;
+};
+
+/* A read failure is retried on this many following passes (three
+ * attempts total including the first failure) before the cursor moves
+ * past the entry. */
+#define AC_PERIODIC_READ_RETRY_LIMIT 2U
+
+static struct ac_periodic_dir_cursor
+    g_periodic_dir_cursors[AC_PERIODIC_DIR_STATE_MAX];
+static unsigned long long g_periodic_dir_cursor_tick;
+
+static struct ac_periodic_dir_cursor *
+ac_periodic_dir_cursor_get(const char *path)
+{
+    unsigned int i, empty = AC_PERIODIC_DIR_STATE_MAX, lru = 0;
+    int lru_set = 0;
+    unsigned long long oldest = 0;
+    struct ac_periodic_dir_cursor *c;
+    char *copy;
+
+    for (i = 0; i < AC_PERIODIC_DIR_STATE_MAX; i++) {
+        c = &g_periodic_dir_cursors[i];
+        if (c->path && strcmp(c->path, path) == 0) {
+            c->last_use = ++g_periodic_dir_cursor_tick;
+            return c;
+        }
+        if (!c->path) {
+            if (empty == AC_PERIODIC_DIR_STATE_MAX)
+                empty = i;
+        } else if (!lru_set || c->last_use < oldest) {
+            oldest = c->last_use;
+            lru = i;
+            lru_set = 1;
+        }
+    }
+    i = empty != AC_PERIODIC_DIR_STATE_MAX ? empty : lru;
+    copy = strdup(path);
+    if (!copy) {
+        errno = ENOMEM;
+        return NULL;
+    }
+    c = &g_periodic_dir_cursors[i];
+    free(c->path);
+    memset(c, 0, sizeof(*c));
+    c->path = copy;
+    c->last_use = ++g_periodic_dir_cursor_tick;
+    return c;
+}
+
+
+/* Append one layer name to a comma-separated display list for a log
+ * line, replacing C0 control bytes (including newlines) and DEL with
+ * '?' so attacker-controlled manifest names cannot break the
+ * line-oriented log framing.  Display only: parser identity and the
+ * trust flags are untouched, and ordinary name bytes are preserved. */
+static void ac_periodic_append_layer_name(char *buf, size_t bufsz,
+                                          size_t *off, const char *name)
+{
+    size_t o = *off;
+    const char *p;
+
+    if (o < bufsz && buf[0] != '\0') {
+        if (o + 1 < bufsz)
+            buf[o++] = ',';
+        if (o + 1 < bufsz)
+            buf[o++] = ' ';
+    }
+    for (p = name; *p; p++) {
+        unsigned char c = (unsigned char)*p;
+
+        if (c < 0x20 || c == 0x7f)
+            c = '?';
+        if (o + 1 < bufsz)
+            buf[o++] = (char)c;
+    }
+    buf[o < bufsz ? o : bufsz - 1] = '\0';
+    *off = o;
+}
+
+/* Layer-name lists share the fixed warning text and batch-evidence suffix
+ * inside logmsg()'s AC_LOG_LINE_MAX line.  Reserve 16 bytes for a final
+ * "(+N more)" marker so a full list of 255-byte names can never push the
+ * informational qualifier or the worker-batch suffix past truncation. */
+#define AC_PERIODIC_NAMES_MAX 256
+#define AC_PERIODIC_NAMES_RESERVE 16
+_Static_assert(AC_PERIODIC_NAMES_MAX + 232 <= AC_LOG_LINE_MAX,
+               "name list must leave room for fixed warning text");
+
+static void ac_periodic_append_layer_name_bounded(
+    char *buf, size_t bufsz, size_t reserve, size_t *off,
+    const char *name, unsigned int *omitted)
+{
+    size_t limit = bufsz > reserve ? bufsz - reserve : bufsz;
+    size_t need = strlen(name) + (buf[0] ? 2 : 0);
+    size_t o = *off;
+    const char *p;
+
+    if (o + need + 1 > limit) {
+        (*omitted)++;
+        return;
+    }
+    if (buf[0]) {
+        buf[o++] = ',';
+        buf[o++] = ' ';
+    }
+    for (p = name; *p; p++) {
+        unsigned char c = (unsigned char)*p;
+
+        if (c < 0x20 || c == 0x7f)
+            c = '?';
+        buf[o++] = (char)c;
+    }
+    buf[o] = '\0';
+    *off = o;
+}
+
+static void ac_periodic_append_names_omitted(char *buf, size_t bufsz,
+                                             size_t *off,
+                                             unsigned int omitted)
+{
+    int n;
+
+    if (!omitted)
+        return;
+    n = buf[0]
+            ? snprintf(buf + *off, bufsz - *off, " (+%u more)", omitted)
+            : snprintf(buf, bufsz, "(+%u more)", omitted);
+    if (n > 0)
+        *off = strlen(buf);
+}
+/* Apply the cursor positions staged by the last enumeration.  Only a
+ * pass whose selected manifests were actually parsed may advance a
+ * directory's window: an inconclusive worker pass discards its split
+ * results and leaves baselines untouched, so it must retry the same
+ * slice rather than skip manifests that never contributed.
+ *
+ * A manifest whose read failed (distinct from a byte-capped manifest,
+ * which was observed as a prefix and advances normally) is retried on
+ * the next pass from its own position: the window resumes at the
+ * first failed entry instead of passing it.  Retries are bounded so a
+ * persistently unreadable file cannot pin the directory forever; once
+ * an entry's budget is exhausted the cursor moves just past that entry
+ * (not past the whole staged window), so later failed entries are
+ * retried in turn. */
+static void ac_periodic_commit_dir_cursors(
+    const struct ac_periodic_manifest *manifests, unsigned int nmanifests)
+{
+    unsigned int i, m;
+
+    for (i = 0; i < AC_PERIODIC_DIR_STATE_MAX; i++) {
+        struct ac_periodic_dir_cursor *c = &g_periodic_dir_cursors[i];
+        const struct ac_periodic_manifest *failed = NULL;
+
+        if (!c->path || !c->pending)
+            continue;
+        for (m = 0; m < nmanifests; m++) {
+            if (!manifests[m].read_failed || !manifests[m].dir_path)
+                continue;
+            if (strcmp(manifests[m].dir_path, c->path) == 0) {
+                failed = &manifests[m];
+                break;
+            }
+        }
+        if (!failed) {
+            c->retry_count = 0;
+            c->retry_cookie = 0;
+        } else {
+            if (c->retry_count > 0 &&
+                c->retry_cookie == failed->self_cookie)
+                c->retry_count++;
+            else {
+                c->retry_cookie = failed->self_cookie;
+                c->retry_count = 1;
+            }
+            if (c->retry_count <= AC_PERIODIC_READ_RETRY_LIMIT) {
+                c->has_cookie = 1;
+                c->cookie = c->retry_cookie;
+                c->pending = 0;
+                continue;
+            }
+            {
+                char esc_path[PATH_MAX];
+                size_t eoff = 0;
+
+                esc_path[0] = '\0';
+                ac_periodic_append_layer_name(esc_path, sizeof(esc_path),
+                                              &eoff, failed->path);
+                logmsg(LOG_WARNING, "periodic implicit-layer check: "
+                       "manifest unreadable on %u consecutive passes; "
+                       "skipping (coverage incomplete for this pass): %s",
+                       c->retry_count, esc_path);
+            }
+            c->retry_count = 0;
+            c->retry_cookie = 0;
+            /* Resume immediately after the exhausted entry, not after
+             * the whole staged window: a later entry that also failed
+             * this pass must still be retried, not wait for a wrap. */
+            c->has_cookie = 1;
+            c->cookie = failed->next_cookie;
+            c->pending = 0;
+            continue;
+        }
+        if (c->pending == 2) {
+            c->has_cookie = 1;
+            c->cookie = c->pending_cookie;
+        } else {
+            c->has_cookie = 0;
+            c->cookie = 0;
+        }
+        c->pending = 0;
+    }
+}
+
+/* Drop staged positions without applying them (the pass was
+ * inconclusive or failed before parsing).  The next pass re-enumerates
+ * the same window. */
+static void ac_periodic_discard_dir_cursors(void)
+{
+    unsigned int i;
+
+    for (i = 0; i < AC_PERIODIC_DIR_STATE_MAX; i++)
+        g_periodic_dir_cursors[i].pending = 0;
+}
+
+/* Bounded per-directory index of stored manifest basenames.  A
+ * resumed scan whose saved cookie was invalidated (an entry before the
+ * saved position disappeared) wraps through the directory and can
+ * revisit an entry stored on the first leg; without this check the
+ * same path would be merged twice, double-counting its layers and
+ * potentially faking baseline growth.  At most
+ * AC_PERIODIC_PER_DIR_STORE names are inserted, so 1024 open-addressed
+ * slots keep lookups O(1) and the table cannot fill. */
+#define AC_PERIODIC_SEEN_INDEX_SLOTS 1024U
+struct ac_periodic_seen_index {
+    const char *slots[AC_PERIODIC_SEEN_INDEX_SLOTS];
+};
+
+static unsigned int ac_periodic_name_hash(const char *name)
+{
+    unsigned int h = 2166136261u;
+
+    while (*name) {
+        h ^= (unsigned char)*name++;
+        h *= 16777619u;
+    }
+    return h;
+}
+
+static const char *ac_periodic_seen_lookup(
+    const struct ac_periodic_seen_index *index, const char *name)
+{
+    unsigned int slot = ac_periodic_name_hash(name) &
+                        (AC_PERIODIC_SEEN_INDEX_SLOTS - 1);
+    unsigned int probes;
+
+    for (probes = 0; probes < AC_PERIODIC_SEEN_INDEX_SLOTS; probes++) {
+        const char *entry = index->slots[slot];
+
+        if (!entry)
+            return NULL;
+        if (strcmp(entry, name) == 0)
+            return entry;
+        slot = (slot + 1) & (AC_PERIODIC_SEEN_INDEX_SLOTS - 1);
+    }
+    return NULL;
+}
+
+static int ac_periodic_seen_insert(struct ac_periodic_seen_index *index,
+                                   const char *name)
+{
+    unsigned int slot = ac_periodic_name_hash(name) &
+                        (AC_PERIODIC_SEEN_INDEX_SLOTS - 1);
+    unsigned int probes;
+
+    for (probes = 0; probes < AC_PERIODIC_SEEN_INDEX_SLOTS; probes++) {
+        const char *entry = index->slots[slot];
+
+        if (!entry) {
+            index->slots[slot] = name;
+            return 0;
+        }
+        if (strcmp(entry, name) == 0)
+            return 0;
+        slot = (slot + 1) & (AC_PERIODIC_SEEN_INDEX_SLOTS - 1);
+    }
+    return -1;
+}
+
+/* Enumerate .json manifests across all directories, visiting at most
+ * AC_PERIODIC_ENUM_BUDGET readdir entries per directory this pass,
+ * counting every .json entry seen (the flood signal; a lower bound
+ * when partial_scan is set) while storing at most
+ * AC_PERIODIC_PER_DIR_STORE paths per directory and merging
+ * round-robin up to AC_PERIODIC_MAX_MANIFESTS examined this pass.
+ * Each directory's saved cursor is staged to advance only past the
+ * entries it actually supplied this pass (or past the entries visited
+ * when it supplied none), and the caller commits the staged positions
+ * after parsing succeeds, so every manifest in a stable directory
+ * reaches the parser eventually without rereading the whole directory
+ * each pass and a failed pass retries its slice.
+ * Returns 0 (possibly with zero manifests) or -1 on ENOMEM.
+ * Caller frees manifest paths, the array, and infos. */
+static int ac_periodic_enumerate_manifests(
+    const struct ac_periodic_dir_spec *specs, unsigned int nspec,
+    struct ac_periodic_manifest **out_manifests, unsigned int *out_count,
+    struct ac_periodic_dir_info **out_infos)
+{
+    struct ac_periodic_dir_info *infos;
+    struct ac_periodic_stored_manifest **stored;
+    struct ac_periodic_seen_index **seen_index;
+    struct ac_periodic_dir_cursor **dir_cursors;
+    unsigned int *stored_counts, *cursors;
+    struct ac_periodic_manifest *merged = NULL;
+    struct ac_periodic_identity {
+        unsigned int index;
+        dev_t dev;
+        ino_t ino;
+        int valid;
+    } *selected_ids = NULL;
+    long *last_cookies;
+    int *have_last_cookie;
+    unsigned int i, taken = 0, nprim = 0, stored_total = 0, cap;
+    int saved = 0;
+
+    *out_manifests = NULL;
+    *out_count = 0;
+    *out_infos = NULL;
+    infos = calloc(nspec ? nspec : 1, sizeof(*infos));
+    stored = calloc(nspec ? nspec : 1, sizeof(*stored));
+    seen_index = calloc(nspec ? nspec : 1, sizeof(*seen_index));
+    dir_cursors = calloc(nspec ? nspec : 1, sizeof(*dir_cursors));
+    stored_counts = calloc(nspec ? nspec : 1, sizeof(*stored_counts));
+    cursors = calloc(nspec ? nspec : 1, sizeof(*cursors));
+    last_cookies = calloc(nspec ? nspec : 1, sizeof(*last_cookies));
+    have_last_cookie = calloc(nspec ? nspec : 1, sizeof(*have_last_cookie));
+    if (!infos || !stored || !seen_index || !dir_cursors ||
+        !stored_counts || !cursors || !last_cookies || !have_last_cookie) {
+        saved = ENOMEM;
+        goto fail;
+    }
+    for (i = 0; i < nspec; i++) {
+        DIR *d;
+        struct dirent *de;
+        struct ac_periodic_dir_cursor *cursor;
+        int start_mid, wrapped = 0, scan_done = 0;
+        unsigned int visits = 0, pre_wrap_visits = 0;
+        long start_cookie = 0, last_visited_cookie = 0;
+        long cur_cookie = 0;
+        int have_last_visited = 0;
+
+        d = opendir(specs[i].dir);
+        if (!d) {
+            /* Absent is the common case; any other failure means this
+             * directory was not observed, which must not look like an
+             * empty one to the baseline gate. */
+            if (errno != ENOENT && errno != ENOTDIR)
+                infos[i].io_failed = 1;
+            continue;
+        }
+        cursor = ac_periodic_dir_cursor_get(specs[i].dir);
+        if (!cursor) {
+            saved = errno ? errno : ENOMEM;
+            closedir(d);
+            goto fail;
+        }
+        dir_cursors[i] = cursor;
+        cursor->pending = 0;    /* stage fresh positions for this pass */
+        stored[i] = calloc(AC_PERIODIC_PER_DIR_STORE,
+                           sizeof(*stored[i]));
+        seen_index[i] = calloc(1, sizeof(*seen_index[i]));
+        if (!stored[i] || !seen_index[i]) {
+            saved = ENOMEM;
+            closedir(d);
+            goto fail;
+        }
+        start_mid = cursor->has_cookie;
+        if (start_mid) {
+            start_cookie = cursor->cookie;
+            seekdir(d, start_cookie);
+            cur_cookie = start_cookie;
+        } else {
+            rewinddir(d);
+            cur_cookie = 0;
+        }
+        for (;;) {
+            size_t namelen;
+            long self_cookie;
+
+            if (visits >= AC_PERIODIC_ENUM_BUDGET)
+                break;      /* budget spent: stop before another visit */
+            errno = 0;
+            de = readdir(d);
+            if (!de) {
+                if (errno != 0) {
+                    infos[i].io_failed = 1;     /* truncated listing */
+                    break;
+                }
+                if (!start_mid) {
+                    scan_done = 1;  /* beginning to EOF: full traversal */
+                    break;
+                }
+                if (wrapped) {
+                    /* Directory changed under us (or the saved cookie
+                     * is no longer revisited).  Only exact when the
+                     * first leg was empty, i.e. the scan covered the
+                     * directory once from the beginning. */
+                    if (pre_wrap_visits == 0)
+                        scan_done = 1;
+                    break;
+                }
+                rewinddir(d);
+                wrapped = 1;
+                pre_wrap_visits = visits;
+                cur_cookie = 0;
+                continue;
+            }
+            visits++;
+            /* Position at this entry (for retrying a failed read) is
+             * where the previous step left the stream; after readdir,
+             * telldir() is the position of the next entry. */
+            self_cookie = cur_cookie;
+            last_visited_cookie = telldir(d);
+            cur_cookie = last_visited_cookie;
+            have_last_visited = 1;
+            namelen = strlen(de->d_name);
+            if (namelen >= 5 &&
+                strcmp(de->d_name + namelen - 5, ".json") == 0 &&
+                !ac_periodic_seen_lookup(seen_index[i], de->d_name)) {
+                infos[i].total_json++;
+                if (stored_counts[i] < AC_PERIODIC_PER_DIR_STORE) {
+                    char path[PATH_MAX];
+                    char *copy;
+
+                    if (snprintf(path, sizeof(path), "%s/%s", specs[i].dir,
+                                 de->d_name) < (int)sizeof(path)) {
+                        copy = strdup(path);
+                        if (!copy) {
+                            /* Allocation failure, not a capacity
+                             * limit: report ENOMEM instead of
+                             * silently dropping a manifest. */
+                            saved = ENOMEM;
+                            closedir(d);
+                            goto fail;
+                        }
+                        if (ac_periodic_seen_insert(
+                                seen_index[i],
+                                copy + strlen(specs[i].dir) + 1) < 0) {
+                            free(copy);
+                            saved = ENOMEM;
+                            closedir(d);
+                            goto fail;
+                        }
+                        stored[i][stored_counts[i]].path = copy;
+                        stored[i][stored_counts[i]].self_cookie = self_cookie;
+                        stored[i][stored_counts[i]].next_cookie =
+                            last_visited_cookie;
+                        stored_counts[i]++;
+                    }
+                }
+            }
+            if (wrapped) {
+                long cur = telldir(d);
+
+                if (cur == start_cookie) {
+                    scan_done = 1;  /* full circle back to start */
+                    break;
+                }
+            }
+        }
+        closedir(d);
+        if (!scan_done)
+            infos[i].partial_scan = 1;
+        infos[i].flood =
+            infos[i].total_json > AC_PERIODIC_FLOOD_DIR_THRESHOLD;
+        stored_total += stored_counts[i];
+        /* Default resume point when this directory supplies nothing
+         * this pass: past what was actually visited, so a run of
+         * non-manifest entries cannot pin the cursor forever (a
+         * completed traversal restarts at the beginning instead).
+         * The merge loop below overrides this when entries were
+         * actually supplied. */
+        if (scan_done) {
+            cursor->pending = 1;
+            cursor->pending_cookie = 0;
+        } else if (have_last_visited) {
+            cursor->pending = 2;
+            cursor->pending_cookie = last_visited_cookie;
+        }
+    }
+    cap = stored_total < AC_PERIODIC_MAX_MANIFESTS
+              ? stored_total : AC_PERIODIC_MAX_MANIFESTS;
+    merged = calloc(stored_total ? stored_total : 1, sizeof(*merged));
+    selected_ids = calloc(cap ? cap : 1, sizeof(*selected_ids));
+    if (!merged || !selected_ids) {
+        saved = ENOMEM;
+        goto fail;
+    }
+    /* Round-robin merge of candidates, each directory starting at the
+     * head of its freshly scanned list.  Selection slots count distinct
+     * physical manifests: a repeated inode from another directory spec
+     * becomes an alias carrying that spec's owner/cursor metadata, so
+     * duplicate symlinked directories neither consume the shared pass
+     * budget nor cause the manifest to be parsed twice.  After the
+     * merge each directory's saved cursor is moved to just after the
+     * last entry it actually supplied, so entries not selected this
+     * pass are re-read next pass rather than skipped. */
+    while (1) {
+        int progressed = 0;
+
+        for (i = 0; i < nspec; i++) {
+            unsigned int idx;
+            unsigned int dup = UINT_MAX;
+            struct stat st;
+            int have_id = 0, skip = 0;
+            char *path;
+
+            if (cursors[i] >= stored_counts[i])
+                continue;
+            idx = cursors[i];
+            path = stored[i][idx].path;
+            if (stat(path, &st) != 0) {
+                /* Identity could not be established: admitting this as a
+                 * primary would let a later spelling of the same inode be
+                 * counted again.  Keep coverage incomplete and move past
+                 * it instead of pinning this directory's window. */
+                infos[i].io_failed = 1;
+                skip = 1;
+            } else if (!S_ISREG(st.st_mode)) {
+                /* Not a manifest: never admitted as a primary (with no
+                 * identity a later hardlink replacement would be parsed
+                 * twice), but observed so a permanent FIFO or socket
+                 * cannot keep this directory incomplete forever. */
+                skip = 1;
+            } else if (g_privsep_state_cur_fd >= 0 &&
+                       g_privsep_state_id_valid &&
+                       st.st_dev == g_privsep_state_dev &&
+                       st.st_ino == g_privsep_state_ino) {
+                /* The daemon's own policy record: opening it as a
+                 * manifest and closing it would drop the freshness lock. */
+                skip = 1;
+            } else {
+                unsigned int p;
+
+                have_id = 1;
+                for (p = 0; p < nprim; p++) {
+                    if (selected_ids[p].valid &&
+                        selected_ids[p].dev == st.st_dev &&
+                        selected_ids[p].ino == st.st_ino) {
+                        dup = selected_ids[p].index;
+                        break;
+                    }
+                }
+            }
+            if (skip) {
+                /* Observed for coverage (a permanent FIFO must not block
+                 * completeness) but never handed to the parser. */
+                infos[i].taken++;
+                infos[i].skipped++;
+                last_cookies[i] = stored[i][idx].next_cookie;
+                have_last_cookie[i] = 1;
+                cursors[i]++;
+                free(path);
+                stored[i][idx].path = NULL;
+                progressed = 1;
+                continue;
+            }
+            /* The pass bound limits distinct physical manifests, not
+             * aliases of ones already selected: once it is reached,
+             * keep attaching aliases (with their owners and cursors)
+             * and leave genuinely new manifests for the next pass. */
+            if (dup == UINT_MAX && nprim >= cap)
+                continue;
+            cursors[i]++;
+            merged[taken].path = path;
+            merged[taken].dir_path = specs[i].dir;
+            merged[taken].owner_home = specs[i].owner_home;
+            merged[taken].dir = i;
+            merged[taken].self_cookie = stored[i][idx].self_cookie;
+            merged[taken].next_cookie = stored[i][idx].next_cookie;
+            merged[taken].has_identity = have_id;
+            if (have_id) {
+                merged[taken].identity_dev = st.st_dev;
+                merged[taken].identity_ino = st.st_ino;
+            }
+            if (dup != UINT_MAX) {
+                merged[taken].alias_of = dup + 1;
+                ac_periodic_manifest_add_owner(&merged[dup],
+                                               specs[i].owner_home);
+            } else {
+                ac_periodic_manifest_add_owner(&merged[taken],
+                                               specs[i].owner_home);
+                if (have_id) {
+                    selected_ids[nprim].index = taken;
+                    selected_ids[nprim].dev = st.st_dev;
+                    selected_ids[nprim].ino = st.st_ino;
+                    selected_ids[nprim].valid = 1;
+                }
+                nprim++;
+            }
+            infos[i].taken++;
+            last_cookies[i] = stored[i][idx].next_cookie;
+            have_last_cookie[i] = 1;
+            stored[i][idx].path = NULL; /* transferred to merged */
+            taken++;
+            progressed = 1;
+        }
+        if (!progressed)
+            break;
+    }
+    for (i = 0; i < nspec; i++) {
+        if (!dir_cursors[i])
+            continue;
+        if (!infos[i].io_failed && !infos[i].partial_scan &&
+            infos[i].taken == infos[i].total_json &&
+            infos[i].taken == stored_counts[i]) {
+            /* Whole directory traversed and every manifest selected:
+             * a complete directory can restart from the beginning. */
+            dir_cursors[i]->pending = 1;
+            dir_cursors[i]->pending_cookie = 0;
+        } else if (have_last_cookie[i]) {
+            /* Resume after the last entry consumed (supplied or skipped). */
+            dir_cursors[i]->pending = 2;
+            dir_cursors[i]->pending_cookie = last_cookies[i];
+        }
+    }
+    for (i = 0; i < nspec; i++) {
+        unsigned int k;
+
+        for (k = 0; k < stored_counts[i]; k++)
+            free(stored[i][k].path);
+        free(stored[i]);
+        free(seen_index[i]);
+    }
+    free(stored);
+    free(seen_index);
+    free(dir_cursors);
+    free(stored_counts);
+    free(cursors);
+    free(last_cookies);
+    free(have_last_cookie);
+    free(selected_ids);
+    *out_manifests = merged;
+    *out_count = taken;
+    *out_infos = infos;
+    return 0;
+
+fail:
+    if (stored) {
+        for (i = 0; i < nspec; i++) {
+            unsigned int k;
+
+            if (!stored[i])
+                continue;
+            for (k = 0; k < stored_counts[i]; k++)
+                free(stored[i][k].path);
+            free(stored[i]);
+        }
+    }
+    if (seen_index) {
+        for (i = 0; i < nspec; i++)
+            free(seen_index[i]);
+    }
+    free(stored);
+    free(seen_index);
+    free(dir_cursors);
+    free(stored_counts);
+    free(cursors);
+    free(last_cookies);
+    free(have_last_cookie);
+    free(selected_ids);
+    free(merged);
+    free(infos);
+    errno = saved ? saved : ENOMEM;
+    return -1;
+}
+
+/* Open one manifest under exactly the single-shot scan's rules
+ * (ac_open_regular follow + regular-file gate).  Returns the descriptor,
+ * or -1 when this path contributes nothing; *hard_out distinguishes a
+ * failure that must leave coverage incomplete from a vanished,
+ * non-regular or empty entry.  *open_errno_out carries the open error
+ * for the group logic (a magic link is a deliberate refusal, not a
+ * vanished file). */
+static int ac_periodic_open_manifest(const char *path, dev_t *dev_out,
+                                     ino_t *ino_out, int *open_errno_out,
+                                     int *hard_out)
+{
+    int fd = ac_open_regular(AT_FDCWD, path, O_RDONLY, AC_OPEN_FOLLOW);
+    struct stat st;
+
+    *dev_out = (dev_t)-1;
+    *ino_out = (ino_t)-1;
+    *open_errno_out = 0;
+    *hard_out = 0;
+    if (fd < 0) {
+        int open_errno = errno;
+
+        *open_errno_out = open_errno;
+        if (open_errno == ENOENT || open_errno == ENOTDIR ||
+            open_errno == ELOOP || open_errno == EINVAL)
+            return -1;
+        if (open_errno == ENXIO) {
+            /* open(2) on a Unix-domain socket (or a device node with no
+             * backing device) fails with ENXIO before ac_open_regular()
+             * reaches its fstat()/S_ISREG gate.  Confirm the entry really
+             * is non-regular (stat follows symlinks, like the open did)
+             * and skip it; a regular file that fails with ENXIO is a
+             * genuine open error and must still leave coverage
+             * incomplete. */
+            if (stat(path, &st) == 0) {
+                if (S_ISREG(st.st_mode))
+                    *hard_out = 1;
+                return -1;
+            }
+            if (errno == ENOENT || errno == ENOTDIR || errno == ELOOP)
+                return -1;
+        }
+        *hard_out = 1;
+        return -1;
+    }
+    if (fstat(fd, &st) < 0) {
+        int saved = errno;
+
+        close(fd);
+        errno = saved;
+        *hard_out = 1;
+        return -1;
+    }
+    /* A manifest path can be an ordinary symlink to the daemon's own
+     * published state record.  Reading it is harmless, but closing any
+     * descriptor for that inode releases the process-owned freshness
+     * lock, so refuse it and make sure the lock is held. */
+    if (g_privsep_state_cur_fd >= 0 && g_privsep_state_id_valid &&
+        st.st_dev == g_privsep_state_dev &&
+        st.st_ino == g_privsep_state_ino) {
+        close(fd);
+        ac_privsep_state_reassert_lock();
+        return -1;
+    }
+    *dev_out = st.st_dev;
+    *ino_out = st.st_ino;
+    return fd;
+}
+
+/* Read one opened manifest, closing fd.  Returns 1 when usable content
+ * was read, 0 for an empty file, or -1 on a read error. */
+static int ac_periodic_read_fd(int fd, char *buf, size_t *len_out,
+                               int *truncated_out)
+{
+    size_t used = 0;
+    int truncated = 0;
+
+    *truncated_out = 0;
+    /* Accumulate until true EOF or the byte cap: a positive short read
+     * is not EOF, and treating it as one would mark a manifest complete
+     * from a prefix the parser never saw. */
+    for (;;) {
+        ssize_t n;
+
+        if (used == AC_MANIFEST_MAX_BYTES - 1) {
+            char extra;
+            ssize_t extra_n;
+
+            do {
+                extra_n = read(fd, &extra, 1);
+            } while (extra_n < 0 && errno == EINTR);
+            if (extra_n > 0) {
+                truncated = 1;
+            } else if (extra_n < 0) {
+                /* The probe itself failed: that is not EOF, so the
+                 * manifest was not fully read.  Report it so the caller
+                 * marks the directory incomplete instead of treating a
+                 * failed probe as a clean end of data. */
+                int saved = errno;
+
+                close(fd);
+                errno = saved;
+                return -1;
+            }
+            break;
+        }
+        n = read(fd, buf + used, AC_MANIFEST_MAX_BYTES - 1 - used);
+        if (n < 0) {
+            int saved;
+
+            if (errno == EINTR)
+                continue;
+            saved = errno;
+            close(fd);
+            errno = saved;
+            return -1;
+        }
+        if (n == 0)
+            break;      /* true EOF: the file is complete */
+        used += (size_t)n;
+    }
+    close(fd);
+    if (used == 0)
+        return 0;
+    buf[used] = '\0';
+    *len_out = used;
+    *truncated_out = truncated;
+    return 1;
+}
+
+/* Path-level wrapper kept for callers (and tests) that do not need the
+ * group logic. */
+__attribute__((unused))
+static int ac_periodic_read_manifest(const char *path, char *buf,
+                                     size_t *len_out, int *truncated_out,
+                                     dev_t *dev_out, ino_t *ino_out,
+                                     int *open_errno_out)
+{
+    dev_t dev;
+    ino_t ino;
+    int open_errno = 0, hard = 0;
+    int fd = ac_periodic_open_manifest(path, &dev, &ino, &open_errno, &hard);
+
+    if (dev_out)
+        *dev_out = dev;
+    if (ino_out)
+        *ino_out = ino;
+    if (open_errno_out)
+        *open_errno_out = open_errno;
+    if (fd < 0)
+        return hard ? -1 : 0;
+    return ac_periodic_read_fd(fd, buf, len_out, truncated_out);
+}
+
+struct ac_periodic_parsed {
+    struct ac_implicit_layer *layers;
+    int *owners;
+    unsigned int count;
+};
+
+static void ac_periodic_parsed_free(struct ac_periodic_parsed *p)
+{
+    free(p->layers);
+    free(p->owners);
+    p->layers = NULL;
+    p->owners = NULL;
+    p->count = 0;
+}
+
+static int ac_periodic_parsed_append(struct ac_periodic_parsed *p,
+                                     unsigned int *cap,
+                                     const struct ac_implicit_layer *layer,
+                                     int owner_home)
+{
+    if (p->count >= *cap) {
+        unsigned int ncap = *cap ? *cap * 2 : 16;
+        struct ac_implicit_layer *nl;
+        int *no;
+
+        if (ncap < p->count + 1)
+            ncap = p->count + 1;
+        nl = realloc(p->layers, (size_t)ncap * sizeof(*nl));
+        if (!nl)
+            return -2;
+        p->layers = nl;
+        no = realloc(p->owners, (size_t)ncap * sizeof(*no));
+        if (!no)
+            return -2;
+        p->owners = no;
+        *cap = ncap;
+    }
+    p->layers[p->count] = *layer;
+    p->owners[p->count] = owner_home;
+    p->count++;
+    return 0;
+}
+
+/* Append one parsed primary manifest once per distinct applicable
+ * owner.  A system copy applies once to every target (owner -1); a
+ * home-only primary reaches each associated home without duplicating
+ * the observation for any one target.  Manifests built directly by
+ * tests without enumeration keep using owner_home. */
+static int ac_periodic_parsed_append_owners(
+    struct ac_periodic_parsed *p, unsigned int *cap,
+    const struct ac_implicit_layer *layer,
+    const struct ac_periodic_manifest *m)
+{
+    unsigned int k;
+
+    if (m->owner_system)
+        return ac_periodic_parsed_append(p, cap, layer, -1) < 0 ? -2 : 0;
+    if (m->owner_mask) {
+        for (k = 0; k < AC_MAX_PROTS; k++) {
+            if (!(m->owner_mask & ((uint64_t)1 << k)))
+                continue;
+            if (ac_periodic_parsed_append(p, cap, layer, (int)k) < 0)
+                return -2;
+        }
+        return 0;
+    }
+    return ac_periodic_parsed_append(p, cap, layer, m->owner_home) < 0
+               ? -2 : 0;
+}
+
+/* Mark every entry naming one physical manifest (the primary and its
+ * aliases) as not observed this pass, so each associated directory stays
+ * incomplete and retries from its own cursor position. */
+static void ac_periodic_mark_identity_group(
+    struct ac_periodic_manifest *manifests, unsigned int nmanifests,
+    unsigned int primary, int read_failed)
+{
+    unsigned int i;
+
+    manifests[primary].io_failed = 1;
+    if (read_failed)
+        manifests[primary].read_failed = 1;
+    for (i = 0; i < nmanifests; i++) {
+        if (manifests[i].alias_of != primary + 1)
+            continue;
+        manifests[i].io_failed = 1;
+        if (read_failed)
+            manifests[i].read_failed = 1;
+    }
+}
+
+/* Open and validate every spelling that contributed to one selected
+ * manifest before accepting the shared result.  Each spelling is
+ * checked against the identity recorded at selection: a replaced or
+ * unreadable spelling withholds its owner association and leaves its
+ * own directory incomplete, while the content is read once through the
+ * first spelling that still identifies the manifest. */
+static int ac_periodic_read_primary(
+    struct ac_periodic_manifest *manifests, unsigned int nmanifests,
+    unsigned int primary, char *buf, size_t *len_out, int *truncated_out)
+{
+    unsigned int i;
+    uint64_t mask = 0;
+    int system = 0, hard = 0, kept = -1;
+    int rd;
+
+    for (i = 0; i < nmanifests; i++) {
+        struct ac_periodic_manifest *m;
+        dev_t dev;
+        ino_t ino;
+        int open_errno = 0, this_hard = 0;
+        int fd;
+
+        if (i == primary)
+            m = &manifests[primary];
+        else if (manifests[i].alias_of == primary + 1)
+            m = &manifests[i];
+        else
+            continue;
+        fd = ac_periodic_open_manifest(m->path, &dev, &ino, &open_errno,
+                                       &this_hard);
+        if (fd < 0) {
+            if (this_hard) {
+                /* Unreadable: this spelling cannot supply the
+                 * selection, so its directory is incomplete. */
+                m->io_failed = 1;
+                m->read_failed = 1;
+                hard = 1;
+            } else if (open_errno == ELOOP && m->has_identity) {
+                /* A magic link is refused by policy, not retried; if no
+                 * other spelling can supply the manifest, the group is
+                 * marked incomplete below. */
+                hard = 1;
+            }
+            continue;
+        }
+        if (m->has_identity &&
+            (dev != m->identity_dev || ino != m->identity_ino)) {
+            /* Replaced after selection: withhold its owner association
+             * and leave its directory incomplete. */
+            m->io_failed = 1;
+            m->read_failed = 1;
+            close(fd);
+            hard = 1;
+            continue;
+        }
+        if (m->owner_home < 0)
+            system = 1;
+        else if (m->owner_home < AC_MAX_PROTS)
+            mask |= (uint64_t)1 << (unsigned int)m->owner_home;
+        if (kept < 0)
+            kept = fd;
+        else
+            close(fd);
+    }
+    if (kept < 0) {
+        if (hard)
+            ac_periodic_mark_identity_group(manifests, nmanifests,
+                                            primary, 1);
+        return 0;
+    }
+    /* Keep only the associations whose spelling still identifies the
+     * selected manifest when the result is accepted. */
+    manifests[primary].owner_mask = mask;
+    manifests[primary].owner_system = system;
+    rd = ac_periodic_read_fd(kept, buf, len_out, truncated_out);
+    if (rd < 0)
+        ac_periodic_mark_identity_group(manifests, nmanifests, primary, 1);
+    else if (*truncated_out)
+        ac_periodic_mark_identity_group(manifests, nmanifests, primary, 0);
+    return rd;
+}
+
+/* Parse every enumerated manifest once, in batches of
+ * AC_VKLAYER_BATCH_MAX_ITEMS.  Returns 0 on success, -1 on a worker
+ * failure (split mode only; errno preserved), -2 on ENOMEM, or -3 when
+ * shutdown was requested between batches (no new batch was started;
+ * the caller discards staged cursors without counting a worker
+ * failure or starting monolithic fallback).
+ * Manifests that are gone, are not regular files, or are empty are
+ * skipped as in the directory scan this replaces; one that failed for
+ * any other reason also gets io_failed set, so the caller does not
+ * treat its directory as fully observed.  *exchanged_out (when
+ * non-NULL) is set to 1 only if at least one real worker exchange
+ * completed: a pass with nothing readable, or with every batch
+ * skipped, is "success" in the sense that it has nothing to report,
+ * but proves nothing about the worker. */
+static int ac_periodic_parse_manifests(
+    struct ac_periodic_manifest *manifests, unsigned int nmanifests,
+    int use_split, struct ac_periodic_parsed *out, int *exchanged_out)
+{
+    unsigned int cap = 0, pos = 0;
+    unsigned int capped_no_obs = 0, capped_obs = 0;
+
+    if (exchanged_out)
+        *exchanged_out = 0;
+    memset(out, 0, sizeof(*out));
+    while (pos < nmanifests) {
+        if (g_stop)
+            return -3;
+        if (use_split) {
+            struct ac_vklayer_batch_item items[AC_VKLAYER_BATCH_MAX_ITEMS];
+            static struct ac_vklayer_batch_result results[AC_VKLAYER_BATCH_MAX_ITEMS];
+            unsigned int item_manifest[AC_VKLAYER_BATCH_MAX_ITEMS];
+            char *bufs[AC_VKLAYER_BATCH_MAX_ITEMS];
+            unsigned int nitems = 0, i;
+            int rc;
+
+            memset(bufs, 0, sizeof(bufs));
+            while (nitems < AC_VKLAYER_BATCH_MAX_ITEMS &&
+                   pos < nmanifests) {
+                unsigned int mi = pos++;
+                char *buf;
+                size_t len;
+                int truncated;
+
+                if (manifests[mi].alias_of)
+                    continue;
+                buf = malloc(AC_MANIFEST_MAX_BYTES + 1);
+                if (!buf) {
+                    unsigned int k;
+
+                    for (k = 0; k < nitems; k++)
+                        free(bufs[k]);
+                    return -2;
+                }
+                {
+                    int rd = ac_periodic_read_primary(
+                        manifests, nmanifests, mi, buf, &len, &truncated);
+
+                    if (rd <= 0) {
+                        free(buf);
+                        continue;
+                    }
+                }
+                /* Cut at the byte cap: a reliable prefix result may
+                 * still be posted, but the manifest as a whole was not
+                 * observed, so the directory is not complete. */
+                if (truncated)
+                    ac_periodic_mark_identity_group(manifests, nmanifests,
+                                                    mi, 0);
+                bufs[nitems] = buf;
+                items[nitems].json = buf;
+                items[nitems].len = (uint32_t)len;
+                items[nitems].truncated = (uint32_t)truncated;
+                item_manifest[nitems] = mi;
+                nitems++;
+            }
+            if (nitems == 0)
+                continue;
+            /* A SIGTERM arriving while this batch's manifests were read
+             * must not start another worker exchange: free the prepared
+             * buffers and report the pass as cancelled. */
+            if (g_stop) {
+                unsigned int k;
+
+                for (k = 0; k < nitems; k++)
+                    free(bufs[k]);
+                return -3;
+            }
+            rc = ac_vklayer_worker_batch_scan(items, nitems, results);
+            {
+                int saved = errno;
+                unsigned int k;
+
+                for (k = 0; k < nitems; k++)
+                    free(bufs[k]);
+                if (rc < 0) {
+                    errno = saved;
+                    return -1;
+                }
+            }
+            /* The worker really processed a batch: this pass can
+             * prove something about its availability. */
+            if (exchanged_out)
+                *exchanged_out = 1;
+            for (i = 0; i < nitems; i++) {
+                if (results[i].status == -1) {
+                    errno = EIO;
+                    return -1;
+                }
+                if (results[i].status == 1) {
+                    struct ac_implicit_layer layer = results[i].layer;
+
+                    if (items[i].truncated) {
+                        layer.flags |= AC_LAYER_OBSERVATION_PARTIAL;
+                        capped_obs++;
+                    }
+                    if (ac_periodic_parsed_append_owners(
+                            out, &cap, &layer,
+                            &manifests[item_manifest[i]]) < 0)
+                        return -2;
+                } else if (items[i].truncated) {
+                    capped_no_obs++;
+                }
+            }
+        } else {
+            unsigned int processed = 0;
+
+            while (processed < AC_VKLAYER_BATCH_MAX_ITEMS &&
+                   pos < nmanifests) {
+                unsigned int mi = pos++;
+                char *buf;
+                struct ac_implicit_layer layer;
+                size_t len;
+                int truncated, rd;
+
+                if (manifests[mi].alias_of)
+                    continue;
+                processed++;
+                buf = malloc(AC_MANIFEST_MAX_BYTES + 1);
+                if (!buf)
+                    return -2;
+                rd = ac_periodic_read_primary(manifests, nmanifests, mi,
+                                               buf, &len, &truncated);
+                if (rd <= 0) {
+                    free(buf);
+                    continue;
+                }
+                /* Cut at the byte cap (see the split path above): keep
+                 * any reliable prefix result, but do not count the
+                 * manifest as fully observed. */
+                if (truncated)
+                    ac_periodic_mark_identity_group(manifests, nmanifests,
+                                                    mi, 0);
+                if (ac_layer_from_manifest_monolithic(buf, len, &layer)) {
+                    if (truncated) {
+                        layer.flags |= AC_LAYER_OBSERVATION_PARTIAL;
+                        capped_obs++;
+                    }
+                    if (ac_periodic_parsed_append_owners(
+                            out, &cap, &layer, &manifests[mi]) < 0) {
+                        free(buf);
+                        return -2;
+                    }
+                } else if (truncated) {
+                    capped_no_obs++;
+                }
+                free(buf);
+            }
+        }
+    }
+    if (capped_no_obs > 0 || capped_obs > 0)
+        logmsg(LOG_WARNING, "periodic implicit-layer check: %u byte-capped "
+               "manifest(s) for this pass (%u kept a partial classification, "
+               "%u produced no observation); coverage incomplete and a "
+               "partial classification cannot prove growth",
+               capped_no_obs + capped_obs, capped_obs, capped_no_obs);
+    return 0;
+}
+
+/* Clear per-manifest read marks left by an earlier parse attempt, so
+ * the coverage gate reflects the attempt that produced this pass's
+ * result (a manifest the first attempt failed on may read cleanly in
+ * the fallback).  Directory-enumeration errors live in
+ * ac_periodic_dir_info and are deliberately untouched. */
+static void ac_periodic_clear_read_marks(struct ac_periodic_manifest *m,
+                                         unsigned int n)
+{
+    unsigned int i;
+
+    for (i = 0; i < n; i++) {
+        m[i].io_failed = 0;
+        m[i].read_failed = 0;
+    }
+}
+
+static void ac_periodic_implicit_pass(const struct ac_prot_list *pl)
+{
+    /* AC_MAX_PROTS * PATH_MAX is too large for the stack; heap it and
+     * release it on every exit path (see `out:`). */
+    char (*homes)[PATH_MAX] = NULL;
+    int pid_home[AC_MAX_PROTS];
+    unsigned long long pid_start[AC_MAX_PROTS];
+    uid_t pid_uid[AC_MAX_PROTS];
+    int pid_uid_known[AC_MAX_PROTS];
+    int home_complete[AC_MAX_PROTS];
+    int sys_complete = 1;
+    unsigned int nhomes = 0, i;
+    struct ac_periodic_dir_spec specs[2 * AC_MAX_PROTS + 4];
+    unsigned int nspec = 0;
+    struct ac_periodic_manifest *manifests = NULL;
+    struct ac_periodic_dir_info *infos = NULL;
+    unsigned int nmanifests = 0, total_present = 0, observed_skips = 0;
+    struct ac_periodic_parsed parsed;
+    struct ac_implicit_layer *filter_buf = NULL;
+    int want_split, required, parse_rc;
+    int parsed_via_worker = 0;
+    int any_partial = 0;
+
+    memset(&parsed, 0, sizeof(parsed));
+    /* Retry a publication that failed on an earlier pass (transient
+     * write error): the in-memory recovery is already intact, only the
+     * on-disk record lags behind -- do not re-log the recovery. */
+    if (g_privsep_state_pending)
+        ac_privsep_publish_state();
+    homes = calloc(AC_MAX_PROTS, sizeof(*homes));
+    if (!homes) {
+        logmsg(LOG_WARNING, "periodic implicit-layer pass skipped (%s)",
+               strerror(ENOMEM));
+        return;
+    }
+    for (i = 0; i < AC_MAX_PROTS; i++) {
+        pid_home[i] = -1;
+        pid_start[i] = 0;
+        pid_uid[i] = (uid_t)-1;
+        pid_uid_known[i] = 0;
+        home_complete[i] = 1;
+    }
+    for (i = 0; i < pl->count && i < AC_MAX_PROTS; i++) {
+        char home[PATH_MAX];
+        unsigned long long start = 0;
+        int lookup_failed = 0;
+        unsigned int h;
+
+        uid_t uid = (uid_t)-1;
+        int rc_home = ac_resolve_pid_home_start_uid(
+            pl->items[i].pid, home, sizeof(home), &start, &lookup_failed,
+            &uid);
+
+        if (uid != (uid_t)-1) {
+            pid_uid[i] = uid;
+            pid_uid_known[i] = 1;
+        }
+        if (rc_home != 0) {
+            int e = errno;
+
+            /* Remember the captured instance start-time even on these
+             * failures so later environment reads still have to match
+             * it.  EINVAL ("uid has no account/home") means there is
+             * nothing per-user to check: system directories alone give
+             * complete coverage.  An account-database lookup failure
+             * still leaves a live, identity-confirmed target whose
+             * confirmed system layers can prove growth above an existing
+             * baseline; mark its home coverage incomplete (-3) so it
+             * cannot establish or lower a baseline from system layers
+             * alone.  A gone/replaced target or unreadable /proc entry
+             * (-2) leaves the pid wholly unobserved this pass. */
+            pid_start[i] = start;
+            if (e != EINVAL) {
+                if (lookup_failed && start != 0)
+                    pid_home[i] = -3;   /* system dirs only; home incomplete */
+                else
+                    pid_home[i] = -2;   /* inconclusive for this pid only */
+            }
+            continue;
+        }
+        pid_start[i] = start;
+        for (h = 0; h < nhomes; h++)
+            if (strcmp(homes[h], home) == 0)
+                break;
+        if (h == nhomes && nhomes < AC_MAX_PROTS) {
+            snprintf(homes[nhomes], sizeof(homes[nhomes]), "%s", home);
+            h = nhomes++;
+        }
+        pid_home[i] = (h < AC_MAX_PROTS) ? (int)h : -1;
+    }
+    for (i = 0; i < nhomes; i++) {
+        const char *suffixes[2] = { "/.config/vulkan/implicit_layer.d",
+                                    "/.local/share/vulkan/implicit_layer.d" };
+        unsigned int s;
+
+        for (s = 0; s < 2; s++) {
+            char *dir = NULL;
+            size_t need = strlen(homes[i]) + strlen(suffixes[s]) + 1;
+
+            dir = malloc(need);
+            if (!dir) {
+                /* A silently omitted directory would produce a partial
+                 * layer count and could overwrite the affected
+                 * process's baseline; skip the whole pass instead
+                 * (baselines untouched, retried next interval). */
+                logmsg(LOG_WARNING, "periodic implicit-layer pass "
+                       "skipped (%s)", strerror(ENOMEM));
+                goto out;
+            }
+            snprintf(dir, need, "%s%s", homes[i], suffixes[s]);
+            specs[nspec].dir = dir;
+            specs[nspec].owner_home = (int)i;
+            specs[nspec].owned = 1;
+            nspec++;
+        }
+    }
+    {
+        static const char *const system_dirs[] = {
+            "/etc/vulkan/implicit_layer.d",
+            "/usr/local/etc/vulkan/implicit_layer.d",
+            "/usr/share/vulkan/implicit_layer.d",
+            "/usr/local/share/vulkan/implicit_layer.d",
+        };
+        unsigned int s;
+
+        for (s = 0; s < sizeof(system_dirs) / sizeof(system_dirs[0]); s++) {
+            specs[nspec].dir = system_dirs[s];
+            specs[nspec].owner_home = -1;
+            specs[nspec].owned = 0;
+            nspec++;
+        }
+    }
+    if (ac_periodic_enumerate_manifests(specs, nspec, &manifests,
+                                        &nmanifests, &infos) < 0) {
+        logmsg(LOG_WARNING, "privsep: periodic implicit-layer pass "
+               "skipped (manifest enumeration: %s)", strerror(errno));
+        goto out;
+    }
+    /* Flood findings are ordinary periodic findings: same
+     * LOG_WARNING channel as the unknown-layer and excess findings
+     * below (logmsg prints LOG_WARNING unconditionally, verbose or
+     * not) -- never a debug-only note. */
+    for (i = 0; i < nspec; i++) {
+        total_present += infos[i].total_json;
+        observed_skips += infos[i].skipped;
+        if (infos[i].io_failed) {
+            any_partial = 1;
+            logmsg(LOG_WARNING, "periodic implicit-layer check: "
+                   "directory listing failed in %s; at least %u "
+                   "manifest(s) present, resuming next pass (directory "
+                   "not fully examined this pass)",
+                   specs[i].dir, infos[i].total_json);
+        } else if (infos[i].partial_scan) {
+            any_partial = 1;
+            logmsg(LOG_WARNING, "periodic implicit-layer check: directory "
+                   "scan budget reached in %s; at least %u manifest(s) "
+                   "present, resuming next pass (directory not fully "
+                   "examined this pass)",
+                   specs[i].dir, infos[i].total_json);
+        }
+        if (infos[i].flood)
+            logmsg(LOG_WARNING, "periodic implicit-layer check: flood "
+                   "suspected: %s%u manifests in %s; checking the rest "
+                   "within this pass's bound",
+                   infos[i].partial_scan ? "at least " : "",
+                   infos[i].total_json, specs[i].dir);
+    }
+    if (total_present - observed_skips > nmanifests)
+        logmsg(LOG_WARNING, "periodic implicit-layer check: %s%u manifests "
+               "present but only %u selected for this pass (bound reached); "
+               "the remainder was not selected this pass",
+               any_partial ? "at least " : "",
+               total_present - observed_skips, nmanifests);
+
+    want_split = ac_privsep_use_worker();
+    required = ac_privsep_required();
+    if (want_split) {
+        int before_consec = g_privsep_policy.consecutive_failures;
+        int before_fallback = g_privsep_policy.fallback_active;
+        int exchanged = 0;
+
+        ac_periodic_clear_read_marks(manifests, nmanifests);
+        parse_rc = ac_periodic_parse_manifests(manifests, nmanifests, 1,
+                                               &parsed, &exchanged);
+        if (parse_rc == 0) {
+            /* A SIGTERM arriving while the final in-flight batch
+             * completed must still cancel the pass: discard staged
+             * cursors and leave worker policy, baselines, and
+             * observations untouched. */
+            if (g_stop)
+                goto out;
+            /* Only a pass that really exchanged with the worker can
+             * prove it is healthy: an empty pass (no readable
+             * manifests) must not reset the failure count or claim
+             * recovery.  No-match exchanges count as exchanges. */
+            if (exchanged) {
+                int recovering = before_consec > 0 || before_fallback;
+                int promoting =
+                    g_privsep_mode == AC_PRIVSEP_MODE_UNAVAILABLE_REQUIRED;
+
+                parsed_via_worker = 1;
+                /* Release any published record lock before changing a
+                 * published field, so a status read during the log/update
+                 * interval falls back to its labeled local probe instead
+                 * of confirming the previous policy as current. */
+                if (recovering || promoting)
+                    ac_privsep_state_invalidate();
+                (void)ac_privsep_policy_step(&g_privsep_policy, required, 0);
+                if (promoting)
+                    g_privsep_mode = AC_PRIVSEP_MODE_SPLIT;
+                if (recovering)
+                    logmsg(LOG_INFO, "privsep: Vulkan worker recovered; "
+                           "split periodic parsing restored");
+                /* The startup probe may have failed transiently while
+                 * AC_PRIVSEP=required cached UNAVAILABLE_REQUIRED; a
+                 * real batch exchange proves split works, so promote
+                 * and publish instead of leaving status on
+                 * "unavailable" forever.  Update mode and counters
+                 * together before the single recovery publication. */
+                if (promoting)
+                    logmsg(LOG_INFO, "privsep: Vulkan worker usable; "
+                           "split mode restored");
+                if (recovering || promoting)
+                    ac_privsep_publish_state();
+            }
+        } else if (parse_rc == -3 || g_stop) {
+            /* Shutdown between batches (or while an in-flight batch
+             * was finishing): not a worker failure, no fallback. */
+            goto out;
+        } else if (parse_rc == -1) {
+            int saved = errno;
+            int action;
+
+            /* Release the published record lock before changing policy
+             * fields (count/fallback), so status cannot keep confirming
+             * the old split record as current while fallback is already
+             * selected. */
+            ac_privsep_state_invalidate();
+            action = ac_privsep_policy_step(&g_privsep_policy,
+                                            required, 1);
+            if (action == AC_PRIVSEP_POLICY_FALLBACK && !before_fallback)
+                logmsg(LOG_ERR, "privsep: Vulkan worker failed %d "
+                       "consecutive passes (%s); periodic implicit-layer "
+                       "check falling back to monolithic parsing "
+                       "(isolation reduced)",
+                       g_privsep_policy.consecutive_failures,
+                       strerror(saved));
+            else
+                logmsg(LOG_WARNING, "privsep: Vulkan worker batch "
+                       "failed (%s); periodic implicit-layer pass %s "
+                       "(consecutive failures %d)",
+                       strerror(saved),
+                       action == AC_PRIVSEP_POLICY_FALLBACK
+                           ? "continues monolithically"
+                           : "inconclusive",
+                       g_privsep_policy.consecutive_failures);
+            ac_privsep_publish_state();
+            if (action == AC_PRIVSEP_POLICY_INCONCLUSIVE)
+                goto out;   /* baselines untouched, nothing reported */
+            ac_periodic_parsed_free(&parsed);
+            ac_periodic_clear_read_marks(manifests, nmanifests);
+            parse_rc = ac_periodic_parse_manifests(manifests, nmanifests,
+                                                   0, &parsed, NULL);
+            if (parse_rc == -3 || g_stop)
+                goto out;
+            if (parse_rc != 0) {
+                logmsg(LOG_WARNING, "periodic implicit-layer check: "
+                       "parse skipped (allocation failure); retrying next pass");
+                goto out;
+            }
+        } else {
+            logmsg(LOG_WARNING, "periodic implicit-layer check: "
+                   "parse skipped (allocation failure); retrying next pass");
+            goto out;       /* ENOMEM: retry next interval */
+        }
+    } else {
+        ac_periodic_clear_read_marks(manifests, nmanifests);
+        parse_rc = ac_periodic_parse_manifests(manifests, nmanifests, 0,
+                                               &parsed, NULL);
+        if (parse_rc == -3 || g_stop)
+            goto out;
+        if (parse_rc != 0) {
+            logmsg(LOG_WARNING, "periodic implicit-layer check: "
+                   "parse skipped (allocation failure); retrying next pass");
+            goto out;
+        }
+    }
+
+    /* Allocate the per-PID filter buffer before advancing cursors: a
+     * rotating scan must not commit past observations that a later
+     * per-process allocation failure would skip. */
+    if (parsed.count > 0) {
+        filter_buf = malloc((size_t)parsed.count * sizeof(*filter_buf));
+        if (!filter_buf) {
+            logmsg(LOG_WARNING, "periodic implicit-layer check: "
+                   "parse skipped (allocation failure); retrying next pass");
+            goto out;
+        }
+    }
+
+    /* The selected slice was actually parsed (through the worker, or
+     * monolithically after an approved fallback): only now may the
+     * per-directory windows advance.  Any earlier failure discards the
+     * staged positions at out: so the same slice is retried. */
+    ac_periodic_commit_dir_cursors(manifests, nmanifests);
+
+    /* Coverage for the baseline gate is per directory, not global: a
+     * pass that capped or failed to read one flooded or broken home
+     * must not stop baselines for processes whose own directories were
+     * fully examined (see ac_implicit_layer_baseline_decide()).  A
+     * process's observation is complete only if the system directories
+     * and its own home's directories were each fully observed; a
+     * manifest that failed to read marks its directory incomplete. */
+    for (i = 0; i < nmanifests; i++)
+        if (manifests[i].io_failed)
+            infos[manifests[i].dir].io_failed = 1;
+    for (i = 0; i < nspec; i++) {
+        if (ac_periodic_dir_complete(&infos[i]))
+            continue;
+        if (specs[i].owner_home < 0)
+            sys_complete = 0;
+        else
+            home_complete[specs[i].owner_home] = 0;
+    }
+
+    for (i = 0; i < pl->count && i < AC_MAX_PROTS; i++) {
+        struct ac_implicit_layer layers[AC_MAX_IMPLICIT_LAYERS];
+        int pid_complete;
+        unsigned int total_active = 0, unknown = 0;
+        unsigned int confirmed_unknown = 0, excess, j;
+        unsigned int slot = AC_MAX_PROTS, free_slot = AC_MAX_PROTS;
+        char names[AC_PERIODIC_NAMES_MAX];
+        char unconfirmed_names[AC_PERIODIC_NAMES_MAX];
+        size_t noff = 0, uoff = 0;
+        unsigned int names_omitted = 0, unconfirmed_omitted = 0;
+        int n, disable_unproven = 0;
+
+        names[0] = '\0';
+        unconfirmed_names[0] = '\0';
+        if (pid_home[i] == -2)
+            continue;   /* target identity inconclusive this pass */
+        {
+            unsigned long long cur_start = 0;
+
+            uid_t cur_uid = (uid_t)-1;
+
+            if (pid_start[i] == 0 ||
+                ac_proc_start_time(pl->items[i].pid, &cur_start) != 0 ||
+                cur_start != pid_start[i])
+                continue;   /* replaced since its home was resolved */
+            /* Same instance, but a launcher can change its real uid in
+             * place: results found under the old account's home must
+             * not be applied to the new account. */
+            if (pid_uid_known[i] &&
+                (ac_proc_real_uid(pl->items[i].pid, &cur_uid) != 0 ||
+                 cur_uid != pid_uid[i]))
+                continue;   /* real uid changed since its home was resolved */
+        }
+        if (pid_home[i] == -3) {
+            /* Account lookup failed: system directories were observed,
+             * but the home directories were not, so this pass cannot
+             * establish or lower the baseline (it can still warn on
+             * confirmed system-layer growth above an existing one).
+             * Say so, at a bounded rate: otherwise a persistent account
+             * backend failure looks like a quiet, healthy check. */
+            ac_periodic_note_home_lookup_failed(pl->items[i].pid);
+            pid_complete = 0;
+        } else {
+            pid_complete = sys_complete &&
+                           (pid_home[i] < 0 ||
+                            home_complete[pid_home[i]]);
+        }
+        if (parsed.count > 0) {
+            unsigned int nf = 0, k;
+
+            for (k = 0; k < parsed.count; k++) {
+                if (parsed.owners[k] == -1 ||
+                    (pid_home[i] >= 0 &&
+                     parsed.owners[k] == pid_home[i]))
+                    filter_buf[nf++] = parsed.layers[k];
+            }
+            n = ac_filter_active_layers_counted_at(
+                pl->items[i].pid, filter_buf, nf, layers,
+                AC_MAX_IMPLICIT_LAYERS, &total_active, &unknown,
+                &confirmed_unknown, &disable_unproven, pid_start[i]);
+        } else {
+            n = ac_filter_active_layers_counted_at(
+                pl->items[i].pid, NULL, 0, layers,
+                AC_MAX_IMPLICIT_LAYERS, &total_active, &unknown,
+                &confirmed_unknown, &disable_unproven, pid_start[i]);
+        }
+        /* Inconclusive: the target exited or was replaced mid-scan, so
+         * this observation says nothing.  Retry next interval and
+         * leave the layer-count baseline untouched. */
+        if (n < 0)
+            continue;
+        {
+            unsigned long long cur_start = 0;
+
+            uid_t cur_uid = (uid_t)-1;
+
+            if (ac_proc_start_time(pl->items[i].pid, &cur_start) != 0 ||
+                cur_start != pid_start[i])
+                continue;   /* replaced while its layers were evaluated */
+            if (pid_uid_known[i] &&
+                (ac_proc_real_uid(pl->items[i].pid, &cur_uid) != 0 ||
+                 cur_uid != pid_uid[i]))
+                continue;   /* real uid changed while evaluated */
+        }
+        /* An unknown layer kept because its disable state could not be
+         * proven still counts as observed (listed), but it must not
+         * establish or lower a baseline: the unknown count is not fully
+         * known.  Uncertainty confined to an allowlisted layer does not
+         * set disable_unproven, so it cannot block the baseline gate. */
+        if (disable_unproven)
+            pid_complete = 0;
+        for (j = 0; j < (unsigned int)n; j++) {
+            const char *nm;
+
+            if (ac_layer_counts_known(&layers[j]))
+                continue;
+            nm = layers[j].name[0] ? layers[j].name : "(unnamed)";
+            if (layers[j].flags & (AC_LAYER_OBSERVATION_PARTIAL |
+                                   AC_LAYER_OBSERVATION_UNCERTAIN)) {
+                ac_periodic_append_layer_name_bounded(
+                    unconfirmed_names, sizeof(unconfirmed_names),
+                    AC_PERIODIC_NAMES_RESERVE, &uoff, nm,
+                    &unconfirmed_omitted);
+            } else {
+                ac_periodic_append_layer_name_bounded(
+                    names, sizeof(names), AC_PERIODIC_NAMES_RESERVE,
+                    &noff, nm, &names_omitted);
+            }
+        }
+        ac_periodic_append_names_omitted(names, sizeof(names), &noff,
+                                         names_omitted);
+        ac_periodic_append_names_omitted(
+            unconfirmed_names, sizeof(unconfirmed_names), &uoff,
+            unconfirmed_omitted);
+        excess = total_active > (unsigned int)n
+                     ? total_active - (unsigned int)n : 0;
+        if (excess > 0) {
+            logmsg(LOG_WARNING, "pid %d (%s): %u implicit Vulkan "
+                   "layer observation(s) beyond the %d-layer listing cap are "
+                   "not listed individually (some may be unconfirmed)",
+                   pl->items[i].pid, pl->items[i].comm, excess,
+                   AC_MAX_IMPLICIT_LAYERS);
+        }
+        slot = ac_implicit_layer_baseline_lookup(
+            pl->items[i].pid, pid_start[i], &free_slot);
+        {
+            struct ac_layer_baseline_decision d =
+                ac_implicit_layer_baseline_decide(
+                    slot != AC_MAX_PROTS,
+                    slot != AC_MAX_PROTS
+                        ? g_implicit_layer_baseline[slot].count : 0,
+                    unknown, confirmed_unknown, pid_complete);
+
+            if (d.establish && free_slot != AC_MAX_PROTS) {
+                g_implicit_layer_baseline[free_slot].pid = pl->items[i].pid;
+                g_implicit_layer_baseline[free_slot].start_time =
+                    pid_start[i];
+                g_implicit_layer_baseline[free_slot].count = d.count;
+                g_implicit_layer_baseline[free_slot].in_use = 1;
+                continue;
+            }
+            /* Uncertain observations (unproven disable state or a
+             * byte-capped manifest read) stay visible even though they
+             * cannot prove growth or move the baseline: report them
+             * separately so uncertainty does not silently drop the
+             * periodic signal. */
+            if (unknown > confirmed_unknown)
+                logmsg(LOG_WARNING, "pid %d (%s): %u unconfirmed implicit "
+                       "Vulkan layer observation(s) -- disable state or "
+                       "manifest read incomplete; not counted as active "
+                       "growth: %s%s",
+                       pl->items[i].pid, pl->items[i].comm,
+                       unknown - confirmed_unknown,
+                       unconfirmed_names[0] ? unconfirmed_names
+                                            : "beyond the listing cap",
+                       parsed_via_worker
+                           ? " (parsed by privsep Vulkan worker batch exchange)"
+                           : "");
+            if (slot == AC_MAX_PROTS)
+                continue;   /* no baseline yet and no free slot */
+            if (d.warn)
+                logmsg(LOG_WARNING, "pid %d (%s): %u unrecognized implicit "
+                       "Vulkan layer(s) active (%s) -- not in the known-overlay "
+                       "allowlist; informational only, not a verdict on its own%s",
+                       pl->items[i].pid, pl->items[i].comm, confirmed_unknown,
+                       names[0] ? names : "beyond the listing cap",
+                       parsed_via_worker
+                           ? " (parsed by privsep Vulkan worker batch exchange)"
+                           : "");
+            g_implicit_layer_baseline[slot].count = d.count;
+        }
+    }
+
+out:
+    ac_periodic_discard_dir_cursors();
+    ac_periodic_parsed_free(&parsed);
+    free(filter_buf);
+    if (manifests) {
+        for (i = 0; i < nmanifests; i++)
+            free(manifests[i].path);
+        free(manifests);
+    }
+    free(infos);
+    for (i = 0; i < nspec; i++)
+        if (specs[i].owned)
+            free((void *)specs[i].dir);
+    free(homes);
+}
+
 static void check_implicit_layers_periodic(void)
 {
     struct ac_prot_list pl;
-    unsigned int i;
 
     memset(&pl, 0, sizeof(pl));
     if (ioctl(dev_fd, AC_IOCTL_LIST_PROTECTED, &pl) < 0)
         return;
     pl.count = clamp_prot_count(pl.count);
     implicit_layer_baseline_forget_stale(&pl);
-    for (i = 0; i < pl.count; i++) {
-        struct ac_implicit_layer layers[AC_MAX_IMPLICIT_LAYERS];
-        int n = ac_scan_active_implicit_layers(pl.items[i].pid, layers,
-                                                AC_MAX_IMPLICIT_LAYERS);
-        char names[512];
-        size_t noff = 0;
-        unsigned int unknown = 0, j, slot = AC_MAX_PROTS, free_slot = AC_MAX_PROTS;
-
-        /* Inconclusive: the target exited or was replaced mid-scan, so this
-         * observation says nothing. Retry next interval and leave the
-         * layer-count baseline untouched. */
-        if (n < 0)
-            continue;
-        for (j = 0; j < (unsigned int)n; j++) {
-            const char *nm;
-
-            if (ac_layer_name_known(layers[j].name))
-                continue;
-            nm = layers[j].name[0] ? layers[j].name : "(unnamed)";
-            noff += (size_t)snprintf(names + noff,
-                                      noff < sizeof(names) ? sizeof(names) - noff : 0,
-                                      "%s%s", unknown ? ", " : "", nm);
-            /* snprintf() returns the length it would have written, not the
-             * length actually written -- clamp so noff never grows past
-             * sizeof(names), which would otherwise make `names + noff`
-             * (formed unconditionally next iteration) point more than one
-             * element past the array's end: UB per C11 6.5.6p8 even without
-             * a dereference. */
-            if (noff > sizeof(names))
-                noff = sizeof(names);
-            unknown++;
-        }
-
-        for (j = 0; j < AC_MAX_PROTS; j++) {
-            if (g_implicit_layer_baseline[j].in_use &&
-                g_implicit_layer_baseline[j].pid == pl.items[i].pid) {
-                slot = j;
-                break;
-            }
-            if (free_slot == AC_MAX_PROTS && !g_implicit_layer_baseline[j].in_use)
-                free_slot = j;
-        }
-        if (slot == AC_MAX_PROTS) {
-            if (free_slot != AC_MAX_PROTS) {
-                g_implicit_layer_baseline[free_slot].pid = pl.items[i].pid;
-                g_implicit_layer_baseline[free_slot].count = unknown;
-                g_implicit_layer_baseline[free_slot].in_use = 1;
-            }
-            continue;
-        }
-        if (unknown > g_implicit_layer_baseline[slot].count)
-            logmsg(LOG_WARNING, "pid %d (%s): %u unrecognized implicit Vulkan "
-                   "layer(s) active (%s) -- not in the known-overlay "
-                   "allowlist; informational only, not a verdict on its own",
-                   pl.items[i].pid, pl.items[i].comm, unknown, names);
-        g_implicit_layer_baseline[slot].count = unknown;
-    }
+    ac_periodic_implicit_pass(&pl);
 }
 
 static int ac_implicit_layer_check_interval(void)
@@ -6842,6 +10550,7 @@ static int cmd_start(int argc, char **argv)
         else
             logmsg(LOG_INFO, "privsep: Vulkan JSON worker mode: %s",
                    ac_privsep_mode_name(privsep_mode));
+        ac_privsep_publish_state();
     }
     {
         struct ac_proc_id self;
@@ -7056,12 +10765,15 @@ int main(int argc, char **argv)
             fprintf(stderr, "ac_openat2_probe: openat2 unavailable; using fallback guards\n");
     }
 
-    /* #34: probe privsep ONCE at startup for the commands that report or
-     * use the Vulkan JSON worker mode (status shows it, scan/start use
-     * it).  A failed probe warns loudly here and selects the monolithic
-     * fallback unless AC_PRIVSEP=required; see ac_privsep_probe(). */
-    if (strcmp(cmd, "status") == 0 || strcmp(cmd, "scan") == 0 ||
-        strcmp(cmd, "start") == 0)
+    /* #34: probe privsep ONCE at startup for the commands that use the
+     * Vulkan JSON worker (scan/start).  status probes lazily: it prefers
+     * the daemon's published state and only falls back to a local probe
+     * when that record is absent, invalid, or stale (see cmd_status()),
+     * so a CLI that cannot start a worker must not warn before the
+     * daemon's valid state has even been read.  A failed probe warns
+     * loudly and selects the monolithic fallback unless
+     * AC_PRIVSEP=required; see ac_privsep_probe(). */
+    if (strcmp(cmd, "scan") == 0 || strcmp(cmd, "start") == 0)
         (void)ac_privsep_probe();
 
     if (geteuid() != 0 && strcmp(cmd, "help") != 0) {
