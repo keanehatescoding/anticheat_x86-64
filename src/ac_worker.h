@@ -42,6 +42,10 @@
 #define AC_WORKER_TIMEOUT_SEC 1
 #define AC_WORKER_TIMEOUT_MS (AC_WORKER_TIMEOUT_SEC * 1000 + 500)
 #define AC_WORKER_MAX_STALE 16
+/* Each worker kind may hold at most half of the deferred-reap table, so
+ * the two kinds (Vulkan manifest, ELF symbol) can never block each
+ * other's spawn.  A third kind must revisit this split. */
+#define AC_WORKER_STALE_PER_KIND (AC_WORKER_MAX_STALE / 2)
 /* Upper bound on one worker's seccomp allowlist (sizes the stack-resident
  * BPF program). */
 #define AC_WORKER_SECCOMP_MAX_SYSCALLS 64U
@@ -49,12 +53,13 @@
 /* Workers that missed their reap deadline, swept before every fork.
  * Exposed for tests only. */
 extern pid_t g_ac_worker_stale_pids[AC_WORKER_MAX_STALE];
+extern const char *g_ac_worker_stale_kind[AC_WORKER_MAX_STALE];
 
 /* --- parent side ---------------------------------------------------- */
 
 /* Fork a sandboxed worker running `worker_cmd` and return the parent's
  * socket end and the child pid.  The caller owns the socket and must
- * call ac_worker_reap(pid).  Returns 0, or -1 with errno set (EAGAIN
+ * call ac_worker_reap(pid, worker_cmd).  Returns 0, or -1 with errno set (EAGAIN
  * when no stale-reap slot is free). */
 int ac_worker_spawn(const char *worker_cmd, int *sock_out, pid_t *pid_out);
 /* Same, with an RLIMIT_AS ceiling (bytes) set on the worker before exec;
@@ -62,9 +67,12 @@ int ac_worker_spawn(const char *worker_cmd, int *sock_out, pid_t *pid_out);
 int ac_worker_spawn_limited(const char *worker_cmd, unsigned long as_limit,
                             int *sock_out, pid_t *pid_out);
 /* Bounded reap (250 ms); a stuck worker is tracked as stale. */
-void ac_worker_reap(pid_t pid);
+void ac_worker_reap(pid_t pid, const char *worker_cmd);
 void ac_worker_reap_stale(void);
 int ac_worker_stale_slot_free(void);
+/* A free slot exists and `worker_cmd` holds fewer than
+ * AC_WORKER_STALE_PER_KIND of them. */
+int ac_worker_stale_slot_free_for(const char *worker_cmd);
 
 /* Absolute-deadline packet I/O on a SEQPACKET socket: each call moves
  * exactly one whole packet of `len` bytes before `start + deadline_ms`

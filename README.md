@@ -328,8 +328,11 @@ library. The one-shot `scan --check-hooks`
 treats a worker failure as inconclusive. The periodic check counts
 worker-failed passes separately from the Vulkan check: in
 `AC_PRIVSEP=auto` mode three consecutive failed passes switch it to
-in-process parsing with a loud warning, and the first pass with a
-successful exchange switches it back. `AC_PRIVSEP=required` never falls
+in-process parsing with a loud warning, and the first pass with at least
+one valid reply and no worker failure switches it back (the same rule
+as the Vulkan pass). A worker failure for one protected process does not
+stop the worker being tried for the others, up to three failures per
+pass. `AC_PRIVSEP=required` never falls
 back. This counter is logged only; it is not yet in the record
 `anticheat status` reads.
 

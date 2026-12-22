@@ -1879,6 +1879,39 @@ static int elf_parity(int fd, const char *symbol, int *mono_rc)
     return wrc == -1;
 }
 
+/* #162 review: a daemon running under a tighter inherited address-space
+ * limit must keep its ELF worker working (the ceiling only lowers it). */
+static void test_elf_worker_tight_inherited_limit(void)
+{
+    char libc[PATH_MAX];
+    pid_t child;
+    int wstatus = 0;
+
+    if (elf_find_mapped_libc(libc, sizeof(libc)) != 0) {
+        CHECK(0, "locate mapped libc for the inherited-limit test");
+        return;
+    }
+    child = fork();
+    if (child == 0) {
+        struct rlimit tight = { 128UL << 20, 128UL << 20 };
+        struct ac_elf_loc wl, ml;
+        uint64_t ws = 0, ms = 0;
+        int fd;
+
+        if (setrlimit(RLIMIT_AS, &tight) < 0)
+            _exit(2);
+        fd = open(libc, O_RDONLY | O_CLOEXEC);
+        if (fd < 0 || elf_find_symbol_offset(fd, "puts", &ml, &ms) != 0)
+            _exit(3);
+        if (ac_elf_worker_find_symbol(fd, "puts", &wl, &ws) != 0)
+            _exit(4);
+        _exit(wl.file_off == ml.file_off && ws == ms ? 0 : 5);
+    }
+    CHECK(child > 0 && reap_bounded(child, 10000, &wstatus, NULL) == 0 &&
+          WIFEXITED(wstatus) && WEXITSTATUS(wstatus) == 0,
+          "ELF worker still works under a 128 MiB inherited hard limit");
+}
+
 static void test_elf_worker_round_trips(void)
 {
     char libc[PATH_MAX];
@@ -1926,6 +1959,25 @@ static void test_elf_worker_round_trips(void)
     close(fd);
 }
 
+/* One /proc/<pid>/limits value: "unlimited" reads as RLIM_INFINITY. */
+static int limit_field(const char **p, unsigned long long *out)
+{
+    char *end = NULL;
+
+    while (**p == ' ' || **p == '\t')
+        (*p)++;
+    if (strncmp(*p, "unlimited", 9) == 0) {
+        *out = (unsigned long long)RLIM_INFINITY;
+        *p += 9;
+        return 0;
+    }
+    *out = strtoull(*p, &end, 10);
+    if (end == *p)
+        return -1;
+    *p = end;
+    return 0;
+}
+
 static int read_limit_bytes(pid_t pid, const char *name,
                             unsigned long long *soft,
                             unsigned long long *hard)
@@ -1940,7 +1992,9 @@ static int read_limit_bytes(pid_t pid, const char *name,
         return -1;
     while (fgets(line, sizeof(line), f)) {
         if (strncmp(line, name, strlen(name)) == 0) {
-            if (sscanf(line + strlen(name), "%llu %llu", soft, hard) == 2)
+            const char *p = line + strlen(name);
+
+            if (limit_field(&p, soft) == 0 && limit_field(&p, hard) == 0)
                 rc = 0;
             break;
         }
@@ -1949,12 +2003,28 @@ static int read_limit_bytes(pid_t pid, const char *name,
     return rc;
 }
 
+static unsigned long long min_ull(unsigned long long a, unsigned long long b)
+{
+    return a < b ? a : b;
+}
+
 static void test_elf_worker_sandbox(void)
 {
     char status[8192];
     unsigned long long v = 1, soft = 0, hard = 0;
+    unsigned long long want_soft, want_hard;
+    struct rlimit parent_as;
     int sock = -1, ready = 0, tries, wstatus = 0, rc = 0;
     pid_t pid = -1;
+
+    if (getrlimit(RLIMIT_AS, &parent_as) < 0) {
+        CHECK(0, "read the test's own RLIMIT_AS");
+        return;
+    }
+    /* The ceiling only lowers what the worker inherits. */
+    want_hard = min_ull((unsigned long long)parent_as.rlim_max,
+                        AC_ELF_WORKER_AS_LIMIT);
+    want_soft = min_ull((unsigned long long)parent_as.rlim_cur, want_hard);
 
     CHECK(ac_worker_spawn_limited(AC_ELF_WORKER_CMD, AC_ELF_WORKER_AS_LIMIT,
                                   &sock, &pid) == 0,
@@ -1966,9 +2036,11 @@ static void test_elf_worker_sandbox(void)
     for (tries = 0; tries < 1000 && !ready; tries++) {
         struct timespec req = { 0, 5000000L };
 
-        if (read_proc_status(pid, status, sizeof(status)) == 0 &&
-            status_all_ids(status, "Uid", AC_WORKER_UID) &&
-            proc_fd_only(pid, 3))
+        /* Exec'd (fd 3 alone) first, then read the status the checks
+         * below use, so it cannot predate the worker's hardening. */
+        if (proc_fd_only(pid, 3) &&
+            read_proc_status(pid, status, sizeof(status)) == 0 &&
+            status_all_ids(status, "Uid", AC_WORKER_UID))
             ready = 1;
         else
             nanosleep(&req, NULL);
@@ -1986,8 +2058,9 @@ static void test_elf_worker_sandbox(void)
         rc |= status_value(status, "NoNewPrivs", 10, &v);
         CHECK(rc == 0 && v == 1, "ELF worker NoNewPrivs: 1");
         CHECK(read_limit_bytes(pid, "Max address space", &soft, &hard) == 0 &&
-              soft == AC_ELF_WORKER_AS_LIMIT && hard == AC_ELF_WORKER_AS_LIMIT,
-              "ELF worker address space limited to 256 MiB (soft and hard)");
+              soft == want_soft && hard == want_hard,
+              "ELF worker address space capped at 256 MiB without raising "
+              "the inherited limits");
     }
     close(sock);
     CHECK(reap_bounded(pid, 3000, &wstatus, NULL) == 0 &&
@@ -2007,22 +2080,11 @@ static void test_elf_worker_sandbox(void)
             else
                 nanosleep(&req, NULL);
         }
-        {
-            char line[256], path[64];
-            FILE *f;
-            int unlimited = 0;
-
-            snprintf(path, sizeof(path), "/proc/%d/limits", (int)pid);
-            f = fopen(path, "r");
-            while (f && fgets(line, sizeof(line), f))
-                if (strncmp(line, "Max address space", 17) == 0 &&
-                    strstr(line, "unlimited"))
-                    unlimited = 1;
-            if (f)
-                fclose(f);
-            CHECK(ready && unlimited,
-                  "Vulkan worker address space stays unlimited");
-        }
+        CHECK(ready &&
+              read_limit_bytes(pid, "Max address space", &soft, &hard) == 0 &&
+              soft == (unsigned long long)parent_as.rlim_cur &&
+              hard == (unsigned long long)parent_as.rlim_max,
+              "Vulkan worker inherits the address-space limit unchanged");
         close(sock);
         reap_bounded(pid, 3000, &wstatus, NULL);
     }
@@ -2096,6 +2158,7 @@ int main(int argc, char **argv)
     test_timing();
     test_elf_worker_sandbox();
     test_elf_worker_round_trips();
+    test_elf_worker_tight_inherited_limit();
 
     if (failures) {
         fprintf(stderr, "%d check(s) failed\n", failures);

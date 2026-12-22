@@ -32,6 +32,7 @@
 #include <asm/unistd.h>
 
 pid_t g_ac_worker_stale_pids[AC_WORKER_MAX_STALE];
+const char *g_ac_worker_stale_kind[AC_WORKER_MAX_STALE];
 
 static _Noreturn void ac_worker_harden_fail(void)
 {
@@ -361,11 +362,21 @@ _Noreturn void ac_worker_exec_limited(int exe_fd, int sock_fd,
     if (setrlimit(RLIMIT_CPU, &cpu) < 0)
         ac_worker_harden_fail();
     /* Optional address-space ceiling for workers whose legal inputs
-     * can drive large allocations; 0 leaves it unset.  Applied
-     * before exec, so it also bounds the re-exec'd image. */
+     * can drive large allocations; 0 leaves the inherited limit alone.
+     * A ceiling only ever lowers the inherited soft and hard limits:
+     * raising a tighter inherited hard limit would fail with EPERM here
+     * (capabilities are already gone) and kill every such worker, and
+     * raising a tighter soft limit would loosen the operator's bound.
+     * Applied before exec, so it also bounds the re-exec'd image. */
     if (as_limit) {
-        as.rlim_cur = (rlim_t)as_limit;
-        as.rlim_max = (rlim_t)as_limit;
+        rlim_t cap = (rlim_t)as_limit;
+
+        if (getrlimit(RLIMIT_AS, &as) < 0)
+            ac_worker_harden_fail();
+        if (as.rlim_max > cap)
+            as.rlim_max = cap;
+        if (as.rlim_cur > as.rlim_max)
+            as.rlim_cur = as.rlim_max;
         if (setrlimit(RLIMIT_AS, &as) < 0)
             ac_worker_harden_fail();
     }
@@ -495,8 +506,10 @@ void ac_worker_reap_stale(void)
         if (g_ac_worker_stale_pids[i] > 0) {
             pid_t r = waitpid(g_ac_worker_stale_pids[i], NULL, WNOHANG);
 
-            if (r == g_ac_worker_stale_pids[i] || (r < 0 && errno == ECHILD))
+            if (r == g_ac_worker_stale_pids[i] || (r < 0 && errno == ECHILD)) {
                 g_ac_worker_stale_pids[i] = 0;
+                g_ac_worker_stale_kind[i] = NULL;
+            }
         }
     }
 }
@@ -517,7 +530,24 @@ int ac_worker_stale_slot_free(void)
     return 0;
 }
 
-static void ac_worker_abandon(pid_t pid)
+/* Same, for one worker kind (its hidden subcommand): a free slot must
+ * exist AND the kind must hold fewer than AC_WORKER_STALE_PER_KIND of
+ * the table, so stuck workers of one kind can never take the slots
+ * another kind needs to start (#162). */
+int ac_worker_stale_slot_free_for(const char *worker_cmd)
+{
+    int i, held = 0;
+
+    if (!ac_worker_stale_slot_free())
+        return 0;
+    for (i = 0; i < AC_WORKER_MAX_STALE; i++)
+        if (g_ac_worker_stale_pids[i] != 0 && g_ac_worker_stale_kind[i] &&
+            worker_cmd && strcmp(g_ac_worker_stale_kind[i], worker_cmd) == 0)
+            held++;
+    return held < AC_WORKER_STALE_PER_KIND;
+}
+
+static void ac_worker_abandon(pid_t pid, const char *worker_cmd)
 {
     int i;
 
@@ -525,6 +555,7 @@ static void ac_worker_abandon(pid_t pid)
     for (i = 0; i < AC_WORKER_MAX_STALE; i++) {
         if (g_ac_worker_stale_pids[i] == 0) {
             g_ac_worker_stale_pids[i] = pid;
+            g_ac_worker_stale_kind[i] = worker_cmd;
             return;
         }
     }
@@ -574,7 +605,7 @@ int ac_worker_spawn_limited(const char *worker_cmd, unsigned long as_limit,
     int saved;
 
     ac_worker_reap_stale();
-    if (!ac_worker_stale_slot_free()) {
+    if (!ac_worker_stale_slot_free_for(worker_cmd)) {
         errno = EAGAIN;     /* inconclusive; a later sweep frees a slot */
         return -1;
     }
@@ -624,11 +655,11 @@ int ac_worker_spawn(const char *worker_cmd, int *sock_out, pid_t *pid_out)
 /* Bounded reap shared by both exchanges: closing the socket also
  * disarms a worker waiting for input; a stuck worker is tracked in
  * the stale table rather than blocking the scan. */
-void ac_worker_reap(pid_t pid)
+void ac_worker_reap(pid_t pid, const char *worker_cmd)
 {
     if (pid > 0 &&
         ac_worker_waitpid(pid, 250) < 0 && errno == ETIMEDOUT)
-        ac_worker_abandon(pid);
+        ac_worker_abandon(pid, worker_cmd);
 }
 
 /* Absolute-deadline helpers for worker exchanges.  SEQPACKET sends

@@ -1249,6 +1249,62 @@ static void test_vklayer_reap_slots(void)
           "reap slots free again after the stuck children die");
 }
 
+/* #162: stuck workers of one kind cannot take the slots the other kind
+ * needs to start. */
+static void test_worker_reap_slots_per_kind(void)
+{
+    pid_t stuck[AC_WORKER_MAX_STALE];
+    int i, all_forked = 1;
+
+    for (i = 0; i < AC_WORKER_MAX_STALE; i++) {
+        stuck[i] = fork();
+        if (stuck[i] == 0) {
+            raise(SIGSTOP);
+            for (;;)
+                pause();
+            _exit(0);
+        }
+        if (stuck[i] < 0)
+            all_forked = 0;
+    }
+    CHECK(all_forked, "fork sixteen stopped children for the per-kind test");
+    if (all_forked) {
+        for (i = 0; i < AC_WORKER_STALE_PER_KIND; i++) {
+            g_ac_worker_stale_pids[i] = stuck[i];
+            g_ac_worker_stale_kind[i] = AC_ELF_WORKER_CMD;
+        }
+        CHECK(!ac_worker_stale_slot_free_for(AC_ELF_WORKER_CMD) &&
+              ac_worker_stale_slot_free_for(AC_VKLAYER_WORKER_CMD),
+              "stuck ELF workers at their share block only ELF spawns");
+        for (i = AC_WORKER_STALE_PER_KIND; i < AC_WORKER_MAX_STALE; i++) {
+            g_ac_worker_stale_pids[i] = stuck[i];
+            g_ac_worker_stale_kind[i] = AC_VKLAYER_WORKER_CMD;
+        }
+        CHECK(!ac_worker_stale_slot_free_for(AC_VKLAYER_WORKER_CMD) &&
+              !ac_worker_stale_slot_free(),
+              "each kind holding its share fills the table");
+        kill(stuck[0], SIGKILL);
+        waitpid(stuck[0], NULL, 0);
+        stuck[0] = -1;
+        ac_worker_reap_stale();
+        CHECK(ac_worker_stale_slot_free_for(AC_ELF_WORKER_CMD) &&
+              !ac_worker_stale_slot_free_for(AC_VKLAYER_WORKER_CMD) &&
+              g_ac_worker_stale_kind[0] == NULL,
+              "a reaped slot returns to its kind's share only");
+    }
+    for (i = 0; i < AC_WORKER_MAX_STALE; i++) {
+        if (stuck[i] > 0) {
+            kill(stuck[i], SIGKILL);
+            waitpid(stuck[i], NULL, 0);
+        }
+    }
+    ac_worker_reap_stale();
+    for (i = 0; i < AC_WORKER_MAX_STALE; i++) {
+        g_ac_worker_stale_pids[i] = 0;
+        g_ac_worker_stale_kind[i] = NULL;
+    }
+}
+
 static void test_layer_env_verdict(void)
 {
     struct {
@@ -4182,6 +4238,38 @@ static void test_elf_render_policy(void)
               "every process failing: one worker try each, one policy "
               "step per pass");
     }
+    /* Broad failure: at most three worker tries per pass (fresh policy,
+     * so the pass stays inconclusive rather than falling back). */
+    memset(&g_elf_privsep_policy, 0, sizeof(g_elf_privsep_policy));
+    g_fake_elf_fail_first = 100;
+    g_fake_elf_calls = 0;
+    {
+        uint64_t size = 0;
+        int p, last = 0;
+
+        ac_elf_render_pass_begin();
+        for (p = 1; p <= 6; p++)
+            last = ac_elf_find_symbol_routed(100 * p, fd, "puts", &loc, &size);
+        ac_elf_render_pass_end();
+        CHECK(last == -1 && g_fake_elf_calls == AC_ELF_PASS_MAX_FAILURES,
+              "a render pass stops trying the ELF worker after three "
+              "failures");
+    }
+
+    /* Shutdown requested: no new worker exchange starts. */
+    g_fake_elf_rc = 0;
+    g_elf_worker_find_fn = fake_elf_worker_find;
+    g_fake_elf_calls = 0;
+    g_stop = 1;
+    {
+        uint64_t size = 0;
+
+        rc = ac_elf_find_symbol_routed(100, fd, "puts", &loc, &size);
+    }
+    g_stop = 0;
+    CHECK(rc == -1 && g_fake_elf_calls == 0,
+          "shutdown requested: the router starts no ELF worker exchange");
+
     g_elf_worker_find_fn = fake_elf_worker_find;
     memset(&g_elf_privsep_policy, 0, sizeof(g_elf_privsep_policy));
 
@@ -4241,6 +4329,7 @@ int main(int argc, char **argv)
     test_elf_worker_exchange();
     test_worker_recv_fd();
     test_elf_render_policy();
+    test_worker_reap_slots_per_kind();
     test_pid_state_reader();
     test_pid_starttime_binding();
     test_proc_real_uid();

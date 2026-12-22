@@ -2149,7 +2149,9 @@ static void check_render_hooks_periodic(void)
     pl.count = clamp_prot_count(pl.count);
     /* One render-hook pass for the ELF worker's failure policy (#161). */
     ac_elf_render_pass_begin();
-    for (i = 0; i < pl.count; i++) {
+    /* SIGTERM ends the pass between processes, so shutdown never waits
+     * on worker exchanges for the remaining targets. */
+    for (i = 0; i < pl.count && !g_stop; i++) {
         int statuses[AC_RENDER_APIS_COUNT];
         char libpaths[AC_RENDER_APIS_COUNT][AC_VMA_PATH];
 
@@ -5701,7 +5703,7 @@ static int ac_vklayer_worker_scan(const char *json, size_t json_len,
 out:
     if (sock >= 0)
         close(sock);
-    ac_worker_reap(pid);
+    ac_worker_reap(pid, AC_VKLAYER_WORKER_CMD);
     return result;
 }
 
@@ -5856,7 +5858,7 @@ static int ac_vklayer_worker_batch_scan(
         int saved = errno;
 
         close(sock);
-        ac_worker_reap(pid);
+        ac_worker_reap(pid, AC_VKLAYER_WORKER_CMD);
         if (rc < 0)
             errno = saved;
     }
@@ -6167,7 +6169,7 @@ static int ac_elf_worker_find_symbol(int lib_fd, const char *symbol,
     rc = ac_elf_worker_exchange(sock, lib_fd, symbol, loc, size_out);
     saved = errno;
     close(sock);
-    ac_worker_reap(pid);
+    ac_worker_reap(pid, AC_ELF_WORKER_CMD);
     errno = saved;
     return rc;
 }
@@ -6187,15 +6189,23 @@ static int (*g_elf_worker_find_fn)(int, const char *, struct ac_elf_loc *,
  * process's remaining lookups in the pass are inconclusive without
  * retrying (each failure can cost the full exchange deadline), while
  * every other process still gets its own worker attempt, so one
- * target's failing library cannot leave the others unchecked.
+ * target's failing library cannot leave the others unchecked.  At most
+ * AC_ELF_PASS_MAX_FAILURES worker failures are taken per pass; past
+ * that the worker is failing broadly, and the remaining lookups follow
+ * the selected action without trying it, so a pass cannot hold the
+ * monitor loop for one exchange deadline per protected process.
+ * Recovery needs a pass with at least one valid reply and no worker
+ * failure, the same rule as the Vulkan pass.
  * Not published to privsep.state in this slice (log only; the record
  * format changes once, with the #142 item). */
+#define AC_ELF_PASS_MAX_FAILURES 3
 static struct ac_privsep_policy_state g_elf_privsep_policy;
 
 static struct {
     int active;             /* inside check_render_hooks_periodic() */
     int failed;             /* a worker failure already stepped policy */
     int failed_pid;         /* process whose lookup failed most recently */
+    int failures;           /* worker failures taken this pass */
     int action;             /* AC_PRIVSEP_POLICY_* chosen by that step */
     int exchanged;          /* at least one valid worker reply */
     int before_consec;
@@ -6260,9 +6270,13 @@ static int ac_elf_find_symbol_routed(int pid, int fd, const char *symbol,
         if (g_elf_pass.active && g_elf_pass.failed) {
             if (g_elf_pass.action == AC_PRIVSEP_POLICY_FALLBACK)
                 return elf_find_symbol_offset(fd, symbol, loc, size_out);
-            if (pid == g_elf_pass.failed_pid)
+            if (pid == g_elf_pass.failed_pid ||
+                g_elf_pass.failures >= AC_ELF_PASS_MAX_FAILURES)
                 return -1;
         }
+        /* Shutdown requested: start no new worker exchange. */
+        if (g_stop)
+            return -1;
         rc = g_elf_worker_find_fn(fd, symbol, loc, size_out);
         if (rc != -2) {
             if (g_elf_pass.active)
@@ -6272,6 +6286,7 @@ static int ac_elf_find_symbol_routed(int pid, int fd, const char *symbol,
         if (!g_elf_pass.active)
             return -1;
         g_elf_pass.failed_pid = pid;
+        g_elf_pass.failures++;
         action = g_elf_pass.failed ? g_elf_pass.action
                                    : ac_elf_render_pass_failed(errno);
         if (action != AC_PRIVSEP_POLICY_FALLBACK)
