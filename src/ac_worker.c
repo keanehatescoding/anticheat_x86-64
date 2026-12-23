@@ -31,8 +31,8 @@
 #include <linux/seccomp.h>
 #include <asm/unistd.h>
 
-pid_t g_ac_worker_stale_pids[AC_WORKER_MAX_STALE];
-const char *g_ac_worker_stale_kind[AC_WORKER_MAX_STALE];
+pid_t g_ac_worker_stale_pids[AC_WORKER_STALE_SLOTS];
+const char *g_ac_worker_stale_kind[AC_WORKER_STALE_SLOTS];
 
 static _Noreturn void ac_worker_harden_fail(void)
 {
@@ -502,7 +502,7 @@ void ac_worker_reap_stale(void)
 {
     int i;
 
-    for (i = 0; i < AC_WORKER_MAX_STALE; i++) {
+    for (i = 0; i < AC_WORKER_STALE_SLOTS; i++) {
         if (g_ac_worker_stale_pids[i] > 0) {
             pid_t r = waitpid(g_ac_worker_stale_pids[i], NULL, WNOHANG);
 
@@ -524,27 +524,27 @@ int ac_worker_stale_slot_free(void)
 {
     int i;
 
-    for (i = 0; i < AC_WORKER_MAX_STALE; i++)
+    for (i = 0; i < AC_WORKER_STALE_SLOTS; i++)
         if (g_ac_worker_stale_pids[i] == 0)
             return 1;
     return 0;
 }
 
 /* Same, for one worker kind (its hidden subcommand): a free slot must
- * exist AND the kind must hold fewer than AC_WORKER_STALE_PER_KIND of
- * the table, so stuck workers of one kind can never take the slots
- * another kind needs to start (#162). */
+ * exist AND the kind must hold fewer than its AC_WORKER_MAX_STALE
+ * quota.  The table has one quota per kind, so stuck workers of one
+ * kind can never take the slots another kind needs to start (#162). */
 int ac_worker_stale_slot_free_for(const char *worker_cmd)
 {
     int i, held = 0;
 
     if (!ac_worker_stale_slot_free())
         return 0;
-    for (i = 0; i < AC_WORKER_MAX_STALE; i++)
+    for (i = 0; i < AC_WORKER_STALE_SLOTS; i++)
         if (g_ac_worker_stale_pids[i] != 0 && g_ac_worker_stale_kind[i] &&
             worker_cmd && strcmp(g_ac_worker_stale_kind[i], worker_cmd) == 0)
             held++;
-    return held < AC_WORKER_STALE_PER_KIND;
+    return held < AC_WORKER_MAX_STALE;
 }
 
 static void ac_worker_abandon(pid_t pid, const char *worker_cmd)
@@ -552,7 +552,7 @@ static void ac_worker_abandon(pid_t pid, const char *worker_cmd)
     int i;
 
     ac_worker_reap_stale();
-    for (i = 0; i < AC_WORKER_MAX_STALE; i++) {
+    for (i = 0; i < AC_WORKER_STALE_SLOTS; i++) {
         if (g_ac_worker_stale_pids[i] == 0) {
             g_ac_worker_stale_pids[i] = pid;
             g_ac_worker_stale_kind[i] = worker_cmd;

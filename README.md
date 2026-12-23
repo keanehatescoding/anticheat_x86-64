@@ -332,7 +332,9 @@ in-process parsing with a loud warning, and the first pass with at least
 one valid reply and no worker failure switches it back (the same rule
 as the Vulkan pass). A worker failure for one protected process does not
 stop the worker being tried for the others, up to three failures per
-pass. `AC_PRIVSEP=required` never falls
+pass; the next pass then starts at the first process that cap skipped,
+so successive passes reach every process. Shutdown never counts as a
+worker failure. `AC_PRIVSEP=required` never falls
 back. This counter is logged only; it is not yet in the record
 `anticheat status` reads.
 

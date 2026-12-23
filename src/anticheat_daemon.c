@@ -130,6 +130,7 @@ static int ac_elf_find_symbol_routed(int pid, int fd, const char *symbol,
                                      struct ac_elf_loc *loc,
                                      uint64_t *size_out);
 static void ac_elf_render_pass_begin(void);
+static unsigned int ac_elf_render_pass_start(const struct ac_prot_list *pl);
 static void ac_elf_render_pass_end(void);
 static void ac_privsep_worker_dispatch(int argc, char **argv);
 
@@ -2141,20 +2142,24 @@ static int check_render_hooks(int pid)
 static void check_render_hooks_periodic(void)
 {
     struct ac_prot_list pl;
-    unsigned int i, j;
+    unsigned int i, j, k, start;
 
     memset(&pl, 0, sizeof(pl));
     if (ioctl(dev_fd, AC_IOCTL_LIST_PROTECTED, &pl) < 0)
         return;
     pl.count = clamp_prot_count(pl.count);
-    /* One render-hook pass for the ELF worker's failure policy (#161). */
+    /* One render-hook pass for the ELF worker's failure policy (#161).
+     * It starts where a capped previous pass stopped trying the
+     * worker, so every process is reached over successive passes. */
     ac_elf_render_pass_begin();
+    start = ac_elf_render_pass_start(&pl);
     /* SIGTERM ends the pass between processes, so shutdown never waits
      * on worker exchanges for the remaining targets. */
-    for (i = 0; i < pl.count && !g_stop; i++) {
+    for (k = 0; k < pl.count && !g_stop; k++) {
         int statuses[AC_RENDER_APIS_COUNT];
         char libpaths[AC_RENDER_APIS_COUNT][AC_VMA_PATH];
 
+        i = (start + k) % pl.count;
         render_hook_statuses_for(pl.items[i].pid, statuses, libpaths);
         for (j = 0; j < AC_RENDER_APIS_COUNT; j++) {
             if (statuses[j] == 1)
@@ -6182,8 +6187,9 @@ static int (*g_elf_worker_find_fn)(int, const char *, struct ac_elf_loc *,
  * counter, separate from the periodic Vulkan pass's g_privsep_policy,
  * with the same rule -- a warning on every failed pass and, in auto
  * mode only, monolithic parsing after three consecutive failed passes;
- * the first pass with a successful exchange restores split parsing.
- * The first worker failure of a pass steps the policy once.  If that
+ * a pass with at least one valid reply and no worker failure restores
+ * split parsing.  The first worker failure of a pass steps the policy
+ * once.  If that
  * selects fallback, the rest of the pass parses in-process.  Otherwise
  * the failure is contained to its own protected process: that
  * process's remaining lookups in the pass are inconclusive without
@@ -6193,9 +6199,13 @@ static int (*g_elf_worker_find_fn)(int, const char *, struct ac_elf_loc *,
  * AC_ELF_PASS_MAX_FAILURES worker failures are taken per pass; past
  * that the worker is failing broadly, and the remaining lookups follow
  * the selected action without trying it, so a pass cannot hold the
- * monitor loop for one exchange deadline per protected process.
- * Recovery needs a pass with at least one valid reply and no worker
- * failure, the same rule as the Vulkan pass.
+ * monitor loop for one exchange deadline per protected process.  The
+ * first process the cap skips is where the next pass starts, so a set
+ * of recurring early failures cannot leave the processes after them
+ * unchecked pass after pass: the passes walk the whole list.
+ * Shutdown (g_stop) is not a worker failure: once it is requested no
+ * new worker exchange or fallback parse starts and the policy is left
+ * as it was.
  * Not published to privsep.state in this slice (log only; the record
  * format changes once, with the #142 item). */
 #define AC_ELF_PASS_MAX_FAILURES 3
@@ -6206,11 +6216,28 @@ static struct {
     int failed;             /* a worker failure already stepped policy */
     int failed_pid;         /* process whose lookup failed most recently */
     int failures;           /* worker failures taken this pass */
+    int skipped_pid;        /* first process the failure cap skipped */
     int action;             /* AC_PRIVSEP_POLICY_* chosen by that step */
     int exchanged;          /* at least one valid worker reply */
     int before_consec;
     int before_fallback;
 } g_elf_pass;
+
+/* Process the next periodic pass starts at (0 = list order). */
+static int g_elf_render_resume_pid;
+
+/* Index in `pl` the periodic render-hook pass starts at: the process a
+ * capped previous pass skipped first, or 0 if it is gone or none was. */
+static unsigned int ac_elf_render_pass_start(const struct ac_prot_list *pl)
+{
+    unsigned int i;
+
+    if (g_elf_render_resume_pid > 0)
+        for (i = 0; i < pl->count; i++)
+            if (pl->items[i].pid == g_elf_render_resume_pid)
+                return i;
+    return 0;
+}
 
 static void ac_elf_render_pass_begin(void)
 {
@@ -6229,6 +6256,9 @@ static void ac_elf_render_pass_end(void)
             logmsg(LOG_INFO, "privsep: ELF worker recovered; split "
                    "render-hook parsing restored");
     }
+    /* A pass ended by shutdown keeps the previous resume point. */
+    if (g_elf_pass.active && !g_stop)
+        g_elf_render_resume_pid = g_elf_pass.skipped_pid;
     g_elf_pass.active = 0;
 }
 
@@ -6267,23 +6297,29 @@ static int ac_elf_find_symbol_routed(int pid, int fd, const char *symbol,
     if (ac_privsep_use_worker()) {
         int rc, action;
 
+        /* Shutdown requested: start no new worker exchange and no
+         * fallback parse. */
+        if (g_stop)
+            return -1;
         if (g_elf_pass.active && g_elf_pass.failed) {
             if (g_elf_pass.action == AC_PRIVSEP_POLICY_FALLBACK)
                 return elf_find_symbol_offset(fd, symbol, loc, size_out);
-            if (pid == g_elf_pass.failed_pid ||
-                g_elf_pass.failures >= AC_ELF_PASS_MAX_FAILURES)
+            if (pid == g_elf_pass.failed_pid)
                 return -1;
+            if (g_elf_pass.failures >= AC_ELF_PASS_MAX_FAILURES) {
+                if (g_elf_pass.skipped_pid == 0)
+                    g_elf_pass.skipped_pid = pid;
+                return -1;
+            }
         }
-        /* Shutdown requested: start no new worker exchange. */
-        if (g_stop)
-            return -1;
         rc = g_elf_worker_find_fn(fd, symbol, loc, size_out);
         if (rc != -2) {
             if (g_elf_pass.active)
                 g_elf_pass.exchanged = 1;
             return rc;
         }
-        if (!g_elf_pass.active)
+        /* An exchange cut short by shutdown is not a worker failure. */
+        if (!g_elf_pass.active || g_stop)
             return -1;
         g_elf_pass.failed_pid = pid;
         g_elf_pass.failures++;

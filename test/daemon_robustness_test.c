@@ -1219,8 +1219,10 @@ static void test_vklayer_reap_slots(void)
         }
         if (stuck[i] < 0)
             all_forked = 0;
-        else
+        else {
             g_ac_worker_stale_pids[i] = stuck[i];
+            g_ac_worker_stale_kind[i] = AC_VKLAYER_WORKER_CMD;
+        }
     }
     CHECK(all_forked, "fork sixteen stopped children for the full reap table");
     if (!all_forked) {
@@ -1230,11 +1232,12 @@ static void test_vklayer_reap_slots(void)
                 waitpid(stuck[i], NULL, 0);
             }
             g_ac_worker_stale_pids[i] = 0;
+            g_ac_worker_stale_kind[i] = NULL;
         }
         return;
     }
-    CHECK(!ac_worker_stale_slot_free(),
-          "sixteen live children fill the deferred-reap table");
+    CHECK(!ac_worker_stale_slot_free_for(AC_VKLAYER_WORKER_CMD),
+          "sixteen stuck Vulkan workers fill the Vulkan reap quota");
     memset(&layer, 0, sizeof(layer));
     errno = 0;
     CHECK(ac_vklayer_worker_scan(valid_json, sizeof(valid_json) - 1, 0,
@@ -1245,18 +1248,19 @@ static void test_vklayer_reap_slots(void)
         waitpid(stuck[i], NULL, 0);
     }
     ac_worker_reap_stale();
-    CHECK(ac_worker_stale_slot_free(),
+    CHECK(ac_worker_stale_slot_free_for(AC_VKLAYER_WORKER_CMD),
           "reap slots free again after the stuck children die");
 }
 
-/* #162: stuck workers of one kind cannot take the slots the other kind
- * needs to start. */
+/* #162: each worker kind has its own full quota.  Stuck workers of one
+ * kind neither block the other kind's spawn nor lower its admission
+ * threshold below the sixteen the Vulkan worker had alone. */
 static void test_worker_reap_slots_per_kind(void)
 {
-    pid_t stuck[AC_WORKER_MAX_STALE];
+    pid_t stuck[AC_WORKER_STALE_SLOTS];
     int i, all_forked = 1;
 
-    for (i = 0; i < AC_WORKER_MAX_STALE; i++) {
+    for (i = 0; i < AC_WORKER_STALE_SLOTS; i++) {
         stuck[i] = fork();
         if (stuck[i] == 0) {
             raise(SIGSTOP);
@@ -1267,22 +1271,28 @@ static void test_worker_reap_slots_per_kind(void)
         if (stuck[i] < 0)
             all_forked = 0;
     }
-    CHECK(all_forked, "fork sixteen stopped children for the per-kind test");
+    CHECK(all_forked, "fork thirty-two stopped children for the per-kind test");
     if (all_forked) {
-        for (i = 0; i < AC_WORKER_STALE_PER_KIND; i++) {
+        for (i = 0; i < AC_WORKER_MAX_STALE; i++) {
             g_ac_worker_stale_pids[i] = stuck[i];
             g_ac_worker_stale_kind[i] = AC_ELF_WORKER_CMD;
         }
         CHECK(!ac_worker_stale_slot_free_for(AC_ELF_WORKER_CMD) &&
               ac_worker_stale_slot_free_for(AC_VKLAYER_WORKER_CMD),
-              "stuck ELF workers at their share block only ELF spawns");
-        for (i = AC_WORKER_STALE_PER_KIND; i < AC_WORKER_MAX_STALE; i++) {
+              "sixteen stuck ELF workers block only ELF spawns");
+        for (i = AC_WORKER_MAX_STALE; i < AC_WORKER_STALE_SLOTS - 1; i++) {
             g_ac_worker_stale_pids[i] = stuck[i];
             g_ac_worker_stale_kind[i] = AC_VKLAYER_WORKER_CMD;
         }
+        CHECK(ac_worker_stale_slot_free_for(AC_VKLAYER_WORKER_CMD),
+              "with the ELF quota full, fifteen stuck Vulkan workers still "
+              "admit a Vulkan spawn (threshold unchanged at sixteen)");
+        i = AC_WORKER_STALE_SLOTS - 1;
+        g_ac_worker_stale_pids[i] = stuck[i];
+        g_ac_worker_stale_kind[i] = AC_VKLAYER_WORKER_CMD;
         CHECK(!ac_worker_stale_slot_free_for(AC_VKLAYER_WORKER_CMD) &&
               !ac_worker_stale_slot_free(),
-              "each kind holding its share fills the table");
+              "each kind at its sixteen fills the table");
         kill(stuck[0], SIGKILL);
         waitpid(stuck[0], NULL, 0);
         stuck[0] = -1;
@@ -1290,16 +1300,16 @@ static void test_worker_reap_slots_per_kind(void)
         CHECK(ac_worker_stale_slot_free_for(AC_ELF_WORKER_CMD) &&
               !ac_worker_stale_slot_free_for(AC_VKLAYER_WORKER_CMD) &&
               g_ac_worker_stale_kind[0] == NULL,
-              "a reaped slot returns to its kind's share only");
+              "a reaped slot returns to its own kind's quota only");
     }
-    for (i = 0; i < AC_WORKER_MAX_STALE; i++) {
+    for (i = 0; i < AC_WORKER_STALE_SLOTS; i++) {
         if (stuck[i] > 0) {
             kill(stuck[i], SIGKILL);
             waitpid(stuck[i], NULL, 0);
         }
     }
     ac_worker_reap_stale();
-    for (i = 0; i < AC_WORKER_MAX_STALE; i++) {
+    for (i = 0; i < AC_WORKER_STALE_SLOTS; i++) {
         g_ac_worker_stale_pids[i] = 0;
         g_ac_worker_stale_kind[i] = NULL;
     }
@@ -4101,6 +4111,20 @@ static int elf_policy_pass(int fd, int parses, struct ac_elf_loc *loc)
     return rc;
 }
 
+/* Injected worker whose exchange is cut short by SIGTERM. */
+static int fake_elf_worker_stopped(int fd, const char *symbol,
+                                   struct ac_elf_loc *loc, uint64_t *size_out)
+{
+    (void)fd;
+    (void)symbol;
+    (void)loc;
+    (void)size_out;
+    g_fake_elf_calls++;
+    g_stop = 1;
+    errno = EINTR;
+    return -2;
+}
+
 /* Injected worker that fails for the first `n` calls, then succeeds. */
 static int g_fake_elf_fail_first;
 
@@ -4116,6 +4140,7 @@ static void test_elf_render_policy(void)
 {
     char lib[PATH_MAX];
     struct ac_elf_loc mono, loc;
+    uint64_t size_dummy = 0;
     uint64_t mono_size = 0;
     const char *saved_env = getenv(AC_PRIVSEP_ENV);
     char *saved_copy = saved_env ? strdup(saved_env) : NULL;
@@ -4255,6 +4280,43 @@ static void test_elf_render_policy(void)
               "a render pass stops trying the ELF worker after three "
               "failures");
     }
+    /* The next pass resumes at the first process the cap skipped, so
+     * recurring early failures cannot starve the rest of the list. */
+    {
+        struct ac_prot_list pl;
+        unsigned int p;
+
+        memset(&pl, 0, sizeof(pl));
+        pl.count = 6;
+        for (p = 0; p < pl.count; p++)
+            pl.items[p].pid = 100 * (int)(p + 1);
+        CHECK(g_elf_render_resume_pid == 400 &&
+              ac_elf_render_pass_start(&pl) == 3,
+              "a capped pass makes the next pass start at the first "
+              "process it skipped");
+        pl.items[3].pid = 999;
+        CHECK(ac_elf_render_pass_start(&pl) == 0,
+              "resume process gone: the next pass starts at the top");
+        pl.items[3].pid = 400;
+
+        /* Shutdown ending a pass keeps the resume point. */
+        ac_elf_render_pass_begin();
+        g_stop = 1;
+        ac_elf_render_pass_end();
+        g_stop = 0;
+        CHECK(g_elf_render_resume_pid == 400,
+              "a pass ended by shutdown keeps the resume point");
+
+        /* A pass that reached every process clears it. */
+        g_fake_elf_rc = 0;
+        g_elf_worker_find_fn = fake_elf_worker_find;
+        ac_elf_render_pass_begin();
+        (void)ac_elf_find_symbol_routed(400, fd, "puts", &loc, &size_dummy);
+        ac_elf_render_pass_end();
+        CHECK(g_elf_render_resume_pid == 0 &&
+              ac_elf_render_pass_start(&pl) == 0,
+              "an uncapped pass clears the resume point");
+    }
 
     /* Shutdown requested: no new worker exchange starts. */
     g_fake_elf_rc = 0;
@@ -4269,6 +4331,39 @@ static void test_elf_render_policy(void)
     g_stop = 0;
     CHECK(rc == -1 && g_fake_elf_calls == 0,
           "shutdown requested: the router starts no ELF worker exchange");
+
+    /* SIGTERM during an exchange, one failed pass short of fallback:
+     * not counted as a failure, and no in-process fallback parse. */
+    memset(&g_elf_privsep_policy, 0, sizeof(g_elf_privsep_policy));
+    g_elf_privsep_policy.consecutive_failures = 2;
+    g_elf_worker_find_fn = fake_elf_worker_stopped;
+    g_fake_elf_calls = 0;
+    ac_elf_render_pass_begin();
+    rc = ac_elf_find_symbol_routed(100, fd, "puts", &loc, &size_dummy);
+    ac_elf_render_pass_end();
+    g_stop = 0;
+    CHECK(rc == -1 && g_fake_elf_calls == 1 &&
+          g_elf_privsep_policy.consecutive_failures == 2 &&
+          !g_elf_privsep_policy.fallback_active,
+          "SIGTERM mid-exchange: no fallback parse, policy unchanged");
+
+    /* Fallback already selected for the pass: shutdown stops the
+     * remaining in-process parses too. */
+    g_fake_elf_rc = -2;
+    g_elf_worker_find_fn = fake_elf_worker_find;
+    ac_elf_render_pass_begin();
+    {
+        int first = ac_elf_find_symbol_routed(100, fd, "puts", &loc,
+                                              &size_dummy);
+
+        g_stop = 1;
+        rc = ac_elf_find_symbol_routed(200, fd, "puts", &loc, &size_dummy);
+        g_stop = 0;
+        CHECK(first == 0 && rc == -1,
+              "fallback pass: parses in-process until shutdown, then stops");
+    }
+    ac_elf_render_pass_end();
+    g_fake_elf_rc = 0;
 
     g_elf_worker_find_fn = fake_elf_worker_find;
     memset(&g_elf_privsep_policy, 0, sizeof(g_elf_privsep_policy));

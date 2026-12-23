@@ -41,19 +41,22 @@
 #define AC_WORKER_GID 65534
 #define AC_WORKER_TIMEOUT_SEC 1
 #define AC_WORKER_TIMEOUT_MS (AC_WORKER_TIMEOUT_SEC * 1000 + 500)
+/* Deferred-reap slots each worker kind (hidden subcommand) may hold.
+ * Every kind gets its own full quota, so stuck workers of one kind can
+ * neither block another kind's spawn nor lower its admission threshold
+ * (#162).  The table holds one quota per kind; a new kind raises
+ * AC_WORKER_KINDS. */
 #define AC_WORKER_MAX_STALE 16
-/* Each worker kind may hold at most half of the deferred-reap table, so
- * the two kinds (Vulkan manifest, ELF symbol) can never block each
- * other's spawn.  A third kind must revisit this split. */
-#define AC_WORKER_STALE_PER_KIND (AC_WORKER_MAX_STALE / 2)
+#define AC_WORKER_KINDS 2       /* Vulkan manifest, ELF symbol */
+#define AC_WORKER_STALE_SLOTS (AC_WORKER_MAX_STALE * AC_WORKER_KINDS)
 /* Upper bound on one worker's seccomp allowlist (sizes the stack-resident
  * BPF program). */
 #define AC_WORKER_SECCOMP_MAX_SYSCALLS 64U
 
 /* Workers that missed their reap deadline, swept before every fork.
  * Exposed for tests only. */
-extern pid_t g_ac_worker_stale_pids[AC_WORKER_MAX_STALE];
-extern const char *g_ac_worker_stale_kind[AC_WORKER_MAX_STALE];
+extern pid_t g_ac_worker_stale_pids[AC_WORKER_STALE_SLOTS];
+extern const char *g_ac_worker_stale_kind[AC_WORKER_STALE_SLOTS];
 
 /* --- parent side ---------------------------------------------------- */
 
@@ -71,7 +74,7 @@ void ac_worker_reap(pid_t pid, const char *worker_cmd);
 void ac_worker_reap_stale(void);
 int ac_worker_stale_slot_free(void);
 /* A free slot exists and `worker_cmd` holds fewer than
- * AC_WORKER_STALE_PER_KIND of them. */
+ * AC_WORKER_MAX_STALE of them. */
 int ac_worker_stale_slot_free_for(const char *worker_cmd);
 
 /* Absolute-deadline packet I/O on a SEQPACKET socket: each call moves
