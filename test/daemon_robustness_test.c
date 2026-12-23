@@ -4290,33 +4290,79 @@ static void test_elf_render_policy(void)
         pl.count = 6;
         for (p = 0; p < pl.count; p++)
             pl.items[p].pid = 100 * (int)(p + 1);
-        CHECK(g_elf_render_resume_pid == 400 &&
+        CHECK(g_elf_render_nresume == 3 &&
               ac_elf_render_pass_start(&pl) == 3,
               "a capped pass makes the next pass start at the first "
               "process it skipped");
         pl.items[3].pid = 999;
+        CHECK(ac_elf_render_pass_start(&pl) == 4,
+              "first skipped process gone: the next pass starts at the "
+              "next skipped one");
+        pl.items[4].pid = 998;
+        pl.items[5].pid = 997;
         CHECK(ac_elf_render_pass_start(&pl) == 0,
-              "resume process gone: the next pass starts at the top");
+              "every skipped process gone: the next pass starts at the top");
         pl.items[3].pid = 400;
 
-        /* Shutdown ending a pass keeps the resume point. */
+        /* Shutdown ending a pass keeps the resume point, and a good
+         * exchange before it is not a recovery. */
+        g_fake_elf_rc = 0;
+        g_elf_worker_find_fn = fake_elf_worker_find;
+        g_elf_privsep_policy.consecutive_failures = 2;
         ac_elf_render_pass_begin();
+        (void)ac_elf_find_symbol_routed(400, fd, "puts", &loc, &size_dummy);
         g_stop = 1;
         ac_elf_render_pass_end();
         g_stop = 0;
-        CHECK(g_elf_render_resume_pid == 400,
-              "a pass ended by shutdown keeps the resume point");
+        CHECK(ac_elf_render_pass_start(&pl) == 3 &&
+              g_elf_privsep_policy.consecutive_failures == 2,
+              "a pass ended by shutdown keeps the resume point and the "
+              "failure count");
 
-        /* A pass that reached every process clears it. */
-        g_fake_elf_rc = 0;
-        g_elf_worker_find_fn = fake_elf_worker_find;
+        /* A pass that skipped nothing keeps the order that worked. */
         ac_elf_render_pass_begin();
         (void)ac_elf_find_symbol_routed(400, fd, "puts", &loc, &size_dummy);
         ac_elf_render_pass_end();
-        CHECK(g_elf_render_resume_pid == 0 &&
-              ac_elf_render_pass_start(&pl) == 0,
-              "an uncapped pass clears the resume point");
+        CHECK(ac_elf_render_pass_start(&pl) == 3 &&
+              g_elf_privsep_policy.consecutive_failures == 0,
+              "an uncapped pass keeps the starting point");
     }
+
+    /* One library's failure does not skip the process's other libraries,
+     * and a process cut off by the cap part-way is where the next pass
+     * starts. */
+    memset(&g_elf_privsep_policy, 0, sizeof(g_elf_privsep_policy));
+    g_elf_worker_find_fn = fake_elf_worker_fail_first;
+    g_fake_elf_fail_first = 1;
+    g_fake_elf_calls = 0;
+    {
+        int v1, v2, e1;
+
+        ac_elf_render_pass_begin();
+        v1 = ac_elf_find_symbol_routed(100, fd, "puts", &loc, &size_dummy);
+        v2 = ac_elf_find_symbol_routed(100, fd, "puts", &loc, &size_dummy);
+        e1 = ac_elf_find_symbol_routed(100, fd, "malloc", &loc, &size_dummy);
+        ac_elf_render_pass_end();
+        CHECK(v1 == -1 && v2 == -1 && e1 == 0 && g_fake_elf_calls == 2,
+              "one library's worker failure still tries the process's "
+              "other libraries");
+
+        memset(&g_elf_privsep_policy, 0, sizeof(g_elf_privsep_policy));
+        g_fake_elf_fail_first = 100;
+        g_fake_elf_calls = 0;
+        ac_elf_render_pass_begin();
+        (void)ac_elf_find_symbol_routed(100, fd, "puts", &loc, &size_dummy);
+        (void)ac_elf_find_symbol_routed(100, fd, "malloc", &loc, &size_dummy);
+        (void)ac_elf_find_symbol_routed(200, fd, "puts", &loc, &size_dummy);
+        (void)ac_elf_find_symbol_routed(200, fd, "malloc", &loc, &size_dummy);
+        (void)ac_elf_find_symbol_routed(200, fd, "free", &loc, &size_dummy);
+        ac_elf_render_pass_end();
+        CHECK(g_fake_elf_calls == AC_ELF_PASS_MAX_FAILURES &&
+              g_elf_render_nresume == 1 && g_elf_render_resume[0] == 200,
+              "a process the cap cuts off part-way is where the next "
+              "pass starts");
+    }
+    g_elf_render_nresume = 0;
 
     /* Shutdown requested: no new worker exchange starts. */
     g_fake_elf_rc = 0;

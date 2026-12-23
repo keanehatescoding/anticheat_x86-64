@@ -6191,52 +6191,72 @@ static int (*g_elf_worker_find_fn)(int, const char *, struct ac_elf_loc *,
  * split parsing.  The first worker failure of a pass steps the policy
  * once.  If that
  * selects fallback, the rest of the pass parses in-process.  Otherwise
- * the failure is contained to its own protected process: that
- * process's remaining lookups in the pass are inconclusive without
- * retrying (each failure can cost the full exchange deadline), while
- * every other process still gets its own worker attempt, so one
- * target's failing library cannot leave the others unchecked.  At most
+ * the failure is contained to one render library of one protected
+ * process: remaining lookups for that library in the pass are
+ * inconclusive without retrying (each failure can cost the full
+ * exchange deadline), while the process's other libraries and every
+ * other process still get their own worker attempt.  At most
  * AC_ELF_PASS_MAX_FAILURES worker failures are taken per pass; past
  * that the worker is failing broadly, and the remaining lookups follow
  * the selected action without trying it, so a pass cannot hold the
  * monitor loop for one exchange deadline per protected process.  The
- * first process the cap skips is where the next pass starts, so a set
- * of recurring early failures cannot leave the processes after them
- * unchecked pass after pass: the passes walk the whole list.
+ * processes the cap skips are remembered in order, and the next pass
+ * starts at the first of them still protected, so a set of recurring
+ * early failures cannot leave the processes after them unchecked pass
+ * after pass.  A pass that skips nothing keeps that starting point, so
+ * the failing processes stay at the end of the order.  The cap is at
+ * least the number of render libraries, so the process a pass starts
+ * at always gets every library tried.
  * Shutdown (g_stop) is not a worker failure: once it is requested no
  * new worker exchange or fallback parse starts and the policy is left
  * as it was.
  * Not published to privsep.state in this slice (log only; the record
  * format changes once, with the #142 item). */
 #define AC_ELF_PASS_MAX_FAILURES 3
+_Static_assert(AC_ELF_PASS_MAX_FAILURES >= AC_RENDER_APIS_COUNT,
+               "one process's failing libraries must not exceed the cap");
 static struct ac_privsep_policy_state g_elf_privsep_policy;
 
 static struct {
     int active;             /* inside check_render_hooks_periodic() */
     int failed;             /* a worker failure already stepped policy */
     int failed_pid;         /* process whose lookup failed most recently */
+    const char *failed_symbol;  /* and the library's symbol it was for */
     int failures;           /* worker failures taken this pass */
-    int skipped_pid;        /* first process the failure cap skipped */
+    int skipped[AC_MAX_PROTS];  /* processes the failure cap skipped */
+    unsigned int nskipped;
     int action;             /* AC_PRIVSEP_POLICY_* chosen by that step */
     int exchanged;          /* at least one valid worker reply */
     int before_consec;
     int before_fallback;
 } g_elf_pass;
 
-/* Process the next periodic pass starts at (0 = list order). */
-static int g_elf_render_resume_pid;
+/* Processes the last capped pass skipped, in order. */
+static int g_elf_render_resume[AC_MAX_PROTS];
+static unsigned int g_elf_render_nresume;
 
-/* Index in `pl` the periodic render-hook pass starts at: the process a
- * capped previous pass skipped first, or 0 if it is gone or none was. */
+/* Index in `pl` the periodic render-hook pass starts at: the first
+ * process a capped pass skipped that is still protected, or 0. */
 static unsigned int ac_elf_render_pass_start(const struct ac_prot_list *pl)
 {
-    unsigned int i;
+    unsigned int i, r;
 
-    if (g_elf_render_resume_pid > 0)
+    for (r = 0; r < g_elf_render_nresume; r++)
         for (i = 0; i < pl->count; i++)
-            if (pl->items[i].pid == g_elf_render_resume_pid)
+            if (pl->items[i].pid == g_elf_render_resume[r])
                 return i;
     return 0;
+}
+
+/* The failure cap left a lookup for `pid` untried.  A process's lookups
+ * are consecutive, so comparing with the last entry removes repeats. */
+static void ac_elf_render_pass_skip(int pid)
+{
+    if (g_elf_pass.nskipped > 0 &&
+        g_elf_pass.skipped[g_elf_pass.nskipped - 1] == pid)
+        return;
+    if (g_elf_pass.nskipped < AC_MAX_PROTS)
+        g_elf_pass.skipped[g_elf_pass.nskipped++] = pid;
 }
 
 static void ac_elf_render_pass_begin(void)
@@ -6249,6 +6269,12 @@ static void ac_elf_render_pass_begin(void)
 
 static void ac_elf_render_pass_end(void)
 {
+    /* A pass ended by shutdown did not finish: it proves no recovery and
+     * keeps the previous resume point. */
+    if (g_stop) {
+        g_elf_pass.active = 0;
+        return;
+    }
     if (g_elf_pass.active && !g_elf_pass.failed && g_elf_pass.exchanged) {
         (void)ac_privsep_policy_step(&g_elf_privsep_policy,
                                      ac_privsep_required(), 0);
@@ -6256,9 +6282,11 @@ static void ac_elf_render_pass_end(void)
             logmsg(LOG_INFO, "privsep: ELF worker recovered; split "
                    "render-hook parsing restored");
     }
-    /* A pass ended by shutdown keeps the previous resume point. */
-    if (g_elf_pass.active && !g_stop)
-        g_elf_render_resume_pid = g_elf_pass.skipped_pid;
+    if (g_elf_pass.active && g_elf_pass.nskipped > 0) {
+        memcpy(g_elf_render_resume, g_elf_pass.skipped,
+               sizeof(g_elf_render_resume));
+        g_elf_render_nresume = g_elf_pass.nskipped;
+    }
     g_elf_pass.active = 0;
 }
 
@@ -6304,11 +6332,11 @@ static int ac_elf_find_symbol_routed(int pid, int fd, const char *symbol,
         if (g_elf_pass.active && g_elf_pass.failed) {
             if (g_elf_pass.action == AC_PRIVSEP_POLICY_FALLBACK)
                 return elf_find_symbol_offset(fd, symbol, loc, size_out);
-            if (pid == g_elf_pass.failed_pid)
+            if (pid == g_elf_pass.failed_pid &&
+                strcmp(symbol, g_elf_pass.failed_symbol) == 0)
                 return -1;
             if (g_elf_pass.failures >= AC_ELF_PASS_MAX_FAILURES) {
-                if (g_elf_pass.skipped_pid == 0)
-                    g_elf_pass.skipped_pid = pid;
+                ac_elf_render_pass_skip(pid);
                 return -1;
             }
         }
@@ -6322,6 +6350,7 @@ static int ac_elf_find_symbol_routed(int pid, int fd, const char *symbol,
         if (!g_elf_pass.active || g_stop)
             return -1;
         g_elf_pass.failed_pid = pid;
+        g_elf_pass.failed_symbol = symbol;
         g_elf_pass.failures++;
         action = g_elf_pass.failed ? g_elf_pass.action
                                    : ac_elf_render_pass_failed(errno);
