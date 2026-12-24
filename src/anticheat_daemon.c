@@ -1969,8 +1969,11 @@ static int render_lib_name_matches(const char *base, const char *soname,
  * into memory -- same "don't build a big buffer you don't need"
  * discipline as the rest of this file. results[] must have
  * AC_RENDER_APIS_COUNT entries, index-aligned with AC_RENDER_APIS[].
- * Returns 0 on success, -1 on ioctl failure. */
-static int find_render_lib_maps(int pid, struct ac_lib_result *results,
+ * A nonzero expect_start names the process instance the caller means:
+ * a snapshot of a task with another start time (the pid was reused) is
+ * refused.  Returns 0 on success, -1 on ioctl failure or refusal. */
+static int find_render_lib_maps(int pid, unsigned long long expect_start,
+                                struct ac_lib_result *results,
                                 unsigned long long *starttime)
 {
     struct ac_scan_begin b;
@@ -1989,7 +1992,7 @@ static int find_render_lib_maps(int pid, struct ac_lib_result *results,
     b.emit_events = 0;
     if (ioctl(dev_fd, AC_IOCTL_SCAN_BEGIN, &b) < 0)
         return -1;
-    if (b.starttime == 0) {
+    if (b.starttime == 0 || (expect_start && b.starttime != expect_start)) {
         (void)ioctl(dev_fd, AC_IOCTL_SCAN_END, NULL);
         errno = EAGAIN;
         return -1;
@@ -2050,8 +2053,11 @@ static int find_render_lib_maps(int pid, struct ac_lib_result *results,
  * rendering API), -1 (inconclusive), 0 (clean), or 1 (hooked); libpaths[]
  * (same length, each AC_VMA_PATH bytes) is filled on any non-(-2)
  * status. A library not found in a truncated VMA snapshot is -1, not
- * -2: its mapping may just be past the cut-off. */
-static void render_hook_statuses_for(int pid, int *statuses,
+ * -2: its mapping may just be past the cut-off. expect_start is the start
+ * time of the instance to check, or 0 to check whatever holds the pid
+ * now; if another process has taken the pid, every status is -1. */
+static void render_hook_statuses_for(int pid, unsigned long long expect_start,
+                                      int *statuses,
                                       char libpaths[][AC_VMA_PATH])
 {
     struct ac_lib_result *results;
@@ -2067,7 +2073,7 @@ static void render_hook_statuses_for(int pid, int *statuses,
     results = calloc(AC_RENDER_APIS_COUNT, sizeof(*results));
     if (!results)
         return;
-    if (find_render_lib_maps(pid, results, &starttime) == 0) {
+    if (find_render_lib_maps(pid, expect_start, results, &starttime) == 0) {
         for (k = 0; k < AC_RENDER_APIS_COUNT; k++) {
             if (results[k].n == 0)
                 statuses[k] = results[k].incomplete ? -1 : -2;
@@ -2121,7 +2127,7 @@ static int check_render_hooks(int pid)
     int hooked = 0;
     unsigned int i;
 
-    render_hook_statuses_for(pid, statuses, libpaths);
+    render_hook_statuses_for(pid, 0, statuses, libpaths);
     for (i = 0; i < AC_RENDER_APIS_COUNT; i++) {
         if (print_render_hook_result(pid, AC_RENDER_APIS[i].label,
                                       AC_RENDER_APIS[i].symbol,
@@ -2142,12 +2148,20 @@ static int check_render_hooks(int pid)
 static void check_render_hooks_periodic(void)
 {
     struct ac_prot_list pl;
+    unsigned long long starts[AC_MAX_PROTS];
     unsigned int i, j, k, start;
 
     memset(&pl, 0, sizeof(pl));
     if (ioctl(dev_fd, AC_IOCTL_LIST_PROTECTED, &pl) < 0)
         return;
     pl.count = clamp_prot_count(pl.count);
+    /* Note which process each listed pid is now, before any worker
+     * exchange: the waits for earlier entries leave time for a later one
+     * to exit and its pid to be reused, and a finding in the successor
+     * must not be reported under the listed process's name. */
+    for (i = 0; i < pl.count; i++)
+        if (ac_proc_start_time(pl.items[i].pid, &starts[i]) != 0)
+            starts[i] = 0;
     /* One render-hook pass for the ELF worker's failure policy (#161).
      * It starts where a capped previous pass stopped trying the
      * worker, so every process is reached over successive passes. */
@@ -2160,7 +2174,10 @@ static void check_render_hooks_periodic(void)
         char libpaths[AC_RENDER_APIS_COUNT][AC_VMA_PATH];
 
         i = (start + k) % pl.count;
-        render_hook_statuses_for(pl.items[i].pid, statuses, libpaths);
+        if (starts[i] == 0)
+            continue;   /* already gone, or its identity is unreadable */
+        render_hook_statuses_for(pl.items[i].pid, starts[i], statuses,
+                                 libpaths);
         for (j = 0; j < AC_RENDER_APIS_COUNT; j++) {
             if (statuses[j] == 1)
                 logmsg(LOG_CRIT, "pid %d (%s): render hook detected in %s "

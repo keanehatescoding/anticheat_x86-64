@@ -44,7 +44,19 @@
 #define _GNU_SOURCE
 #endif
 #define main ac_daemon_unused_main
+#include <sys/ioctl.h>
+/* The daemon's ioctls go through a hook, so a test can stand in for the
+ * kernel module; without one they reach the real ioctl. */
+static int (*g_test_ioctl)(unsigned long req, void *arg);
+static int test_ioctl(int fd, unsigned long req, void *arg)
+{
+    if (g_test_ioctl)
+        return g_test_ioctl(req, arg);
+    return ioctl(fd, req, arg);
+}
+#define ioctl(fd, req, arg) test_ioctl((fd), (req), (arg))
 #include "../src/anticheat_daemon.c"
+#undef ioctl
 #undef main
 
 #include <sys/mman.h>
@@ -4508,6 +4520,91 @@ static void test_elf_render_policy(void)
     close(fd);
 }
 
+/* Fake module and /proc for the periodic render pass: pids 501 and 502
+ * are protected; 502 can be replaced while 501 is being checked. */
+static unsigned long long g_fake_start_502;
+static int g_fake_reuse_502;
+static int g_fake_gets_501, g_fake_gets_502, g_fake_begins, g_fake_ends;
+
+static int fake_render_start_time(int pid, unsigned long long *out)
+{
+    if (pid != 501 && pid != 502)
+        return -1;
+    *out = pid == 501 ? 1000 : g_fake_start_502;
+    return *out ? 0 : -1;
+}
+
+static int fake_render_ioctl(unsigned long req, void *arg)
+{
+    if (req == AC_IOCTL_LIST_PROTECTED) {
+        struct ac_prot_list *pl = arg;
+
+        pl->count = 2;
+        pl->items[0].pid = 501;
+        pl->items[1].pid = 502;
+        return 0;
+    }
+    if (req == AC_IOCTL_SCAN_BEGIN) {
+        struct ac_scan_begin *b = arg;
+
+        g_fake_begins++;
+        if (b->pid == 501 && g_fake_reuse_502)
+            g_fake_start_502 = 3000;
+        b->starttime = b->pid == 501 ? 1000 : g_fake_start_502;
+        b->n_vmas = 1;
+        return 0;
+    }
+    if (req == AC_IOCTL_SCAN_GET) {
+        struct ac_scan_get *g = arg;
+
+        if (g->pid == 501)
+            g_fake_gets_501++;
+        else
+            g_fake_gets_502++;
+        return 0;
+    }
+    if (req == AC_IOCTL_SCAN_END) {
+        g_fake_ends++;
+        return 0;
+    }
+    errno = ENOTTY;
+    return -1;
+}
+
+static void fake_render_pass(unsigned long long start_502, int reuse)
+{
+    g_fake_start_502 = start_502;
+    g_fake_reuse_502 = reuse;
+    g_fake_gets_501 = g_fake_gets_502 = g_fake_begins = g_fake_ends = 0;
+    check_render_hooks_periodic();
+}
+
+/* The periodic render pass checks the processes that were listed, not
+ * whatever holds their pids by the time their turn comes. */
+static void test_render_pass_pid_reuse(void)
+{
+    ac_set_start_time_reader(fake_render_start_time);
+    g_test_ioctl = fake_render_ioctl;
+    g_elf_render_nresume = 0;
+
+    fake_render_pass(2000, 0);
+    CHECK(g_fake_gets_501 == 1 && g_fake_gets_502 == 1 &&
+          g_fake_begins == 2 && g_fake_ends == 2,
+          "render pass inspects both listed processes");
+    fake_render_pass(2000, 1);
+    CHECK(g_fake_gets_501 == 1 && g_fake_gets_502 == 0 &&
+          g_fake_begins == 2 && g_fake_ends == 2,
+          "render pass refuses a pid reused while an earlier process was "
+          "checked, and frees the snapshot");
+    fake_render_pass(0, 0);
+    CHECK(g_fake_gets_501 == 1 && g_fake_gets_502 == 0 &&
+          g_fake_begins == 1,
+          "render pass skips a listed process that is already gone");
+
+    g_test_ioctl = NULL;
+    ac_set_start_time_reader(NULL);
+}
+
 int main(int argc, char **argv)
 {
     char ts[32];
@@ -4533,6 +4630,7 @@ int main(int argc, char **argv)
     test_elf_worker_exchange();
     test_worker_recv_fd();
     test_elf_render_policy();
+    test_render_pass_pid_reuse();
     test_worker_reap_slots_per_kind();
     test_pid_state_reader();
     test_pid_starttime_binding();

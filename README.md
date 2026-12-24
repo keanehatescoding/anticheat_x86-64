@@ -324,7 +324,12 @@ only input, and a target that maps a crafted library already defeats
 this check without any exploit (the hook can live in the file itself),
 so the worker adds no new evasion; it removes root code execution from a
 parser bug. The check detects in-memory patching of an honestly mapped
-library. The one-shot `scan --check-hooks`
+library. Availability limit: the worker runs as the shared `nobody` uid, so
+any other process running as uid 65534 can kill or stop it and make a
+lookup fail without controlling the library. It cannot forge a reply. The
+lookup is then inconclusive, and in `AC_PRIVSEP=auto` mode repeated
+failures lead to the in-process fallback below. Do not run other services
+as `nobody` on a host that relies on this check. The one-shot `scan --check-hooks`
 treats a worker failure as inconclusive. The periodic check counts
 worker-failed passes separately from the Vulkan check: in
 `AC_PRIVSEP=auto` mode three consecutive failed passes switch it to

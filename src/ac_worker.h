@@ -36,7 +36,9 @@
  * must not be read as coming from the uid.  It comes from zero
  * capabilities, no_new_privs, the seccomp filter, empty env/fds, the
  * 1s self-kill, and (post-exec, in each worker's entry point) the
- * non-dumpable flag that blocks ptrace by same-uid processes. */
+ * non-dumpable flag that blocks ptrace by same-uid processes.  None of
+ * that stops another nobody process from signalling a worker: it can make
+ * an exchange fail, never change its reply. */
 #define AC_WORKER_UID 65534
 #define AC_WORKER_GID 65534
 #define AC_WORKER_TIMEOUT_SEC 1

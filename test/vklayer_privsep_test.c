@@ -2136,6 +2136,7 @@ static void test_elf_worker_sandbox(void)
     /* The Vulkan worker keeps an unlimited address space. */
     sock = -1;
     pid = spawn_blocked_worker(&sock);
+    CHECK(pid > 0, "spawn the Vulkan worker for the address-space check");
     if (pid > 0) {
         ready = 0;
         for (tries = 0; tries < 1000 && !ready; tries++) {
