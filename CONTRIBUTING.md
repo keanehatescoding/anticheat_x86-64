@@ -39,8 +39,17 @@ Most changes don't need root or a VM:
   `LD_PRELOAD` mock of the kernel interface (`test/mock_anticheat.c`), no
   module load, no root. This is exactly what CI's `userspace` job runs via
   `make ci`.
-- **Server** — `./server/test_server.sh` and
-  `python3 server/test_ratelimiter_unit.py`, both plain userspace.
+- **Server** — `./server/test_server.sh` (end to end) and the unit tests,
+  including the retention and pagination/quota ones. All are plain userspace:
+  `for t in server/test_*_unit.py; do python3 "$t" || break; done`.
+  `server/stress_test.sh` is the sustained-load test.
+- **Parsers** (Vulkan manifest, environ, ELF) — build the libFuzzer
+  harnesses with `make fuzz-manifest fuzz-environ fuzz-elf fuzz-elf-seed`
+  (needs clang). `test/fuzz/README.md` covers running them and what to do
+  with a crash, which may need to be reported privately.
+- **Sandboxed worker** — `make vklayer-privsep-test` checks the privilege
+  drop and seccomp filter with real privileges. It runs under `sudo`, so use
+  a VM; it does not need the module.
 - **A specific kernel-side behavior** — there's a purpose-built live test
   helper for most of the trickier ones: `priv-drop-test`, `render-hook-test`,
   `mount-ns-test`, `anon-exec-test`, `thread-exit-migration-test`,
@@ -61,10 +70,9 @@ Most changes don't need root or a VM:
 
 Run what CI runs: `make ci` (userspace build with `-Wall -Wextra -Werror`,
 plus the full mock suite). If you touched the kernel module, also build it
-against your own headers and, if you can, boot-test it in a VM — the
-per-push CI job only compiles and sparse-checks the module (against pinned
-6.12 headers), it doesn't load it. Real load-time testing happens in the
-nightly KASAN/lockdep job, not on every PR.
+against your own headers and, if you can, boot-test it in a VM. CI's `module`
+job only compiles and sparse-checks it (against pinned 6.12 headers); loading
+it happens in the KASAN/lockdep jobs described below.
 
 ## Code conventions
 
@@ -87,15 +95,19 @@ That determines whether `AC_IOCTL_VERSION` needs to bump — see
 
 ## What happens after you open a PR
 
-- `ci.yml` runs automatically: a userspace build + mock/server test suite,
-  and a kernel-module compile + sparse + DKMS-signing smoke test against
-  pinned linux-6.12 headers.
+- `ci.yml` runs automatically. It includes the userspace build + mock/server
+  test suite, the sandboxed-worker test on two Ubuntu releases, a short run
+  of each fuzz harness, and a kernel-module compile + sparse + DKMS-signing
+  smoke test against pinned linux-6.12 headers. Changes under `src/`, and to a
+  few module build and test files, also get a short ioctl fuzz against the
+  loaded module on a KASAN/lockdep kernel.
 - An automated Claude Code Review comment will show up — treat it as a
   first-pass reviewer, not a merge gate.
-- Heavier jobs (the real KASAN/lockdep boot fuzz, the stress test) run
-  nightly rather than per-PR, so a green CI run doesn't cover everything —
-  for a security-relevant change, expect to wait for or manually trigger
-  one of those before it's merged.
+- Longer runs are scheduled nightly and can be started by hand: the full
+  KASAN/lockdep boot fuzz (`kasan-boot.yml`), the server stress test
+  (`stress.yml`) and 10 minutes per fuzz harness (`fuzz.yml`). A green PR run
+  doesn't cover everything, so for a security-relevant change expect to wait
+  for or trigger the relevant one before it's merged.
 
 ## License
 
