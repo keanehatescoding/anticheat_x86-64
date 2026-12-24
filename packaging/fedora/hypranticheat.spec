@@ -73,7 +73,7 @@ load.
 %make_build CFLAGS="%{optflags}" daemon
 
 %install
-install -Dm755 anticheat %{buildroot}%{_bindir}/anticheat
+install -Dm711 anticheat %{buildroot}%{_bindir}/anticheat
 install -dm755 %{buildroot}%{_localstatedir}/lib/anticheat/baselines
 
 _dkmsdir=%{buildroot}%{_usrsrc}/anticheat-%{version}
@@ -94,7 +94,8 @@ install -dm700 %{buildroot}%{_localstatedir}/lib/anticheat/mok
 %files
 %license LICENSE-MIT LICENSE-GPL
 %doc README.md THREAT_MODEL.md TROUBLESHOOTING.md
-%{_bindir}/anticheat
+# Execute-only for other users: see the install target in the Makefile.
+%attr(0711,root,root) %{_bindir}/anticheat
 %dir %attr(0755,root,root) %{_localstatedir}/lib/anticheat
 %dir %{_localstatedir}/lib/anticheat/baselines
 
