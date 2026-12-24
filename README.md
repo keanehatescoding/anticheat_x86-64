@@ -440,6 +440,39 @@ itself could have relabeled at runtime: it's populated once by the kernel
 at `exec()` and never updated by the process's own later `setenv()`
 calls, so this reflects what the process actually launched with.
 
+**The read and the parse run in a sandboxed worker (#34, #163).** In split
+mode (the same `AC_PRIVSEP` setting and startup probe as the Vulkan manifest
+worker below) the daemon opens `/proc/<pid>/environ` with its identity check
+and passes a worker only that read-only descriptor and the variable names to
+look for. The worker has the ELF worker's sandbox and 256 MiB address-space
+limit, reads the file, and returns one fixed-size reply that the daemon
+validates before using it. The lookup of implicit layers'
+`disable_environment` variables (next section) uses the same worker and gets
+back only whether each name is set. Each worker sees one process's
+environment, so a compromised worker can only lie about the process that
+supplied its input; that process can also overwrite its own environment block
+without any exploit.
+
+A worker failure is always inconclusive, never "not set": the one-shot checks
+say so, the periodic checks try the process again on the next pass, and an
+implicit layer whose disable state could not be read stays listed. The three
+periodic checks that read environments share one count of consecutive failed
+passes, separate from the Vulkan manifest and ELF counts, with the ELF
+worker's rules: at most three failures per pass, the next pass of the same
+check starts at the first process that limit skipped, and in
+`AC_PRIVSEP=auto` mode three consecutive failed passes switch to in-process
+parsing with a loud warning until a pass succeeds. This count is logged only;
+it is not in the record `anticheat status` reads.
+
+An environment can hold passwords and tokens that only its owner may read, so
+the daemon does not give one to a worker that another `nobody` process could
+trace while it starts (the tracing limit in the render-hook section). Before
+every use it checks that `kernel.yama.ptrace_scope` is 1 or higher, or that
+uid 65534 cannot read the daemon binary (installed as `0711`) and
+`fs.suid_dumpable` is not 1. If neither holds, `AC_PRIVSEP=auto` parses in the
+daemon and logs a warning naming the fix, and `AC_PRIVSEP=required` makes
+these checks inconclusive.
+
 **Deliberately heuristics, not verdicts.** `MangoHud`, `gamemode`,
 `gamescope`, and plenty of other completely legitimate tools use both
 `LD_PRELOAD` and Vulkan layers routinely — MangoHud's overlay *is* a

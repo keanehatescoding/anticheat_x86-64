@@ -17,8 +17,9 @@
  * small table of abandoned workers swept before every fork), and
  * deadline-bounded SEQPACKET send/receive.  Each parser supplies its
  * own hidden subcommand, wire format, reply validation and syscall
- * allowlist; the Vulkan manifest worker in anticheat_daemon.c
- * (ac_vklayer_*) is the first user.
+ * allowlist.  The users, all in anticheat_daemon.c, are the Vulkan
+ * manifest worker (ac_vklayer_*), the ELF symbol worker (ac_elf_*) and
+ * the environ worker (ac_env_*).
  *
  * Every hardening step in the forked child _exit()s on failure; none is
  * ignored.
@@ -45,7 +46,9 @@
  * attach then, stay attached, and change the reply.  Installing the
  * binary without read permission for others (0711) closes that moment:
  * the kernel then keeps the worker non-dumpable through execve (#163),
- * unless the host sets fs.suid_dumpable to 1. */
+ * unless the host sets fs.suid_dumpable to 1.  The environ worker's input
+ * is private to its owner, so the daemon does not use that worker on a
+ * host where the moment is open (ac_env_worker_untraceable()). */
 #define AC_WORKER_UID 65534
 #define AC_WORKER_GID 65534
 #define AC_WORKER_TIMEOUT_SEC 1
@@ -56,7 +59,7 @@
  * (#162).  The table holds one quota per kind; a new kind raises
  * AC_WORKER_KINDS. */
 #define AC_WORKER_MAX_STALE 16
-#define AC_WORKER_KINDS 2       /* Vulkan manifest, ELF symbol */
+#define AC_WORKER_KINDS 3       /* Vulkan manifest, ELF symbol, environ */
 #define AC_WORKER_STALE_SLOTS (AC_WORKER_MAX_STALE * AC_WORKER_KINDS)
 /* Upper bound on one worker's seccomp allowlist (sizes the stack-resident
  * BPF program). */

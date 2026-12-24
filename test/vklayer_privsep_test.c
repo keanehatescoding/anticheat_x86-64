@@ -31,7 +31,10 @@
  *     unlimited), its own seccomp allowlist kills forbidden calls, one
  *     made from inside its parser included, and
  *     real round trips equal the in-process parse (found, missing,
- *     truncated, non-ELF) while a non-regular descriptor is refused.
+ *     truncated, non-ELF) while a non-regular descriptor is refused;
+ *   - #163 environ worker: the same sandbox properties, results equal to
+ *     the in-process parse for every matching rule, over-long and empty
+ *     environs included, and the largest request within its time limit.
  *
  * Build/run: make test/vklayer_privsep_test && sudo ./test/vklayer_privsep_test
  * (or pkexec ./test/vklayer_privsep_test where pkexec is available).
@@ -43,8 +46,8 @@
 #include <sys/syscall.h>
 #include <unistd.h>
 
-/* ELF worker canary: a file that starts with this makes the worker try a
- * forbidden syscall as soon as its parser has read the first bytes.  The
+/* Worker canary: a file that starts with this makes the ELF or environ
+ * worker try a forbidden syscall as soon as its parser has read the first bytes.  The
  * daemon source below reads through this wrapper; it changes nothing for
  * any other file, and no other test's file starts this way. */
 #define ELF_CANARY_MAGIC "AC-ELF-WORKER-FORBIDDEN-CANARY"
@@ -2160,6 +2163,370 @@ static void test_elf_worker_sandbox(void)
     }
 }
 
+/* --- environ worker (#163) ------------------------------------------- */
+
+static int env_memfd(const void *content, size_t len)
+{
+    int fd = memfd_create("ac_env_test", MFD_CLOEXEC);
+    const char *p = content;
+
+    while (fd >= 0 && len > 0) {
+        ssize_t n = write(fd, p, len);
+
+        if (n <= 0) {
+            close(fd);
+            return -1;
+        }
+        p += n;
+        len -= (size_t)n;
+    }
+    return fd;
+}
+
+/* The real worker's result for `fd` equals the in-process one: return
+ * value, errno, and every field the mode carries. */
+static int env_parity(int fd, const struct ac_environ_query *want_names,
+                      unsigned int n, enum ac_env_mode mode, int *rc_out)
+{
+    struct ac_environ_query *a = calloc(n, sizeof(*a));
+    struct ac_environ_query *b = calloc(n, sizeof(*b));
+    int ra, rb, ea, eb, same = 0;
+    unsigned int i;
+
+    if (!a || !b)
+        goto out;
+    memcpy(a, want_names, n * sizeof(*a));
+    memcpy(b, want_names, n * sizeof(*b));
+    errno = 0;
+    ra = ac_read_environ_fd(fd, a, n);
+    ea = ra ? errno : 0;
+    errno = 0;
+    rb = ac_env_worker_read(fd, b, n, mode);
+    eb = rb ? errno : 0;
+    if (rc_out)
+        *rc_out = rb;
+    same = ra == rb && ea == eb;
+    for (i = 0; i < n && same; i++) {
+        same = a[i].found == b[i].found;
+        if (mode == AC_ENV_VALUES)
+            same = same && a[i].truncated == b[i].truncated &&
+                   a[i].occurrences == b[i].occurrences &&
+                   strcmp(a[i].value, b[i].value) == 0;
+    }
+    if (!same)
+        fprintf(stderr, "  in-process %d/%d, worker %d/%d\n", ra, ea, rb, eb);
+out:
+    free(a);
+    free(b);
+    return same;
+}
+
+static void test_env_worker_round_trips(void)
+{
+    static const char repeated[] =
+        "LD_PRELOAD=/a.so\0\0\0NOEQUALS\0=x\0LD_AUDIT=/one.so\0"
+        "LD_PRELOAD=/b.so\0LD_AUDIT=/two.so\0XLD_AUDIT=no\0EMPTY=\0";
+    static char big[AC_ENVIRON_BUF + 4096];
+    struct ac_environ_query q[4];
+    int fd, rc = -9, p[2];
+    size_t len;
+
+    memset(q, 0, sizeof(q));
+    q[0].name = "LD_PRELOAD";
+    q[0].last_wins = 1;
+    q[1].name = "LD_AUDIT";
+    q[1].collect_all = 1;
+    q[2].name = "LD_PRELOAD";
+    q[3].name = "EMPTY";
+
+    fd = env_memfd(repeated, sizeof(repeated) - 1);
+    CHECK(fd >= 0 && env_parity(fd, q, 4, AC_ENV_VALUES, &rc) && rc == 0,
+          "repeated names, each matching rule, empty entries: environ "
+          "worker equals in-process");
+    CHECK(fd >= 0 && env_parity(fd, q, 4, AC_ENV_PRESENCE, &rc) && rc == 0,
+          "presence mode equals in-process");
+    {
+        struct ac_environ_query v[4];
+
+        memcpy(v, q, sizeof(v));
+        CHECK(ac_env_worker_read(fd, v, 4, AC_ENV_VALUES) == 0 &&
+              strcmp(v[0].value, "/b.so") == 0 && v[1].occurrences == 2 &&
+              strstr(v[1].value, "/one.so") && strstr(v[1].value, "/two.so") &&
+              strcmp(v[2].value, "/a.so") == 0 && v[3].found,
+              "environ worker reports the values themselves");
+    }
+    if (fd >= 0)
+        close(fd);
+
+    len = (size_t)snprintf(big, sizeof(big), "LD_PRELOAD=");
+    memset(big + len, 'v', AC_ENVIRON_VAL_LEN + 100);
+    fd = env_memfd(big, len + AC_ENVIRON_VAL_LEN + 101);
+    CHECK(fd >= 0 && env_parity(fd, q, 4, AC_ENV_VALUES, &rc) && rc == 0,
+          "value over the length limit: cut identically");
+    if (fd >= 0)
+        close(fd);
+
+    memset(big, 'z', sizeof(big));
+    memcpy(big, "LD_PRELOAD=/early.so", sizeof("LD_PRELOAD=/early.so"));
+    memcpy(big + sizeof(big) - 32, "\0LD_AUDIT=/late.so",
+           sizeof("\0LD_AUDIT=/late.so"));
+    fd = env_memfd(big, sizeof(big));
+    CHECK(fd >= 0 && env_parity(fd, q, 4, AC_ENV_VALUES, &rc) && rc == -1,
+          "environ over 256 KiB: EMSGSIZE with the early match, as "
+          "in-process");
+    CHECK(fd >= 0 && env_parity(fd, q, 4, AC_ENV_PRESENCE, &rc) && rc == -1,
+          "environ over 256 KiB in presence mode, as in-process");
+    if (fd >= 0)
+        close(fd);
+
+    fd = env_memfd("", 0);
+    CHECK(fd >= 0 && env_parity(fd, q, 4, AC_ENV_VALUES, &rc) && rc == -1,
+          "empty environ: ENODATA, as in-process");
+    if (fd >= 0)
+        close(fd);
+
+    fd = open("/proc/self/exe", O_PATH | O_CLOEXEC);
+    CHECK(fd >= 0 && env_parity(fd, q, 4, AC_ENV_VALUES, &rc) && rc == -1,
+          "read error: same errno as in-process");
+    if (fd >= 0)
+        close(fd);
+
+    if (pipe2(p, O_CLOEXEC) == 0) {
+        CHECK(ac_env_worker_read(p[0], q, 4, AC_ENV_VALUES) == -2,
+              "environ worker refuses a non-regular descriptor");
+        close(p[0]);
+        close(p[1]);
+    }
+}
+
+/* Every name slot used, names that all share the entries' first byte, and
+ * 256 KiB of short entries: the shortest possible, then entries as long as
+ * the names.  The worker has one second; the time is printed. */
+static void test_env_worker_largest_request(void)
+{
+    static char names[AC_ENV_MAX_PRESENCE][8];
+    static struct ac_environ_query q[AC_ENV_MAX_PRESENCE];
+    static char env[AC_ENVIRON_BUF - 2];
+    static const char last[] = "\0A?_=1";    /* with its final NUL */
+    static const char *const shape[2] = { "A", "A~~=" };
+    static const char digits[] =
+        "0123456789abcdefghijklmnopqrstuvwxyzBCDEFGHIJKLMNOPQRSTUVWXYZ";
+    char msg[160];
+    int s;
+
+    for (s = 0; s < (int)AC_ENV_MAX_PRESENCE; s++) {
+        snprintf(names[s], sizeof(names[s]), "A%c%c", digits[s / 60],
+                 digits[s % 60]);
+        q[s].name = names[s];
+    }
+    q[AC_ENV_MAX_PRESENCE - 1].name = "A?_";
+    for (s = 0; s < 2; s++) {
+        size_t elen = strlen(shape[s]) + 1, i;
+        struct timespec t0, t1;
+        int fd, rc = -9, same;
+        long ms;
+
+        memset(env, 0, sizeof(env));
+        for (i = 0; i + elen <= sizeof(env); i += elen)
+            memcpy(env + i, shape[s], elen);
+        memcpy(env + sizeof(env) - sizeof(last), last, sizeof(last));
+        fd = env_memfd(env, sizeof(env));
+        if (fd < 0) {
+            CHECK(0, "create the largest environ");
+            return;
+        }
+        same = env_parity(fd, q, AC_ENV_MAX_PRESENCE, AC_ENV_PRESENCE, &rc);
+        clock_gettime(CLOCK_MONOTONIC, &t0);
+        rc = ac_env_worker_read(fd, q, AC_ENV_MAX_PRESENCE, AC_ENV_PRESENCE);
+        clock_gettime(CLOCK_MONOTONIC, &t1);
+        ms = (t1.tv_sec - t0.tv_sec) * 1000 +
+             (t1.tv_nsec - t0.tv_nsec) / 1000000;
+        fprintf(stderr, "  512 names, 256 KiB of \"%s\" entries: %ld ms\n",
+                shape[s], ms);
+        snprintf(msg, sizeof(msg), "512 names in several packets, \"%s\" "
+                 "entries: equal to in-process, last one found", shape[s]);
+        CHECK(same && rc == 0 && q[AC_ENV_MAX_PRESENCE - 1].found &&
+              !q[0].found, msg);
+        close(fd);
+    }
+}
+
+/* Real worker calls the routed checks make. */
+static int g_env_real_calls;
+
+static int counting_env_worker(int fd, struct ac_environ_query *vars,
+                               unsigned int nvars, enum ac_env_mode mode)
+{
+    g_env_real_calls++;
+    return ac_env_worker_read(fd, vars, nvars, mode);
+}
+
+static int env_host_ok(void)
+{
+    return 1;
+}
+
+static int env_host_traceable(void)
+{
+    return 0;
+}
+
+/* The checks themselves on a live process, through a real worker. */
+static void test_env_worker_live_process(void)
+{
+    char *const argv_c[] = { (char *)"sleep", (char *)"10", NULL };
+    char *const envp_c[] = { (char *)"LD_AUDIT=", (char *)"AC_X=1",
+                             (char *)"VK_LAYER_PATH=/tmp", NULL };
+    struct ac_environ_query q[1];
+    char path[64];
+    int tries, fd, wstatus = 0;
+    pid_t pid = fork();
+
+    if (pid == 0) {
+        execve("/bin/sleep", argv_c, envp_c);
+        _exit(127);
+    }
+    CHECK(pid > 0, "fork the environ worker's target");
+    if (pid <= 0)
+        return;
+    for (tries = 0; tries < 200; tries++) {
+        struct timespec req = { 0, 5000000L };
+
+        if (pid_environ_contains(pid, "VK_LAYER_PATH", 13))
+            break;
+        nanosleep(&req, NULL);
+    }
+    g_env_worker_read_fn = counting_env_worker;
+    g_env_untraceable_fn = env_host_ok;
+    g_env_real_calls = 0;
+    CHECK(check_vk_layer_env(pid) == 1 && g_env_real_calls == 1,
+          "--check-vklayers finds the variable through the worker");
+    CHECK(check_ld_preload(pid) >= 0 && g_env_real_calls == 2,
+          "--check-preload completes through the worker");
+    g_env_untraceable_fn = env_host_traceable;
+    CHECK(check_vk_layer_env(pid) == 1 && g_env_real_calls == 2,
+          "host that lets workers be traced: parsed in-process, still found");
+    setenv(AC_PRIVSEP_ENV, "required", 1);
+    CHECK(check_vk_layer_env(pid) == -1 && g_env_real_calls == 2,
+          "the same host with AC_PRIVSEP=required: inconclusive");
+    unsetenv(AC_PRIVSEP_ENV);
+    g_env_untraceable_fn = ac_env_worker_untraceable;
+    g_env_worker_read_fn = ac_env_worker_read;
+
+    /* A target that exits after its environ was opened reads empty. */
+    snprintf(path, sizeof(path), "/proc/%d/environ", (int)pid);
+    fd = open(path, O_RDONLY | O_CLOEXEC);
+    kill(pid, SIGKILL);
+    CHECK(reap_bounded(pid, 3000, &wstatus, NULL) == 0, "target reaped");
+    memset(q, 0, sizeof(q));
+    q[0].name = "VK_LAYER_PATH";
+    errno = 0;
+    CHECK(fd >= 0 && ac_env_worker_read(fd, q, 1, AC_ENV_VALUES) == -1 &&
+          errno == ENODATA && !q[0].found,
+          "target gone after the open: ENODATA, not a worker failure");
+    if (fd >= 0)
+        close(fd);
+}
+
+static void test_env_worker_sandbox(void)
+{
+    char status[8192], content[4096] = ELF_CANARY_MAGIC;
+    unsigned long long v = 1, soft = 0, hard = 0;
+    struct ac_environ_query q[1];
+    struct ac_env_wire_req in;
+    struct timespec now;
+    int sock = -1, ready = 0, tries, wstatus = 0, fd;
+    pid_t pid = -1;
+
+    CHECK(ac_worker_spawn_limited(AC_ENV_WORKER_CMD, AC_ENV_WORKER_AS_LIMIT,
+                                  &sock, &pid) == 0,
+          "spawn the environ worker");
+    if (pid <= 0)
+        return;
+    for (tries = 0; tries < 1000 && !ready; tries++) {
+        struct timespec req = { 0, 5000000L };
+
+        if (proc_fd_only(pid, 3) &&
+            read_proc_status(pid, status, sizeof(status)) == 0 &&
+            status_all_ids(status, "Uid", AC_WORKER_UID))
+            ready = 1;
+        else
+            nanosleep(&req, NULL);
+    }
+    CHECK(ready && status_all_ids(status, "Gid", AC_WORKER_GID),
+          "environ worker waits as uid/gid 65534 with only fd 3 open");
+    if (ready) {
+        CHECK(status_value(status, "CapEff", 16, &v) == 0 && v == 0 &&
+              status_value(status, "CapPrm", 16, &v) == 0 && v == 0 &&
+              status_value(status, "CapBnd", 16, &v) == 0 && v == 0,
+              "environ worker has no capabilities");
+        CHECK(status_value(status, "NoNewPrivs", 10, &v) == 0 && v == 1,
+              "environ worker NoNewPrivs: 1");
+        CHECK(read_limit_bytes(pid, "Max address space", &soft, &hard) == 0 &&
+              hard <= AC_ENV_WORKER_AS_LIMIT,
+              "environ worker address space is capped");
+    }
+    close(sock);
+    CHECK(reap_bounded(pid, 3000, &wstatus, NULL) == 0 &&
+          WIFEXITED(wstatus) && WEXITSTATUS(wstatus) != 0,
+          "environ worker with no request exits non-zero");
+
+    /* The filter is in place before the names arrive and before the
+     * environ is read. */
+    fd = env_memfd(content, sizeof(content));
+    sock = -1;
+    pid = -1;
+    memset(&in, 0, sizeof(in));
+    in.version = AC_ENV_WORKER_VERSION;
+    in.kind = AC_ENV_WORKER_KIND;
+    in.mode = AC_ENV_VALUES;
+    in.nnames = 1;
+    CHECK(fd >= 0 &&
+          ac_worker_spawn_limited(AC_ENV_WORKER_CMD, AC_ENV_WORKER_AS_LIMIT,
+                                  &sock, &pid) == 0 &&
+          clock_gettime(CLOCK_MONOTONIC, &now) == 0 &&
+          ac_worker_send_fd(sock, &in, sizeof(in), fd, &now, 1000) == 0,
+          "send a request header without its names");
+    if (pid > 0) {
+        for (tries = 0, v = 0; tries < 100 && v != 2; tries++) {
+            struct timespec req = { 0, 5000000L };
+
+            if (read_proc_status(pid, status, sizeof(status)) != 0 ||
+                status_value(status, "Seccomp", 10, &v) != 0)
+                v = 0;
+            if (v != 2)
+                nanosleep(&req, NULL);
+        }
+        CHECK(v == 2, "environ worker is filtered before it reads the names");
+        close(sock);
+        CHECK(reap_bounded(pid, 3000, &wstatus, NULL) == 0 &&
+              WIFEXITED(wstatus) && WEXITSTATUS(wstatus) != 0,
+              "environ worker without its names exits non-zero");
+    }
+#ifdef __x86_64__
+    sock = -1;
+    pid = -1;
+    memset(q, 0, sizeof(q));
+    q[0].name = "LD_PRELOAD";
+    CHECK(ac_worker_spawn_limited(AC_ENV_WORKER_CMD, AC_ENV_WORKER_AS_LIMIT,
+                                  &sock, &pid) == 0,
+          "spawn the environ worker for the parser canary");
+    if (pid > 0) {
+        int rc = ac_env_worker_exchange(sock, fd, q, 1, AC_ENV_VALUES);
+
+        close(sock);
+        CHECK(reap_bounded(pid, 3000, &wstatus, NULL) == 0 &&
+              WIFSIGNALED(wstatus) && WTERMSIG(wstatus) == SIGSYS && rc == -2,
+              "a forbidden syscall while reading the environ kills the "
+              "worker with SIGSYS");
+    }
+#else
+    (void)q;
+#endif
+    if (fd >= 0)
+        close(fd);
+}
+
 /* --- dumpability right after execve, before the worker's own prctl ---
  *
  * execve makes a process dumpable again unless it cannot read the file it
@@ -2299,6 +2666,19 @@ int main(int argc, char **argv)
         (void)syscall((int)nr, 0, 0, 0, 0, 0, 0);
         _exit(126);
     }
+    if (argc == 3 && strcmp(argv[1], "__ac_env_test_forbidden") == 0) {
+        char *end = NULL;
+        long nr;
+
+        errno = 0;
+        nr = strtol(argv[2], &end, 10);
+        if (errno || !end || *end != '\0')
+            _exit(125);
+        if (ac_env_seccomp_install() < 0)
+            _exit(125);
+        (void)syscall((int)nr, 0, 0, 0, 0, 0, 0);
+        _exit(126);
+    }
 
     if (geteuid() != 0) {
         fprintf(stderr, "FAIL: vklayer_privsep_test must run as real "
@@ -2326,6 +2706,14 @@ int main(int argc, char **argv)
                             (long)SYS_pread64 | __X32_SYSCALL_BIT,
                             "ELF worker: x32-bit pread64 kills with SIGSYS");
     test_elf_worker_parses_under_seccomp();
+    test_forbidden_exec_cmd("__ac_env_test_forbidden", SYS_openat,
+                            "environ worker: openat kills with SIGSYS");
+    test_forbidden_exec_cmd("__ac_env_test_forbidden", SYS_recvmsg,
+                            "environ worker: recvmsg after seccomp kills "
+                            "with SIGSYS");
+    test_forbidden_exec_cmd("__ac_env_test_forbidden",
+                            (long)SYS_read | __X32_SYSCALL_BIT,
+                            "environ worker: x32-bit read kills with SIGSYS");
 #endif
     test_worker_entry_refusal();
     test_hung_worker();
@@ -2339,6 +2727,10 @@ int main(int argc, char **argv)
     test_elf_worker_sandbox();
     test_elf_worker_round_trips();
     test_elf_worker_tight_inherited_limit();
+    test_env_worker_sandbox();
+    test_env_worker_round_trips();
+    test_env_worker_largest_request();
+    test_env_worker_live_process();
 
     if (failures) {
         fprintf(stderr, "%d check(s) failed\n", failures);
