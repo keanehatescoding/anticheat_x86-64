@@ -326,10 +326,17 @@ so the worker adds no new evasion; it removes root code execution from a
 parser bug. The check detects in-memory patching of an honestly mapped
 library. Availability limit: the worker runs as the shared `nobody` uid, so
 any other process running as uid 65534 can kill or stop it and make a
-lookup fail without controlling the library. It cannot forge a reply. The
+lookup fail without controlling the library. The
 lookup is then inconclusive, and in `AC_PRIVSEP=auto` mode repeated
-failures lead to the in-process fallback below. Do not run other services
-as `nobody` on a host that relies on this check. The one-shot `scan --check-hooks`
+failures lead to the in-process fallback below. Tracing limit: where the
+host lets same-uid processes trace each other
+(`kernel.yama.ptrace_scope=0`, or a kernel without Yama), such a process can
+also attach to the worker in the moment between its `execve` and its first
+instruction that makes it non-dumpable again, and then change the reply.
+The daemon cannot detect that: a valid-looking wrong offset can hide a hook
+or fake one, and it does not count as a worker failure. Keep
+`kernel.yama.ptrace_scope` at 1 or higher, and do not run other services
+as `nobody`, on a host that relies on this check. The one-shot `scan --check-hooks`
 treats a worker failure as inconclusive. The periodic check counts
 worker-failed passes separately from the Vulkan check: in
 `AC_PRIVSEP=auto` mode three consecutive failed passes switch it to
@@ -513,7 +520,9 @@ and unrecognized values fail safe toward isolation. Two plain facts about
 the worker identity: uid/gid 65534 is the shared conventional `nobody`
 identity, not a unique dedicated account — the isolation comes from zero
 capabilities, seccomp, and the post-exec non-dumpable flag (which blocks
-same-uid ptrace), not from uid uniqueness; and the installed daemon binary
+new same-uid ptrace attaches once the worker has set it; see the tracing
+limit in the render-hook section for the moment before that), not from uid
+uniqueness; and the installed daemon binary
 must be world-executable (mode `0755`, as `make install` and the packages
 install it), because the worker `fexecve`s it as uid 65534 after dropping
 privileges — a `0700` install makes the probe fail with `EACCES`; in

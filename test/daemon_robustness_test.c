@@ -55,7 +55,14 @@ static int test_ioctl(int fd, unsigned long req, void *arg)
     return ioctl(fd, req, arg);
 }
 #define ioctl(fd, req, arg) test_ioctl((fd), (req), (arg))
+#include <sys/syslog.h>
+/* Runs before each daemon log line, so a test can act at that point. */
+static void (*g_test_syslog_hook)(void);
+#define syslog(pri, ...) \
+    ((g_test_syslog_hook ? g_test_syslog_hook() : (void)0), \
+     (syslog)((pri), __VA_ARGS__))
 #include "../src/anticheat_daemon.c"
+#undef syslog
 #undef ioctl
 #undef main
 
@@ -4125,6 +4132,12 @@ static int elf_policy_pass(int fd, int parses, struct ac_elf_loc *loc)
     return rc;
 }
 
+/* SIGTERM arriving while the daemon writes a log line. */
+static void stop_while_logging(void)
+{
+    g_stop = 1;
+}
+
 /* Injected worker whose exchange is cut short by SIGTERM. */
 static int fake_elf_worker_stopped(int fd, const char *symbol,
                                    struct ac_elf_loc *loc, uint64_t *size_out)
@@ -4467,6 +4480,25 @@ static void test_elf_render_policy(void)
           g_elf_privsep_policy.consecutive_failures == 2 &&
           !g_elf_privsep_policy.fallback_active,
           "SIGTERM mid-exchange: no fallback parse, policy unchanged");
+
+    /* SIGTERM while the failure that selects fallback is being logged:
+     * the in-process parse must not start. */
+    memset(&g_elf_privsep_policy, 0, sizeof(g_elf_privsep_policy));
+    g_elf_privsep_policy.consecutive_failures = 2;
+    g_fake_elf_rc = -2;
+    g_elf_worker_find_fn = fake_elf_worker_find;
+    g_fake_elf_calls = 0;
+    ac_elf_render_pass_begin();
+    g_test_syslog_hook = stop_while_logging;
+    rc = ac_elf_find_symbol_routed(100, fd, "puts", &loc, &size_dummy);
+    g_test_syslog_hook = NULL;
+    CHECK(g_stop && g_elf_pass.action == AC_PRIVSEP_POLICY_FALLBACK &&
+          rc == -1 && g_fake_elf_calls == 1,
+          "SIGTERM while logging the failure: no fallback parse starts");
+    ac_elf_render_pass_end();
+    g_stop = 0;
+    g_elf_privsep_policy.consecutive_failures = 2;
+    g_elf_privsep_policy.fallback_active = 0;
 
     /* Fallback already selected for the pass: shutdown stops the
      * remaining in-process parses too. */

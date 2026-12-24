@@ -1980,6 +1980,7 @@ static void test_elf_worker_parses_under_seccomp(void)
 
 static void test_elf_worker_round_trips(void)
 {
+    int have_pipe;
     char libc[PATH_MAX];
     int fd, tfd, gfd, exe, mrc = -1, p[2];
     struct ac_elf_loc loc;
@@ -2015,7 +2016,9 @@ static void test_elf_worker_round_trips(void)
     if (gfd >= 0)
         close(gfd);
 
-    if (pipe2(p, O_CLOEXEC) == 0) {
+    have_pipe = pipe2(p, O_CLOEXEC) == 0;
+    CHECK(have_pipe, "set up the non-regular (pipe) descriptor");
+    if (have_pipe) {
         CHECK(ac_elf_worker_find_symbol(p[0], "puts", &loc, &size) == -2,
               "non-regular descriptor: the ELF worker refuses it (worker "
               "failure, never a result)");

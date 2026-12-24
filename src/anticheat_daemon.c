@@ -5424,8 +5424,10 @@ static int ac_vklayer_worker_main(int sock_fd)
     /* FIRST: execve resets PR_SET_DUMPABLE, so the pre-exec call in the
      * parent-side child protected nothing.  Re-apply it here, before
      * the fd gate, seccomp, or any input: a non-dumpable worker cannot
-     * be ptrace'd by same-uid (nobody) processes, and its /proc/<pid>
-     * directory is root-owned as the observable effect. */
+     * be newly ptrace'd by same-uid (nobody) processes, and its
+     * /proc/<pid> directory is root-owned as the observable effect.  A
+     * tracer that attached between execve and this call stays attached;
+     * see AC_WORKER_UID in ac_worker.h. */
     if (prctl(PR_SET_DUMPABLE, 0, 0, 0, 0) < 0)
         _exit(126);
     if (!ac_worker_fd_valid(sock_fd))
@@ -6412,7 +6414,9 @@ static int ac_elf_find_symbol_routed(int pid, int fd, const char *symbol,
             g_elf_pass.failed_at[g_elf_pass.failures].ino = st.st_ino;
             g_elf_pass.failures++;
         }
-        if (action != AC_PRIVSEP_POLICY_FALLBACK)
+        /* Shutdown may have been requested while the failure was being
+         * logged: the in-process parse has no worker deadline. */
+        if (action != AC_PRIVSEP_POLICY_FALLBACK || g_stop)
             return -1;
     }
     return elf_find_symbol_offset(fd, symbol, loc, size_out);

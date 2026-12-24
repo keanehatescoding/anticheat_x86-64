@@ -36,9 +36,13 @@
  * must not be read as coming from the uid.  It comes from zero
  * capabilities, no_new_privs, the seccomp filter, empty env/fds, the
  * 1s self-kill, and (post-exec, in each worker's entry point) the
- * non-dumpable flag that blocks ptrace by same-uid processes.  None of
- * that stops another nobody process from signalling a worker: it can make
- * an exchange fail, never change its reply. */
+ * non-dumpable flag that blocks new ptrace attaches by same-uid
+ * processes.  None of that stops another nobody process from signalling a
+ * worker, which makes an exchange fail.  Nor does it cover the moment
+ * between execve, which makes the worker dumpable again, and its entry
+ * point: where the host lets same-uid processes trace each other
+ * (kernel.yama.ptrace_scope=0, or no Yama), another nobody process can
+ * attach then, stay attached, and change the reply. */
 #define AC_WORKER_UID 65534
 #define AC_WORKER_GID 65534
 #define AC_WORKER_TIMEOUT_SEC 1
