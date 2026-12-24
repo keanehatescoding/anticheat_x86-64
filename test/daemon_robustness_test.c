@@ -44,8 +44,29 @@
 #define _GNU_SOURCE
 #endif
 #define main ac_daemon_unused_main
+#include <sys/ioctl.h>
+/* The daemon's ioctls go through a hook, so a test can stand in for the
+ * kernel module; without one they reach the real ioctl. */
+static int (*g_test_ioctl)(unsigned long req, void *arg);
+static int test_ioctl(int fd, unsigned long req, void *arg)
+{
+    if (g_test_ioctl)
+        return g_test_ioctl(req, arg);
+    return ioctl(fd, req, arg);
+}
+#define ioctl(fd, req, arg) test_ioctl((fd), (req), (arg))
+#include <sys/syslog.h>
+/* Runs before each daemon log line, so a test can act at that point. */
+static void (*g_test_syslog_hook)(void);
+#define syslog(pri, ...) \
+    ((g_test_syslog_hook ? g_test_syslog_hook() : (void)0), \
+     (syslog)((pri), __VA_ARGS__))
 #include "../src/anticheat_daemon.c"
+#undef syslog
+#undef ioctl
 #undef main
+
+#include <sys/mman.h>
 
 #include <dlfcn.h>
 #include <limits.h>
@@ -1219,8 +1240,10 @@ static void test_vklayer_reap_slots(void)
         }
         if (stuck[i] < 0)
             all_forked = 0;
-        else
+        else {
             g_ac_worker_stale_pids[i] = stuck[i];
+            g_ac_worker_stale_kind[i] = AC_VKLAYER_WORKER_CMD;
+        }
     }
     CHECK(all_forked, "fork sixteen stopped children for the full reap table");
     if (!all_forked) {
@@ -1230,11 +1253,12 @@ static void test_vklayer_reap_slots(void)
                 waitpid(stuck[i], NULL, 0);
             }
             g_ac_worker_stale_pids[i] = 0;
+            g_ac_worker_stale_kind[i] = NULL;
         }
         return;
     }
-    CHECK(!ac_worker_stale_slot_free(),
-          "sixteen live children fill the deferred-reap table");
+    CHECK(!ac_worker_stale_slot_free_for(AC_VKLAYER_WORKER_CMD),
+          "sixteen stuck Vulkan workers fill the Vulkan reap quota");
     memset(&layer, 0, sizeof(layer));
     errno = 0;
     CHECK(ac_vklayer_worker_scan(valid_json, sizeof(valid_json) - 1, 0,
@@ -1245,8 +1269,71 @@ static void test_vklayer_reap_slots(void)
         waitpid(stuck[i], NULL, 0);
     }
     ac_worker_reap_stale();
-    CHECK(ac_worker_stale_slot_free(),
+    CHECK(ac_worker_stale_slot_free_for(AC_VKLAYER_WORKER_CMD),
           "reap slots free again after the stuck children die");
+}
+
+/* #162: each worker kind has its own full quota.  Stuck workers of one
+ * kind neither block the other kind's spawn nor lower its admission
+ * threshold below the sixteen the Vulkan worker had alone. */
+static void test_worker_reap_slots_per_kind(void)
+{
+    pid_t stuck[AC_WORKER_STALE_SLOTS];
+    int i, all_forked = 1;
+
+    for (i = 0; i < AC_WORKER_STALE_SLOTS; i++) {
+        stuck[i] = fork();
+        if (stuck[i] == 0) {
+            raise(SIGSTOP);
+            for (;;)
+                pause();
+            _exit(0);
+        }
+        if (stuck[i] < 0)
+            all_forked = 0;
+    }
+    CHECK(all_forked, "fork thirty-two stopped children for the per-kind test");
+    if (all_forked) {
+        for (i = 0; i < AC_WORKER_MAX_STALE; i++) {
+            g_ac_worker_stale_pids[i] = stuck[i];
+            g_ac_worker_stale_kind[i] = AC_ELF_WORKER_CMD;
+        }
+        CHECK(!ac_worker_stale_slot_free_for(AC_ELF_WORKER_CMD) &&
+              ac_worker_stale_slot_free_for(AC_VKLAYER_WORKER_CMD),
+              "sixteen stuck ELF workers block only ELF spawns");
+        for (i = AC_WORKER_MAX_STALE; i < AC_WORKER_STALE_SLOTS - 1; i++) {
+            g_ac_worker_stale_pids[i] = stuck[i];
+            g_ac_worker_stale_kind[i] = AC_VKLAYER_WORKER_CMD;
+        }
+        CHECK(ac_worker_stale_slot_free_for(AC_VKLAYER_WORKER_CMD),
+              "with the ELF quota full, fifteen stuck Vulkan workers still "
+              "admit a Vulkan spawn (threshold unchanged at sixteen)");
+        i = AC_WORKER_STALE_SLOTS - 1;
+        g_ac_worker_stale_pids[i] = stuck[i];
+        g_ac_worker_stale_kind[i] = AC_VKLAYER_WORKER_CMD;
+        CHECK(!ac_worker_stale_slot_free_for(AC_VKLAYER_WORKER_CMD) &&
+              !ac_worker_stale_slot_free(),
+              "each kind at its sixteen fills the table");
+        kill(stuck[0], SIGKILL);
+        waitpid(stuck[0], NULL, 0);
+        stuck[0] = -1;
+        ac_worker_reap_stale();
+        CHECK(ac_worker_stale_slot_free_for(AC_ELF_WORKER_CMD) &&
+              !ac_worker_stale_slot_free_for(AC_VKLAYER_WORKER_CMD) &&
+              g_ac_worker_stale_kind[0] == NULL,
+              "a reaped slot returns to its own kind's quota only");
+    }
+    for (i = 0; i < AC_WORKER_STALE_SLOTS; i++) {
+        if (stuck[i] > 0) {
+            kill(stuck[i], SIGKILL);
+            waitpid(stuck[i], NULL, 0);
+        }
+    }
+    ac_worker_reap_stale();
+    for (i = 0; i < AC_WORKER_STALE_SLOTS; i++) {
+        g_ac_worker_stale_pids[i] = 0;
+        g_ac_worker_stale_kind[i] = NULL;
+    }
 }
 
 static void test_layer_env_verdict(void)
@@ -3697,6 +3784,859 @@ static void test_oneshot_truncated_scan(void)
  * reap, and environ parsing -- repeated names, value truncation, an empty
  * environ, and an environ past the read buffer. Exits 1 if any check
  * failed. */
+/* ---- #161 ELF symbol worker: unprivileged coverage ----
+ * The real sandbox needs root (test/vklayer_privsep_test.c); here a
+ * forked, unsandboxed fake peer drives every reply-validation rule of
+ * ac_elf_worker_exchange(), ac_worker_recv_fd() is exercised over a
+ * plain socketpair, and the render-hook pass policy is driven through
+ * an injected worker call. */
+
+/* A mapped shared library of this process with a real .dynsym. */
+static int elf_test_find_lib(char *out, size_t outsz)
+{
+    FILE *f = fopen("/proc/self/maps", "r");
+    char line[PATH_MAX + 256];
+    int found = -1;
+
+    if (!f)
+        return -1;
+    while (fgets(line, sizeof(line), f)) {
+        char *p = strchr(line, '/');
+        char *nl;
+
+        if (!p || !strstr(p, "/libc.so"))
+            continue;
+        nl = strchr(p, '\n');
+        if (nl)
+            *nl = '\0';
+        snprintf(out, outsz, "%s", p);
+        found = 0;
+        break;
+    }
+    fclose(f);
+    return found;
+}
+
+static int elf_test_count_fds(void)
+{
+    DIR *d = opendir("/proc/self/fd");
+    struct dirent *de;
+    int n = 0;
+
+    if (!d)
+        return -1;
+    while ((de = readdir(d)) != NULL)
+        if (de->d_name[0] != '.')
+            n++;
+    closedir(d);
+    return n;
+}
+
+enum fake_elf_mode {
+    FE_FOUND, FE_NOTFOUND, FE_BAD_VERSION, FE_BAD_KIND, FE_RESERVED,
+    FE_BAD_STATUS, FE_BAD_ORDER, FE_OFF_BELOW_SEG, FE_NOTFOUND_FIELDS,
+    FE_SHORT, FE_OVERSIZE, FE_CLOSE
+};
+
+/* Fake worker: checks the request (exact size, version/kind, the
+ * symbol, and exactly one regular-file descriptor), then answers per
+ * mode.  Exit 0 = the request was what the real worker expects. */
+static pid_t spawn_fake_elf_peer(enum fake_elf_mode mode, int *sock_out)
+{
+    int sv[2];
+    pid_t pid;
+
+    if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sv) < 0)
+        return -1;
+    pid = fork();
+    if (pid == 0) {
+        struct ac_elf_wire_in in;
+        struct ac_elf_wire_out out;
+        unsigned char big[sizeof(out) + 8];
+        struct stat st;
+        ssize_t n;
+        int fd = -1;
+
+        close(sv[0]);
+        memset(&in, 0, sizeof(in));
+        n = ac_worker_recv_fd(sv[1], &in, sizeof(in), &fd);
+        if (n != (ssize_t)sizeof(in) || fd < 0 ||
+            fstat(fd, &st) < 0 || !S_ISREG(st.st_mode) ||
+            in.version != AC_ELF_WORKER_VERSION ||
+            in.kind != AC_ELF_WORKER_KIND || in.reserved != 0 ||
+            strcmp(in.symbol, "puts") != 0)
+            _exit(3);
+        memset(&out, 0, sizeof(out));
+        out.version = AC_ELF_WORKER_VERSION;
+        out.kind = AC_ELF_WORKER_KIND;
+        out.status = 1;
+        out.file_off = 0x1010;
+        out.seg_off = 0x1000;
+        out.seg_end = 0x2000;
+        out.sym_size = 17;
+        switch (mode) {
+        case FE_FOUND:
+            break;
+        case FE_NOTFOUND:
+            memset(&out.status, 0, sizeof(out) - offsetof(struct ac_elf_wire_out, status));
+            break;
+        case FE_BAD_VERSION:
+            out.version = AC_ELF_WORKER_VERSION + 1;
+            break;
+        case FE_BAD_KIND:
+            out.kind = AC_VKLAYER_WORKER_KIND;
+            break;
+        case FE_RESERVED:
+            out.reserved = 1;
+            break;
+        case FE_BAD_STATUS:
+            out.status = 2;
+            break;
+        case FE_BAD_ORDER:
+            out.file_off = out.seg_end;     /* one past the segment */
+            break;
+        case FE_OFF_BELOW_SEG:
+            out.file_off = out.seg_off - 1;
+            break;
+        case FE_NOTFOUND_FIELDS:
+            out.status = 0;                 /* fields left set */
+            break;
+        case FE_SHORT:
+            if (write(sv[1], &out, sizeof(out) - 8) < 0)
+                _exit(4);
+            _exit(0);
+        case FE_OVERSIZE:
+            memset(big, 0, sizeof(big));
+            memcpy(big, &out, sizeof(out));
+            if (write(sv[1], big, sizeof(big)) < 0)
+                _exit(4);
+            _exit(0);
+        case FE_CLOSE:
+            _exit(0);
+        }
+        if (write(sv[1], &out, sizeof(out)) != (ssize_t)sizeof(out))
+            _exit(4);
+        _exit(0);
+    }
+    close(sv[1]);
+    if (pid < 0) {
+        close(sv[0]);
+        return -1;
+    }
+    *sock_out = sv[0];
+    return pid;
+}
+
+static int run_fake_elf(enum fake_elf_mode mode, int lib_fd,
+                        struct ac_elf_loc *loc, uint64_t *size,
+                        int *err_out, int *peer_ok)
+{
+    int sock = -1, rc, wstatus = 0;
+    pid_t pid = spawn_fake_elf_peer(mode, &sock);
+
+    *peer_ok = 0;
+    if (pid <= 0)
+        return -99;
+    errno = 0;
+    rc = ac_elf_worker_exchange(sock, lib_fd, "puts", loc, size);
+    *err_out = errno;
+    close(sock);
+    while (waitpid(pid, &wstatus, 0) < 0 && errno == EINTR)
+        ;
+    *peer_ok = WIFEXITED(wstatus) && WEXITSTATUS(wstatus) == 0;
+    return rc;
+}
+
+static void test_elf_worker_exchange(void)
+{
+    static const struct {
+        enum fake_elf_mode mode;
+        const char *what;
+    } bad[] = {
+        { FE_BAD_VERSION, "ELF reply with wrong version is a worker failure" },
+        { FE_BAD_KIND, "ELF reply with wrong kind is a worker failure" },
+        { FE_RESERVED, "ELF reply with reserved bits is a worker failure" },
+        { FE_BAD_STATUS, "ELF reply with unknown status is a worker failure" },
+        { FE_BAD_ORDER, "ELF reply with file_off at seg_end is a worker failure" },
+        { FE_OFF_BELOW_SEG, "ELF reply with file_off below seg_off is a worker failure" },
+        { FE_NOTFOUND_FIELDS, "ELF no-match reply carrying fields is a worker failure" },
+    };
+    struct ac_elf_loc loc;
+    uint64_t size = 0;
+    char longsym[AC_ELF_WORKER_SYMBOL_LEN + 1];
+    int fd, rc, err = 0, peer_ok = 0;
+    size_t i;
+
+    fd = open("/proc/self/exe", O_RDONLY | O_CLOEXEC);
+    CHECK(fd >= 0, "open a regular file to hand the fake ELF worker");
+    if (fd < 0)
+        return;
+
+    memset(&loc, 0, sizeof(loc));
+    rc = run_fake_elf(FE_FOUND, fd, &loc, &size, &err, &peer_ok);
+    CHECK(peer_ok, "ELF request: one exact packet, the symbol, and one "
+          "regular-file descriptor via SCM_RIGHTS");
+    CHECK(rc == 0 && loc.file_off == 0x1010 && loc.seg_off == 0x1000 &&
+          loc.seg_end == 0x2000 && size == 17,
+          "valid ELF found reply fills loc and size");
+
+    rc = run_fake_elf(FE_NOTFOUND, fd, &loc, &size, &err, &peer_ok);
+    CHECK(rc == -1 && peer_ok,
+          "valid ELF no-match reply is inconclusive content, not a failure");
+
+    for (i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+        rc = run_fake_elf(bad[i].mode, fd, &loc, &size, &err, &peer_ok);
+        CHECK(rc == -2 && err == EPROTO && peer_ok, bad[i].what);
+    }
+    rc = run_fake_elf(FE_SHORT, fd, &loc, &size, &err, &peer_ok);
+    CHECK(rc == -2 && err == EIO, "short ELF reply is a worker failure");
+    rc = run_fake_elf(FE_OVERSIZE, fd, &loc, &size, &err, &peer_ok);
+    CHECK(rc == -2 && err == EMSGSIZE, "oversized ELF reply is a worker failure");
+    rc = run_fake_elf(FE_CLOSE, fd, &loc, &size, &err, &peer_ok);
+    CHECK(rc == -2, "ELF worker closing without a reply is a worker failure");
+
+    memset(longsym, 'a', sizeof(longsym) - 1);
+    longsym[sizeof(longsym) - 1] = '\0';
+    errno = 0;
+    CHECK(ac_elf_worker_exchange(-1, fd, longsym, &loc, &size) == -2 &&
+          errno == EINVAL, "over-long ELF symbol name is refused before sending");
+    errno = 0;
+    CHECK(ac_elf_worker_exchange(-1, fd, "", &loc, &size) == -2 &&
+          errno == EINVAL, "empty ELF symbol name is refused before sending");
+    close(fd);
+}
+
+static void test_worker_recv_fd(void)
+{
+    struct timespec start;
+    char pkt[16] = "fd-passing-test";
+    char got[sizeof(pkt)];
+    int sv[2], fd, rfd = -1, before, after;
+    struct stat a, b;
+    ssize_t n;
+
+    if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sv) < 0) {
+        CHECK(0, "socketpair for ac_worker_recv_fd");
+        return;
+    }
+    fd = open("/proc/self/exe", O_RDONLY | O_CLOEXEC);
+    clock_gettime(CLOCK_MONOTONIC, &start);
+    /* Each exchange gets its own deadline, and a failed send ends the
+     * test before the blocking receive could wait forever. */
+    if (fd < 0 ||
+        ac_worker_send_fd(sv[0], pkt, sizeof(pkt), fd, &start, 1000) != 0) {
+        CHECK(0, "ac_worker_send_fd sends one packet with one descriptor");
+        goto out;
+    }
+    CHECK(1, "ac_worker_send_fd sends one packet with one descriptor");
+    memset(got, 0, sizeof(got));
+    n = ac_worker_recv_fd(sv[1], got, sizeof(got), &rfd);
+    CHECK(n == (ssize_t)sizeof(pkt) && memcmp(got, pkt, sizeof(pkt)) == 0 &&
+          rfd >= 0 && fstat(rfd, &a) == 0 && fstat(fd, &b) == 0 &&
+          a.st_dev == b.st_dev && a.st_ino == b.st_ino,
+          "ac_worker_recv_fd returns the packet and the same open file");
+    if (rfd >= 0)
+        close(rfd);
+
+    clock_gettime(CLOCK_MONOTONIC, &start);
+    if (ac_worker_send(sv[0], pkt, sizeof(pkt), &start, 1000) != 0) {
+        CHECK(0, "plain packet without a descriptor sent");
+        goto out;
+    }
+    CHECK(1, "plain packet without a descriptor sent");
+    rfd = -1;
+    errno = 0;
+    CHECK(ac_worker_recv_fd(sv[1], got, sizeof(got), &rfd) < 0 &&
+          errno == EPROTO && rfd == -1,
+          "ac_worker_recv_fd refuses a packet carrying no descriptor");
+
+    {
+        union {
+            char buf[CMSG_SPACE(sizeof(int) * 2)];
+            struct cmsghdr align;
+        } ctrl;
+        struct msghdr msg;
+        struct iovec iov;
+        struct cmsghdr *c;
+        int two[2];
+
+        two[0] = fd;
+        two[1] = fd;
+        memset(&ctrl, 0, sizeof(ctrl));
+        memset(&msg, 0, sizeof(msg));
+        iov.iov_base = pkt;
+        iov.iov_len = sizeof(pkt);
+        msg.msg_iov = &iov;
+        msg.msg_iovlen = 1;
+        msg.msg_control = ctrl.buf;
+        msg.msg_controllen = sizeof(ctrl.buf);
+        c = CMSG_FIRSTHDR(&msg);
+        c->cmsg_level = SOL_SOCKET;
+        c->cmsg_type = SCM_RIGHTS;
+        c->cmsg_len = CMSG_LEN(sizeof(two));
+        memcpy(CMSG_DATA(c), two, sizeof(two));
+        if (sendmsg(sv[0], &msg, MSG_DONTWAIT) != (ssize_t)sizeof(pkt)) {
+            CHECK(0, "packet with two descriptors sent");
+            goto out;
+        }
+        CHECK(1, "packet with two descriptors sent");
+        before = elf_test_count_fds();
+        rfd = -1;
+        errno = 0;
+        CHECK(ac_worker_recv_fd(sv[1], got, sizeof(got), &rfd) < 0 &&
+              errno == EPROTO && rfd == -1,
+              "ac_worker_recv_fd refuses two descriptors");
+        after = elf_test_count_fds();
+        CHECK(before >= 0 && before == after,
+              "refused descriptors are all closed (no fd leak)");
+    }
+out:
+    if (fd >= 0)
+        close(fd);
+    close(sv[0]);
+    close(sv[1]);
+}
+
+/* Injected worker call for the pass-policy test. */
+static int g_fake_elf_rc;
+static int g_fake_elf_calls;
+
+static int fake_elf_worker_find(int fd, const char *symbol,
+                                struct ac_elf_loc *loc, uint64_t *size_out)
+{
+    (void)fd;
+    (void)symbol;
+    g_fake_elf_calls++;
+    if (g_fake_elf_rc == 0) {
+        loc->file_off = 0x11;
+        loc->seg_off = 0x10;
+        loc->seg_end = 0x20;
+        *size_out = 5;
+        return 0;
+    }
+    errno = EIO;
+    return g_fake_elf_rc;
+}
+
+/* One periodic render-hook pass making `parses` routed lookups for
+ * one protected process.  Returns the last routed result. */
+static int elf_policy_pass(int fd, int parses, struct ac_elf_loc *loc)
+{
+    uint64_t size = 0;
+    int i, rc = -9;
+
+    ac_elf_render_pass_begin();
+    for (i = 0; i < parses; i++)
+        rc = ac_elf_find_symbol_routed(100, fd, "puts", loc, &size);
+    ac_elf_render_pass_end();
+    return rc;
+}
+
+/* SIGTERM arriving while the daemon writes a log line. */
+static void stop_while_logging(void)
+{
+    g_stop = 1;
+}
+
+/* Injected worker whose exchange is cut short by SIGTERM. */
+static int fake_elf_worker_stopped(int fd, const char *symbol,
+                                   struct ac_elf_loc *loc, uint64_t *size_out)
+{
+    (void)fd;
+    (void)symbol;
+    (void)loc;
+    (void)size_out;
+    g_fake_elf_calls++;
+    g_stop = 1;
+    errno = EINTR;
+    return -2;
+}
+
+/* Injected worker that fails for the first `n` calls, then succeeds. */
+static int g_fake_elf_fail_first;
+
+static int fake_elf_worker_fail_first(int fd, const char *symbol,
+                                      struct ac_elf_loc *loc,
+                                      uint64_t *size_out)
+{
+    g_fake_elf_rc = g_fake_elf_calls < g_fake_elf_fail_first ? -2 : 0;
+    return fake_elf_worker_find(fd, symbol, loc, size_out);
+}
+
+static void test_elf_render_policy(void)
+{
+    char lib[PATH_MAX];
+    struct ac_elf_loc mono, loc;
+    uint64_t size_dummy = 0;
+    uint64_t mono_size = 0;
+    const char *saved_env = getenv(AC_PRIVSEP_ENV);
+    char *saved_copy = saved_env ? strdup(saved_env) : NULL;
+    int fd, rc;
+
+    if (elf_test_find_lib(lib, sizeof(lib)) != 0) {
+        CHECK(0, "locate mapped libc for the ELF policy test");
+        free(saved_copy);
+        return;
+    }
+    fd = open(lib, O_RDONLY | O_CLOEXEC);
+    memset(&mono, 0, sizeof(mono));
+    CHECK(fd >= 0 && elf_find_symbol_offset(fd, "puts", &mono, &mono_size) == 0,
+          "in-process parse finds puts in libc (fallback reference)");
+    if (fd < 0) {
+        free(saved_copy);
+        return;
+    }
+
+    unsetenv(AC_PRIVSEP_ENV);
+    g_privsep_mode = AC_PRIVSEP_MODE_SPLIT;
+    g_elf_worker_find_fn = fake_elf_worker_find;
+    memset(&g_elf_privsep_policy, 0, sizeof(g_elf_privsep_policy));
+    memset(&g_privsep_policy, 0, sizeof(g_privsep_policy));
+
+    /* One-shot (no pass): a worker failure is inconclusive and leaves
+     * the policy alone. */
+    g_fake_elf_rc = -2;
+    g_fake_elf_calls = 0;
+    {
+        uint64_t size = 0;
+
+        rc = ac_elf_find_symbol_routed(100, fd, "puts", &loc, &size);
+    }
+    CHECK(rc == -1 && g_fake_elf_calls == 1 &&
+          g_elf_privsep_policy.consecutive_failures == 0,
+          "one-shot ELF worker failure: inconclusive, policy untouched");
+
+    /* Auto mode: two failed passes stay inconclusive, and only the
+     * first parse of a failed pass tries the worker. */
+    g_fake_elf_calls = 0;
+    rc = elf_policy_pass(fd, 3, &loc);
+    CHECK(rc == -1 && g_fake_elf_calls == 1 &&
+          g_elf_privsep_policy.consecutive_failures == 1 &&
+          !g_elf_privsep_policy.fallback_active,
+          "auto: first failed render pass is inconclusive, worker tried once");
+    rc = elf_policy_pass(fd, 2, &loc);
+    CHECK(rc == -1 && g_elf_privsep_policy.consecutive_failures == 2 &&
+          !g_elf_privsep_policy.fallback_active,
+          "auto: second failed render pass is inconclusive");
+    g_fake_elf_calls = 0;
+    memset(&loc, 0, sizeof(loc));
+    rc = elf_policy_pass(fd, 2, &loc);
+    CHECK(rc == 0 && g_fake_elf_calls == 1 &&
+          g_elf_privsep_policy.fallback_active &&
+          loc.file_off == mono.file_off && loc.seg_end == mono.seg_end,
+          "auto: third failed render pass falls back to in-process parsing");
+    CHECK(g_privsep_policy.consecutive_failures == 0 &&
+          !g_privsep_policy.fallback_active,
+          "ELF failures leave the Vulkan pass policy untouched");
+
+    /* Recovery: a pass with a good exchange restores split mode. */
+    g_fake_elf_rc = 0;
+    memset(&loc, 0, sizeof(loc));
+    rc = elf_policy_pass(fd, 1, &loc);
+    CHECK(rc == 0 && loc.file_off == 0x11 &&
+          g_elf_privsep_policy.consecutive_failures == 0 &&
+          !g_elf_privsep_policy.fallback_active,
+          "a successful ELF exchange restores split render-hook parsing");
+
+    /* An empty pass (no parse) proves nothing and resets nothing. */
+    g_fake_elf_rc = -2;
+    (void)elf_policy_pass(fd, 1, &loc);
+    (void)elf_policy_pass(fd, 0, &loc);
+    CHECK(g_elf_privsep_policy.consecutive_failures == 1,
+          "a render pass with no ELF exchange leaves the failure count");
+
+    /* A content result (no match) is an exchange, not a failure. */
+    g_fake_elf_rc = -1;
+    rc = elf_policy_pass(fd, 1, &loc);
+    CHECK(rc == -1 && g_elf_privsep_policy.consecutive_failures == 0,
+          "an ELF no-match reply counts as a healthy exchange");
+
+    /* A failure is contained to its own process: the same process's
+     * later lookups skip the worker, other processes still try it, and
+     * the policy steps once for the pass. */
+    memset(&g_elf_privsep_policy, 0, sizeof(g_elf_privsep_policy));
+    g_elf_worker_find_fn = fake_elf_worker_fail_first;
+    g_fake_elf_fail_first = 1;
+    g_fake_elf_calls = 0;
+    {
+        uint64_t size = 0;
+        int a1, a2, b1, c1;
+
+        ac_elf_render_pass_begin();
+        a1 = ac_elf_find_symbol_routed(100, fd, "puts", &loc, &size);
+        a2 = ac_elf_find_symbol_routed(100, fd, "puts", &loc, &size);
+        b1 = ac_elf_find_symbol_routed(200, fd, "puts", &loc, &size);
+        c1 = ac_elf_find_symbol_routed(300, fd, "puts", &loc, &size);
+        ac_elf_render_pass_end();
+        CHECK(a1 == -1 && a2 == -1 && b1 == 0 && c1 == 0 &&
+              g_fake_elf_calls == 3,
+              "ELF worker failure for one process does not skip the "
+              "worker for other processes in the pass");
+        CHECK(g_elf_privsep_policy.consecutive_failures == 1,
+              "a pass with a contained ELF failure still counts as one "
+              "failed pass");
+
+        /* Every process failing: each tries once, the policy still
+         * steps once. */
+        g_fake_elf_fail_first = 100;
+        g_fake_elf_calls = 0;
+        ac_elf_render_pass_begin();
+        a1 = ac_elf_find_symbol_routed(100, fd, "puts", &loc, &size);
+        a2 = ac_elf_find_symbol_routed(100, fd, "puts", &loc, &size);
+        b1 = ac_elf_find_symbol_routed(200, fd, "puts", &loc, &size);
+        ac_elf_render_pass_end();
+        CHECK(a1 == -1 && a2 == -1 && b1 == -1 && g_fake_elf_calls == 2 &&
+              g_elf_privsep_policy.consecutive_failures == 2,
+              "every process failing: one worker try each, one policy "
+              "step per pass");
+    }
+    /* Broad failure: at most three worker tries per pass (fresh policy,
+     * so the pass stays inconclusive rather than falling back). */
+    memset(&g_elf_privsep_policy, 0, sizeof(g_elf_privsep_policy));
+    g_fake_elf_fail_first = 100;
+    g_fake_elf_calls = 0;
+    {
+        uint64_t size = 0;
+        int p, last = 0;
+
+        ac_elf_render_pass_begin();
+        for (p = 1; p <= 6; p++)
+            last = ac_elf_find_symbol_routed(100 * p, fd, "puts", &loc, &size);
+        ac_elf_render_pass_end();
+        CHECK(last == -1 && g_fake_elf_calls == AC_ELF_PASS_MAX_FAILURES,
+              "a render pass stops trying the ELF worker after three "
+              "failures");
+    }
+    /* The next pass resumes at the first process the cap skipped, so
+     * recurring early failures cannot starve the rest of the list. */
+    {
+        struct ac_prot_list pl;
+        unsigned int p;
+
+        memset(&pl, 0, sizeof(pl));
+        pl.count = 6;
+        for (p = 0; p < pl.count; p++)
+            pl.items[p].pid = 100 * (int)(p + 1);
+        CHECK(g_elf_render_nresume == 3 &&
+              ac_elf_render_pass_start(&pl) == 3,
+              "a capped pass makes the next pass start at the first "
+              "process it skipped");
+        pl.items[3].pid = 999;
+        CHECK(ac_elf_render_pass_start(&pl) == 4,
+              "first skipped process gone: the next pass starts at the "
+              "next skipped one");
+        pl.items[4].pid = 998;
+        pl.items[5].pid = 997;
+        CHECK(ac_elf_render_pass_start(&pl) == 0,
+              "every skipped process gone: the next pass starts at the top");
+        pl.items[3].pid = 400;
+
+        /* Shutdown ending a pass keeps the resume point, and a good
+         * exchange before it is not a recovery. */
+        g_fake_elf_rc = 0;
+        g_elf_worker_find_fn = fake_elf_worker_find;
+        g_elf_privsep_policy.consecutive_failures = 2;
+        ac_elf_render_pass_begin();
+        (void)ac_elf_find_symbol_routed(400, fd, "puts", &loc, &size_dummy);
+        g_stop = 1;
+        ac_elf_render_pass_end();
+        g_stop = 0;
+        CHECK(ac_elf_render_pass_start(&pl) == 3 &&
+              g_elf_privsep_policy.consecutive_failures == 2,
+              "a pass ended by shutdown keeps the resume point and the "
+              "failure count");
+
+        /* A pass that skipped nothing keeps the order that worked. */
+        ac_elf_render_pass_begin();
+        (void)ac_elf_find_symbol_routed(400, fd, "puts", &loc, &size_dummy);
+        ac_elf_render_pass_end();
+        CHECK(ac_elf_render_pass_start(&pl) == 3 &&
+              g_elf_privsep_policy.consecutive_failures == 0,
+              "an uncapped pass keeps the starting point");
+    }
+
+    /* One library's failure does not skip the process's other libraries,
+     * and a process cut off by the cap part-way is where the next pass
+     * starts. */
+    memset(&g_elf_privsep_policy, 0, sizeof(g_elf_privsep_policy));
+    g_elf_worker_find_fn = fake_elf_worker_fail_first;
+    g_fake_elf_fail_first = 1;
+    g_fake_elf_calls = 0;
+    {
+        int v1, v2, e1;
+
+        ac_elf_render_pass_begin();
+        v1 = ac_elf_find_symbol_routed(100, fd, "puts", &loc, &size_dummy);
+        v2 = ac_elf_find_symbol_routed(100, fd, "puts", &loc, &size_dummy);
+        e1 = ac_elf_find_symbol_routed(100, fd, "malloc", &loc, &size_dummy);
+        ac_elf_render_pass_end();
+        CHECK(v1 == -1 && v2 == -1 && e1 == 0 && g_fake_elf_calls == 2,
+              "one library's worker failure still tries the process's "
+              "other libraries");
+
+        memset(&g_elf_privsep_policy, 0, sizeof(g_elf_privsep_policy));
+        g_fake_elf_fail_first = 100;
+        g_fake_elf_calls = 0;
+        ac_elf_render_pass_begin();
+        (void)ac_elf_find_symbol_routed(100, fd, "puts", &loc, &size_dummy);
+        (void)ac_elf_find_symbol_routed(100, fd, "malloc", &loc, &size_dummy);
+        (void)ac_elf_find_symbol_routed(200, fd, "puts", &loc, &size_dummy);
+        (void)ac_elf_find_symbol_routed(200, fd, "malloc", &loc, &size_dummy);
+        (void)ac_elf_find_symbol_routed(200, fd, "free", &loc, &size_dummy);
+        ac_elf_render_pass_end();
+        CHECK(g_fake_elf_calls == AC_ELF_PASS_MAX_FAILURES &&
+              g_elf_render_nresume == 1 && g_elf_render_resume[0] == 200,
+              "a process the cap cuts off part-way is where the next "
+              "pass starts");
+    }
+    g_elf_render_nresume = 0;
+
+    /* Two files of the same library in one process are separate lookups:
+     * a failure on one does not skip the other, and neither is retried. */
+    {
+        int f[AC_ELF_PASS_MAX_FAILURES + 1];
+        int nf = (int)(sizeof(f) / sizeof(f[0]));
+        int r1, r2, r3, r4, q, ok = 1;
+
+        for (q = 0; q < nf; q++) {
+            f[q] = memfd_create("ac_elf_policy_test", MFD_CLOEXEC);
+            ok = ok && f[q] >= 0;
+        }
+        CHECK(ok, "create distinct library files for the ELF policy test");
+
+        memset(&g_elf_privsep_policy, 0, sizeof(g_elf_privsep_policy));
+        g_fake_elf_fail_first = 1;
+        g_fake_elf_calls = 0;
+        ac_elf_render_pass_begin();
+        r1 = ac_elf_find_symbol_routed(100, f[0], "puts", &loc, &size_dummy);
+        r2 = ac_elf_find_symbol_routed(100, f[1], "puts", &loc, &size_dummy);
+        r3 = ac_elf_find_symbol_routed(100, f[0], "puts", &loc, &size_dummy);
+        ac_elf_render_pass_end();
+        CHECK(r1 == -1 && r2 == 0 && r3 == -1 && g_fake_elf_calls == 2,
+              "a failure on one library file still tries a second file "
+              "with the same symbol in the same process");
+
+        /* Both files failing: going back to the first is no new try. */
+        memset(&g_elf_privsep_policy, 0, sizeof(g_elf_privsep_policy));
+        g_fake_elf_fail_first = 2;
+        g_fake_elf_calls = 0;
+        ac_elf_render_pass_begin();
+        r1 = ac_elf_find_symbol_routed(100, f[0], "puts", &loc, &size_dummy);
+        r2 = ac_elf_find_symbol_routed(100, f[1], "puts", &loc, &size_dummy);
+        r3 = ac_elf_find_symbol_routed(100, f[0], "puts", &loc, &size_dummy);
+        r4 = ac_elf_find_symbol_routed(100, f[2], "puts", &loc, &size_dummy);
+        ac_elf_render_pass_end();
+        CHECK(r1 == -1 && r2 == -1 && r3 == -1 && r4 == 0 &&
+              g_fake_elf_calls == 3,
+              "every failed library file is remembered for the pass, not "
+              "only the last one");
+
+        /* A process that uses the whole cap itself must not be where
+         * the next pass starts, or it would starve the others. */
+        memset(&g_elf_privsep_policy, 0, sizeof(g_elf_privsep_policy));
+        g_fake_elf_fail_first = 100;
+        g_fake_elf_calls = 0;
+        ac_elf_render_pass_begin();
+        for (q = 0; q < nf; q++)
+            (void)ac_elf_find_symbol_routed(100, f[q], "puts", &loc,
+                                            &size_dummy);
+        (void)ac_elf_find_symbol_routed(200, f[0], "puts", &loc, &size_dummy);
+        ac_elf_render_pass_end();
+        CHECK(g_fake_elf_calls == AC_ELF_PASS_MAX_FAILURES &&
+              g_elf_render_nresume == 1 && g_elf_render_resume[0] == 200,
+              "a process that uses the whole failure cap is not where the "
+              "next pass starts");
+        for (q = 0; q < nf; q++)
+            if (f[q] >= 0)
+                close(f[q]);
+    }
+    g_elf_render_nresume = 0;
+
+    /* Shutdown requested: no new worker exchange starts. */
+    g_fake_elf_rc = 0;
+    g_elf_worker_find_fn = fake_elf_worker_find;
+    g_fake_elf_calls = 0;
+    g_stop = 1;
+    {
+        uint64_t size = 0;
+
+        rc = ac_elf_find_symbol_routed(100, fd, "puts", &loc, &size);
+    }
+    g_stop = 0;
+    CHECK(rc == -1 && g_fake_elf_calls == 0,
+          "shutdown requested: the router starts no ELF worker exchange");
+
+    /* SIGTERM during an exchange, one failed pass short of fallback:
+     * not counted as a failure, and no in-process fallback parse. */
+    memset(&g_elf_privsep_policy, 0, sizeof(g_elf_privsep_policy));
+    g_elf_privsep_policy.consecutive_failures = 2;
+    g_elf_worker_find_fn = fake_elf_worker_stopped;
+    g_fake_elf_calls = 0;
+    ac_elf_render_pass_begin();
+    rc = ac_elf_find_symbol_routed(100, fd, "puts", &loc, &size_dummy);
+    ac_elf_render_pass_end();
+    g_stop = 0;
+    CHECK(rc == -1 && g_fake_elf_calls == 1 &&
+          g_elf_privsep_policy.consecutive_failures == 2 &&
+          !g_elf_privsep_policy.fallback_active,
+          "SIGTERM mid-exchange: no fallback parse, policy unchanged");
+
+    /* SIGTERM while the failure that selects fallback is being logged:
+     * the in-process parse must not start. */
+    memset(&g_elf_privsep_policy, 0, sizeof(g_elf_privsep_policy));
+    g_elf_privsep_policy.consecutive_failures = 2;
+    g_fake_elf_rc = -2;
+    g_elf_worker_find_fn = fake_elf_worker_find;
+    g_fake_elf_calls = 0;
+    ac_elf_render_pass_begin();
+    g_test_syslog_hook = stop_while_logging;
+    rc = ac_elf_find_symbol_routed(100, fd, "puts", &loc, &size_dummy);
+    g_test_syslog_hook = NULL;
+    CHECK(g_stop && g_elf_pass.action == AC_PRIVSEP_POLICY_FALLBACK &&
+          rc == -1 && g_fake_elf_calls == 1,
+          "SIGTERM while logging the failure: no fallback parse starts");
+    ac_elf_render_pass_end();
+    g_stop = 0;
+    g_elf_privsep_policy.consecutive_failures = 2;
+    g_elf_privsep_policy.fallback_active = 0;
+
+    /* Fallback already selected for the pass: shutdown stops the
+     * remaining in-process parses too. */
+    g_fake_elf_rc = -2;
+    g_elf_worker_find_fn = fake_elf_worker_find;
+    ac_elf_render_pass_begin();
+    {
+        int first = ac_elf_find_symbol_routed(100, fd, "puts", &loc,
+                                              &size_dummy);
+
+        g_stop = 1;
+        rc = ac_elf_find_symbol_routed(200, fd, "puts", &loc, &size_dummy);
+        g_stop = 0;
+        CHECK(first == 0 && rc == -1,
+              "fallback pass: parses in-process until shutdown, then stops");
+    }
+    ac_elf_render_pass_end();
+    g_fake_elf_rc = 0;
+
+    g_elf_worker_find_fn = fake_elf_worker_find;
+    memset(&g_elf_privsep_policy, 0, sizeof(g_elf_privsep_policy));
+
+    /* Required mode never falls back. */
+    setenv(AC_PRIVSEP_ENV, "required", 1);
+    g_fake_elf_rc = -2;
+    (void)elf_policy_pass(fd, 1, &loc);
+    (void)elf_policy_pass(fd, 1, &loc);
+    rc = elf_policy_pass(fd, 1, &loc);
+    (void)elf_policy_pass(fd, 1, &loc);
+    CHECK(rc == -1 && g_elf_privsep_policy.consecutive_failures == 4 &&
+          !g_elf_privsep_policy.fallback_active,
+          "required: repeated ELF worker failures never fall back");
+
+    /* Monolithic mode never calls the worker. */
+    unsetenv(AC_PRIVSEP_ENV);
+    g_privsep_mode = AC_PRIVSEP_MODE_MONOLITHIC;
+    g_fake_elf_calls = 0;
+    memset(&loc, 0, sizeof(loc));
+    rc = elf_policy_pass(fd, 1, &loc);
+    CHECK(rc == 0 && g_fake_elf_calls == 0 && loc.file_off == mono.file_off,
+          "monolithic mode parses in-process and never calls the ELF worker");
+
+    g_elf_worker_find_fn = ac_elf_worker_find_symbol;
+    memset(&g_elf_privsep_policy, 0, sizeof(g_elf_privsep_policy));
+    ac_privsep_reset_for_test();
+    if (saved_copy)
+        setenv(AC_PRIVSEP_ENV, saved_copy, 1);
+    else
+        unsetenv(AC_PRIVSEP_ENV);
+    free(saved_copy);
+    close(fd);
+}
+
+/* Fake module and /proc for the periodic render pass: pids 501 and 502
+ * are protected; 502 can be replaced while 501 is being checked. */
+static unsigned long long g_fake_start_502;
+static int g_fake_reuse_502;
+static int g_fake_gets_501, g_fake_gets_502, g_fake_begins, g_fake_ends;
+
+static int fake_render_start_time(int pid, unsigned long long *out)
+{
+    if (pid != 501 && pid != 502)
+        return -1;
+    *out = pid == 501 ? 1000 : g_fake_start_502;
+    return *out ? 0 : -1;
+}
+
+static int fake_render_ioctl(unsigned long req, void *arg)
+{
+    if (req == AC_IOCTL_LIST_PROTECTED) {
+        struct ac_prot_list *pl = arg;
+
+        pl->count = 2;
+        pl->items[0].pid = 501;
+        pl->items[1].pid = 502;
+        return 0;
+    }
+    if (req == AC_IOCTL_SCAN_BEGIN) {
+        struct ac_scan_begin *b = arg;
+
+        g_fake_begins++;
+        if (b->pid == 501 && g_fake_reuse_502)
+            g_fake_start_502 = 3000;
+        b->starttime = b->pid == 501 ? 1000 : g_fake_start_502;
+        b->n_vmas = 1;
+        return 0;
+    }
+    if (req == AC_IOCTL_SCAN_GET) {
+        struct ac_scan_get *g = arg;
+
+        if (g->pid == 501)
+            g_fake_gets_501++;
+        else
+            g_fake_gets_502++;
+        return 0;
+    }
+    if (req == AC_IOCTL_SCAN_END) {
+        g_fake_ends++;
+        return 0;
+    }
+    errno = ENOTTY;
+    return -1;
+}
+
+static void fake_render_pass(unsigned long long start_502, int reuse)
+{
+    g_fake_start_502 = start_502;
+    g_fake_reuse_502 = reuse;
+    g_fake_gets_501 = g_fake_gets_502 = g_fake_begins = g_fake_ends = 0;
+    check_render_hooks_periodic();
+}
+
+/* The periodic render pass checks the processes that were listed, not
+ * whatever holds their pids by the time their turn comes. */
+static void test_render_pass_pid_reuse(void)
+{
+    ac_set_start_time_reader(fake_render_start_time);
+    g_test_ioctl = fake_render_ioctl;
+    g_elf_render_nresume = 0;
+
+    fake_render_pass(2000, 0);
+    CHECK(g_fake_gets_501 == 1 && g_fake_gets_502 == 1 &&
+          g_fake_begins == 2 && g_fake_ends == 2,
+          "render pass inspects both listed processes");
+    fake_render_pass(2000, 1);
+    CHECK(g_fake_gets_501 == 1 && g_fake_gets_502 == 0 &&
+          g_fake_begins == 2 && g_fake_ends == 2,
+          "render pass refuses a pid reused while an earlier process was "
+          "checked, and frees the snapshot");
+    fake_render_pass(0, 0);
+    CHECK(g_fake_gets_501 == 1 && g_fake_gets_502 == 0 &&
+          g_fake_begins == 1,
+          "render pass skips a listed process that is already gone");
+
+    g_test_ioctl = NULL;
+    ac_set_start_time_reader(NULL);
+}
+
 int main(int argc, char **argv)
 {
     char ts[32];
@@ -3705,16 +4645,7 @@ int main(int argc, char **argv)
      * fexecve /proc/self/exe -- this binary when tests call them -- so
      * dispatch the hidden worker subcommand before anything else, or
      * the re-exec would recursively run the whole test suite. */
-    if (argc == 3 && strcmp(argv[1], AC_VKLAYER_WORKER_CMD) == 0) {
-        char *end = NULL;
-        long sock_fd;
-
-        errno = 0;
-        sock_fd = strtol(argv[2], &end, 10);
-        if (errno || !end || *end != '\0' || sock_fd < 3 || sock_fd > INT_MAX)
-            _exit(126);
-        return ac_vklayer_worker_main((int)sock_fd);
-    }
+    ac_privsep_worker_dispatch(argc, argv);   /* never returns for a worker */
 
     /* main() of the daemon is renamed away here, so its startup probe
      * never ran: probe before any converted procfs open can be reached. */
@@ -3728,6 +4659,11 @@ int main(int argc, char **argv)
     test_privsep_state_publish_xfsz();
     test_vklayer_seccomp();
     test_privsep_mode();
+    test_elf_worker_exchange();
+    test_worker_recv_fd();
+    test_elf_render_policy();
+    test_render_pass_pid_reuse();
+    test_worker_reap_slots_per_kind();
     test_pid_state_reader();
     test_pid_starttime_binding();
     test_proc_real_uid();

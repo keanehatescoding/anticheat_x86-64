@@ -303,6 +303,58 @@ untrusted file is ever executed — verified directly, not just reasoned
 about: a constructor planted in a file at an attacker-controlled
 mount-namespace path does not run when the check reads it.
 
+**That ELF parse runs in a sandboxed worker too (#34, #161).** When
+privsep selects split mode (the same `AC_PRIVSEP` setting and startup
+probe as the Vulkan manifest worker below), the section-header, symbol
+table and program-header parse moves out of the privileged daemon. The
+daemon still finds the executable mappings, opens the library through
+`/proc/<pid>/map_files` with its identity check, and reads both the
+reference bytes and the target's memory itself. It passes the worker only
+that open, read-only descriptor (over the socket, `SCM_RIGHTS`) and the
+symbol name. The worker has the same sandbox as the manifest worker plus a
+256 MiB address-space limit, and its own seccomp allowlist lets it only
+`pread()` the descriptor, write one fixed reply, and allocate. The daemon
+validates the reply before using it. A missing symbol or a malformed file
+is inconclusive, exactly as before. Trust limit: the daemon does not
+verify that the offset the worker returns really is the requested
+symbol, so a lying worker could point the check at other, unchanged
+bytes of the same library and hide a hook (or at changed bytes and fake
+one). Making the worker lie requires a crafted library, the worker's
+only input, and a target that maps a crafted library already defeats
+this check without any exploit (the hook can live in the file itself),
+so the worker adds no new evasion; it removes root code execution from a
+parser bug. The check detects in-memory patching of an honestly mapped
+library. Availability limit: the worker runs as the shared `nobody` uid, so
+any other process running as uid 65534 can kill or stop it and make a
+lookup fail without controlling the library. The
+lookup is then inconclusive, and in `AC_PRIVSEP=auto` mode repeated
+failures lead to the in-process fallback below. Tracing limit: where the
+host lets same-uid processes trace each other
+(`kernel.yama.ptrace_scope=0`, or a kernel without Yama), such a process can
+also attach to the worker in the moment between its `execve` and its first
+instruction that makes it non-dumpable again, and then change the reply.
+The daemon cannot detect that: a valid-looking wrong offset can hide a hook
+or fake one, and it does not count as a worker failure. Keep
+`kernel.yama.ptrace_scope` at 1 or higher, and do not run other services
+as `nobody`, on a host that relies on this check. The one-shot `scan --check-hooks`
+treats a worker failure as inconclusive. The periodic check counts
+worker-failed passes separately from the Vulkan check: in
+`AC_PRIVSEP=auto` mode three consecutive failed passes switch it to
+in-process parsing with a loud warning, and the first pass with at least
+one valid reply and no worker failure switches it back (the same rule
+as the Vulkan pass). A worker failure for one library file does not
+stop the worker being tried for the process's other files (a second copy
+of the same library included) or for other processes, up to three
+failures per pass; the next pass then starts at the first process that
+cap skipped and that is still protected, so successive passes reach
+every process. A process that uses up all three failures by itself is
+not started from again; its files past the third stay inconclusive while
+the first three keep failing in the worker (in `auto` mode, until the
+in-process fallback). Shutdown never
+counts as a worker failure or a recovery. `AC_PRIVSEP=required` never falls
+back. This counter is logged only; it is not yet in the record
+`anticheat status` reads.
+
 Known blind spot, not a bug: this catches in-place byte patching of the
 exported function, not a cheat that intercepts the call via `LD_PRELOAD`
 symbol interposition or a malicious Vulkan layer — those never touch the
@@ -468,7 +520,9 @@ and unrecognized values fail safe toward isolation. Two plain facts about
 the worker identity: uid/gid 65534 is the shared conventional `nobody`
 identity, not a unique dedicated account — the isolation comes from zero
 capabilities, seccomp, and the post-exec non-dumpable flag (which blocks
-same-uid ptrace), not from uid uniqueness; and the installed daemon binary
+new same-uid ptrace attaches once the worker has set it; see the tracing
+limit in the render-hook section for the moment before that), not from uid
+uniqueness; and the installed daemon binary
 must be world-executable (mode `0755`, as `make install` and the packages
 install it), because the worker `fexecve`s it as uid 65534 after dropping
 privileges — a `0700` install makes the probe fail with `EACCES`; in

@@ -124,6 +124,15 @@ static int ac_privsep_state_read_current(char *mode_buf, size_t mode_bufsz,
                                          int *current_out);
 static const char *ac_privsep_mode_str(void);
 static void ac_privsep_reset_for_test(void);
+/* #161 ELF symbol worker (implementation alongside the Vulkan worker). */
+struct ac_elf_loc;
+static int ac_elf_find_symbol_routed(int pid, int fd, const char *symbol,
+                                     struct ac_elf_loc *loc,
+                                     uint64_t *size_out);
+static void ac_elf_render_pass_begin(void);
+static unsigned int ac_elf_render_pass_start(const struct ac_prot_list *pl);
+static void ac_elf_render_pass_end(void);
+static void ac_privsep_worker_dispatch(int argc, char **argv);
 
 /* ------------------------------------------------------------------ */
 /* helpers                                                             */
@@ -1603,7 +1612,7 @@ static int load_render_reference(int pid, const struct ac_render_map *m,
         if (fl >= 0)
             (void)fcntl(fd, F_SETFL, fl & ~O_NONBLOCK);
     }
-    if (elf_find_symbol_offset(fd, symbol, loc, &size) != 0) {
+    if (ac_elf_find_symbol_routed(pid, fd, symbol, loc, &size) != 0) {
         close(fd);
         return -1;
     }
@@ -1960,8 +1969,11 @@ static int render_lib_name_matches(const char *base, const char *soname,
  * into memory -- same "don't build a big buffer you don't need"
  * discipline as the rest of this file. results[] must have
  * AC_RENDER_APIS_COUNT entries, index-aligned with AC_RENDER_APIS[].
- * Returns 0 on success, -1 on ioctl failure. */
-static int find_render_lib_maps(int pid, struct ac_lib_result *results,
+ * A nonzero expect_start names the process instance the caller means:
+ * a snapshot of a task with another start time (the pid was reused) is
+ * refused.  Returns 0 on success, -1 on ioctl failure or refusal. */
+static int find_render_lib_maps(int pid, unsigned long long expect_start,
+                                struct ac_lib_result *results,
                                 unsigned long long *starttime)
 {
     struct ac_scan_begin b;
@@ -1980,7 +1992,7 @@ static int find_render_lib_maps(int pid, struct ac_lib_result *results,
     b.emit_events = 0;
     if (ioctl(dev_fd, AC_IOCTL_SCAN_BEGIN, &b) < 0)
         return -1;
-    if (b.starttime == 0) {
+    if (b.starttime == 0 || (expect_start && b.starttime != expect_start)) {
         (void)ioctl(dev_fd, AC_IOCTL_SCAN_END, NULL);
         errno = EAGAIN;
         return -1;
@@ -2041,8 +2053,11 @@ static int find_render_lib_maps(int pid, struct ac_lib_result *results,
  * rendering API), -1 (inconclusive), 0 (clean), or 1 (hooked); libpaths[]
  * (same length, each AC_VMA_PATH bytes) is filled on any non-(-2)
  * status. A library not found in a truncated VMA snapshot is -1, not
- * -2: its mapping may just be past the cut-off. */
-static void render_hook_statuses_for(int pid, int *statuses,
+ * -2: its mapping may just be past the cut-off. expect_start is the start
+ * time of the instance to check, or 0 to check whatever holds the pid
+ * now; if another process has taken the pid, every status is -1. */
+static void render_hook_statuses_for(int pid, unsigned long long expect_start,
+                                      int *statuses,
                                       char libpaths[][AC_VMA_PATH])
 {
     struct ac_lib_result *results;
@@ -2058,7 +2073,7 @@ static void render_hook_statuses_for(int pid, int *statuses,
     results = calloc(AC_RENDER_APIS_COUNT, sizeof(*results));
     if (!results)
         return;
-    if (find_render_lib_maps(pid, results, &starttime) == 0) {
+    if (find_render_lib_maps(pid, expect_start, results, &starttime) == 0) {
         for (k = 0; k < AC_RENDER_APIS_COUNT; k++) {
             if (results[k].n == 0)
                 statuses[k] = results[k].incomplete ? -1 : -2;
@@ -2112,7 +2127,7 @@ static int check_render_hooks(int pid)
     int hooked = 0;
     unsigned int i;
 
-    render_hook_statuses_for(pid, statuses, libpaths);
+    render_hook_statuses_for(pid, 0, statuses, libpaths);
     for (i = 0; i < AC_RENDER_APIS_COUNT; i++) {
         if (print_render_hook_result(pid, AC_RENDER_APIS[i].label,
                                       AC_RENDER_APIS[i].symbol,
@@ -2133,17 +2148,36 @@ static int check_render_hooks(int pid)
 static void check_render_hooks_periodic(void)
 {
     struct ac_prot_list pl;
-    unsigned int i, j;
+    unsigned long long starts[AC_MAX_PROTS];
+    unsigned int i, j, k, start;
 
     memset(&pl, 0, sizeof(pl));
     if (ioctl(dev_fd, AC_IOCTL_LIST_PROTECTED, &pl) < 0)
         return;
     pl.count = clamp_prot_count(pl.count);
-    for (i = 0; i < pl.count; i++) {
+    /* Note which process each listed pid is now, before any worker
+     * exchange: the waits for earlier entries leave time for a later one
+     * to exit and its pid to be reused, and a finding in the successor
+     * must not be reported under the listed process's name. */
+    for (i = 0; i < pl.count; i++)
+        if (ac_proc_start_time(pl.items[i].pid, &starts[i]) != 0)
+            starts[i] = 0;
+    /* One render-hook pass for the ELF worker's failure policy (#161).
+     * It starts where a capped previous pass stopped trying the
+     * worker, so every process is reached over successive passes. */
+    ac_elf_render_pass_begin();
+    start = ac_elf_render_pass_start(&pl);
+    /* SIGTERM ends the pass between processes, so shutdown never waits
+     * on worker exchanges for the remaining targets. */
+    for (k = 0; k < pl.count && !g_stop; k++) {
         int statuses[AC_RENDER_APIS_COUNT];
         char libpaths[AC_RENDER_APIS_COUNT][AC_VMA_PATH];
 
-        render_hook_statuses_for(pl.items[i].pid, statuses, libpaths);
+        i = (start + k) % pl.count;
+        if (starts[i] == 0)
+            continue;   /* already gone, or its identity is unreadable */
+        render_hook_statuses_for(pl.items[i].pid, starts[i], statuses,
+                                 libpaths);
         for (j = 0; j < AC_RENDER_APIS_COUNT; j++) {
             if (statuses[j] == 1)
                 logmsg(LOG_CRIT, "pid %d (%s): render hook detected in %s "
@@ -2153,6 +2187,7 @@ static void check_render_hooks_periodic(void)
                        AC_RENDER_APIS[j].symbol);
         }
     }
+    ac_elf_render_pass_end();
 }
 
 /* Overridable the same way AC_BASELINE_CHECK_INTERVAL is, so test.sh can
@@ -5389,8 +5424,10 @@ static int ac_vklayer_worker_main(int sock_fd)
     /* FIRST: execve resets PR_SET_DUMPABLE, so the pre-exec call in the
      * parent-side child protected nothing.  Re-apply it here, before
      * the fd gate, seccomp, or any input: a non-dumpable worker cannot
-     * be ptrace'd by same-uid (nobody) processes, and its /proc/<pid>
-     * directory is root-owned as the observable effect. */
+     * be newly ptrace'd by same-uid (nobody) processes, and its
+     * /proc/<pid> directory is root-owned as the observable effect.  A
+     * tracer that attached between execve and this call stays attached;
+     * see AC_WORKER_UID in ac_worker.h. */
     if (prctl(PR_SET_DUMPABLE, 0, 0, 0, 0) < 0)
         _exit(126);
     if (!ac_worker_fd_valid(sock_fd))
@@ -5690,7 +5727,7 @@ static int ac_vklayer_worker_scan(const char *json, size_t json_len,
 out:
     if (sock >= 0)
         close(sock);
-    ac_worker_reap(pid);
+    ac_worker_reap(pid, AC_VKLAYER_WORKER_CMD);
     return result;
 }
 
@@ -5845,7 +5882,7 @@ static int ac_vklayer_worker_batch_scan(
         int saved = errno;
 
         close(sock);
-        ac_worker_reap(pid);
+        ac_worker_reap(pid, AC_VKLAYER_WORKER_CMD);
         if (rc < 0)
             errno = saved;
     }
@@ -5881,15 +5918,15 @@ static int ac_privsep_probe(void)
         g_privsep_mode = AC_PRIVSEP_MODE_UNAVAILABLE_REQUIRED;
         fprintf(stderr,
                 "ERROR: privsep unavailable (%s) but AC_PRIVSEP=required: "
-                "no monolithic fallback; Vulkan JSON worker failures will "
-                "be inconclusive\n",
+                "no monolithic fallback; Vulkan JSON and ELF worker failures "
+                "will be inconclusive\n",
                 g_privsep_probe_errno ? strerror(g_privsep_probe_errno) :
                                         "worker probe round trip failed");
     } else {
         g_privsep_mode = AC_PRIVSEP_MODE_UNAVAILABLE;
         fprintf(stderr,
                 "WARNING: privsep unavailable (%s); falling back to "
-                "monolithic Vulkan JSON parsing (detection retained, "
+                "monolithic Vulkan JSON and render-hook ELF parsing (detection retained, "
                 "isolation reduced). Set AC_PRIVSEP=required to forbid "
                 "this fallback\n",
                 g_privsep_probe_errno ? strerror(g_privsep_probe_errno) :
@@ -5945,6 +5982,468 @@ static void ac_privsep_publish_state(void)
                    "until a retry succeeds", strerror(saved));
         g_privsep_state_pending = 1;
     }
+}
+
+/* ------------------------------------------------------------------ */
+/* #34 slice 3 (#161): isolated ELF symbol worker.                     */
+/*                                                                      */
+/* elf_find_symbol_offset() parses section headers, .dynsym/.dynstr    */
+/* and program headers of a render library the *target* chose to map  */
+/* -- attacker-influenced input, parsed as root until now.  In split   */
+/* mode it runs in an ac_worker_* sandbox instead: the parent keeps    */
+/* everything else (finding the executable mappings, opening the file  */
+/* through map_files with its identity check, choosing and reading the */
+/* reference bytes, reading the target's memory) and hands the worker  */
+/* only the already-open, read-only descriptor (SCM_RIGHTS) and the    */
+/* symbol name.  The worker reads the file through pread() alone and   */
+/* replies with where the symbol lives.                                */
+/*                                                                      */
+/* Every parse failure, a missing symbol included, stays inconclusive, */
+/* exactly as in-process.                                               */
+/*                                                                      */
+/* Trust limit (#161): the parent checks the reply's shape and that    */
+/* file_off lies inside the reported segment, but it does NOT verify   */
+/* that file_off is the requested symbol.  A worker that lies can      */
+/* point the check at any other bytes of the same file: at unchanged   */
+/* code (hiding a hook on the real function) or at bytes that differ   */
+/* in memory (a false "hooked").  Accepted, because the only way to    */
+/* make a worker lie is a crafted library: each worker is a fresh      */
+/* process whose only input is that file (the symbol names are fixed   */
+/* constants), and the target controls which file it maps.  A target   */
+/* that maps a crafted library already defeats this check with no      */
+/* exploit at all -- it can carry the hook in the file itself (file    */
+/* and memory then match), or point the section headers, which the     */
+/* loader ignores, at a decoy -- so worker compromise adds no new      */
+/* evasion; what it no longer gets is code execution as root.  This    */
+/* check detects in-memory patching of an honestly mapped library.     */
+/* ------------------------------------------------------------------ */
+
+#define AC_ELF_WORKER_CMD "__ac_elf_symbol_worker"
+#define AC_ELF_WORKER_VERSION 1U
+#define AC_ELF_WORKER_KIND 0x31464c45U /* "ELF1" */
+#define AC_ELF_WORKER_SYMBOL_LEN 64
+/* A legal library can drive ~20 MiB of parser allocations (two 4 MiB
+ * string tables, 500000 symbols); 256 MiB bounds a crafted one. */
+#define AC_ELF_WORKER_AS_LIMIT (256UL * 1024UL * 1024UL)
+
+struct ac_elf_wire_in {
+    uint32_t version;
+    uint32_t kind;
+    uint32_t reserved;
+    char symbol[AC_ELF_WORKER_SYMBOL_LEN];
+};
+
+struct ac_elf_wire_out {
+    uint32_t version;
+    uint32_t kind;
+    uint32_t status;            /* 1 found, 0 not found / malformed */
+    uint32_t reserved;
+    uint64_t file_off;
+    uint64_t seg_off;
+    uint64_t seg_end;
+    uint64_t sym_size;          /* declared st_size; parent clamps */
+};
+
+/* The ELF worker's reviewed allowlist: pread() on the received
+ * descriptor, one reply write, and allocation.  The descriptor is
+ * received (recvmsg) and checked (fstat) before this is installed. */
+static int ac_elf_seccomp_install(void)
+{
+    static const int allowed[] = {
+        SYS_pread64, SYS_write, SYS_close, SYS_exit, SYS_exit_group,
+        SYS_rt_sigreturn, SYS_brk, SYS_mmap, SYS_munmap, SYS_mprotect,
+        SYS_madvise, SYS_mremap, SYS_futex, SYS_sched_yield,
+    };
+
+    return ac_worker_seccomp_install(allowed,
+                                     sizeof(allowed) / sizeof(allowed[0]));
+}
+
+static int ac_elf_symbol_valid(const char *symbol, size_t cap)
+{
+    const char *nul = memchr(symbol, '\0', cap);
+
+    return nul && nul != symbol;
+}
+
+static int ac_elf_worker_main(int sock_fd)
+{
+    struct ac_elf_wire_in in;
+    struct ac_elf_wire_out out;
+    struct ac_elf_loc loc;
+    struct stat st;
+    uint64_t size = 0;
+    ssize_t n;
+    int fd = -1;
+
+    /* Same entry order as the Vulkan worker: non-dumpable again after
+     * exec, then the fd-3-only gate.  The library descriptor arrives
+     * after the gate and is checked before seccomp; nothing from the
+     * file itself is read until the filter is installed. */
+    if (prctl(PR_SET_DUMPABLE, 0, 0, 0, 0) < 0)
+        _exit(126);
+    if (!ac_worker_fd_valid(sock_fd))
+        _exit(126);
+    memset(&in, 0, sizeof(in));
+    n = ac_worker_recv_fd(sock_fd, &in, sizeof(in), &fd);
+    if (n != (ssize_t)sizeof(in) || fd < 0)
+        _exit(1);
+    if (in.version != AC_ELF_WORKER_VERSION ||
+        in.kind != AC_ELF_WORKER_KIND || in.reserved != 0 ||
+        !ac_elf_symbol_valid(in.symbol, sizeof(in.symbol)))
+        _exit(1);
+    if (fstat(fd, &st) < 0 || !S_ISREG(st.st_mode))
+        _exit(1);
+    if (ac_elf_seccomp_install() < 0)
+        _exit(126);
+
+    memset(&loc, 0, sizeof(loc));
+    memset(&out, 0, sizeof(out));
+    out.version = AC_ELF_WORKER_VERSION;
+    out.kind = AC_ELF_WORKER_KIND;
+    if (elf_find_symbol_offset(fd, in.symbol, &loc, &size) == 0) {
+        out.status = 1;
+        out.file_off = loc.file_off;
+        out.seg_off = loc.seg_off;
+        out.seg_end = loc.seg_end;
+        out.sym_size = size;
+    }
+    if (write(sock_fd, &out, sizeof(out)) != (ssize_t)sizeof(out))
+        _exit(1);
+    (void)close(sock_fd);
+    _exit(0);
+}
+
+/* Validate every reply field before use.  A found symbol carries
+ * exactly what elf_vaddr_to_file_off() guarantees in-process,
+ * seg_off <= file_off < seg_end; positions past the end of the file
+ * are not rejected here, because the parent's own pread() of the
+ * reference then comes up short and the check is inconclusive, just
+ * as it is in-process (rejecting them would count a crafted file as
+ * a worker failure).  A no-match reply carries no fields. */
+static int ac_elf_output_valid(const struct ac_elf_wire_out *r)
+{
+    if (r->version != AC_ELF_WORKER_VERSION ||
+        r->kind != AC_ELF_WORKER_KIND || r->reserved != 0)
+        return 0;
+    if (r->status == 1)
+        return r->seg_off <= r->file_off && r->file_off < r->seg_end;
+    if (r->status == 0)
+        return r->file_off == 0 && r->seg_off == 0 && r->seg_end == 0 &&
+               r->sym_size == 0;
+    return 0;
+}
+
+/* Drive one request over an already-spawned worker socket (split out
+ * so tests can fault-inject with a fake peer).  Returns 0 found
+ * (fills *loc and *size_out), -1 not found or malformed (inconclusive
+ * content, as in-process), or -2 on any worker, transport, deadline
+ * or reply-validation failure, with errno set. */
+static int ac_elf_worker_exchange(int sock, int lib_fd, const char *symbol,
+                                  struct ac_elf_loc *loc, uint64_t *size_out)
+{
+    struct ac_elf_wire_in in;
+    struct ac_elf_wire_out out;
+    struct timespec start;
+    size_t slen = strlen(symbol);
+
+    if (slen == 0 || slen >= sizeof(in.symbol)) {
+        errno = EINVAL;
+        return -2;
+    }
+    if (clock_gettime(CLOCK_MONOTONIC, &start) < 0)
+        return -2;
+    memset(&in, 0, sizeof(in));
+    in.version = AC_ELF_WORKER_VERSION;
+    in.kind = AC_ELF_WORKER_KIND;
+    memcpy(in.symbol, symbol, slen);
+    if (ac_worker_send_fd(sock, &in, sizeof(in), lib_fd, &start,
+                          AC_WORKER_TIMEOUT_MS) < 0)
+        return -2;
+    memset(&out, 0, sizeof(out));
+    if (ac_worker_recv(sock, &out, sizeof(out), &start,
+                       AC_WORKER_TIMEOUT_MS) < 0)
+        return -2;
+    if (!ac_elf_output_valid(&out)) {
+        errno = EPROTO;
+        return -2;
+    }
+    if (out.status != 1)
+        return -1;
+    loc->file_off = out.file_off;
+    loc->seg_off = out.seg_off;
+    loc->seg_end = out.seg_end;
+    *size_out = out.sym_size;
+    return 0;
+}
+
+/* Spawn, exchange, close, bounded reap.  Same return contract as
+ * ac_elf_worker_exchange(). */
+static int ac_elf_worker_find_symbol(int lib_fd, const char *symbol,
+                                     struct ac_elf_loc *loc,
+                                     uint64_t *size_out)
+{
+    int sock = -1;
+    pid_t pid = -1;
+    int rc, saved;
+
+    if (ac_worker_spawn_limited(AC_ELF_WORKER_CMD, AC_ELF_WORKER_AS_LIMIT,
+                                &sock, &pid) < 0)
+        return -2;
+    rc = ac_elf_worker_exchange(sock, lib_fd, symbol, loc, size_out);
+    saved = errno;
+    close(sock);
+    ac_worker_reap(pid, AC_ELF_WORKER_CMD);
+    errno = saved;
+    return rc;
+}
+
+/* Test hook: the worker call the router uses. */
+static int (*g_elf_worker_find_fn)(int, const char *, struct ac_elf_loc *,
+                                   uint64_t *) = ac_elf_worker_find_symbol;
+
+/* Render-hook pass failure policy (#161): its own consecutive-failure
+ * counter, separate from the periodic Vulkan pass's g_privsep_policy,
+ * with the same rule -- a warning on every failed pass and, in auto
+ * mode only, monolithic parsing after three consecutive failed passes;
+ * a pass with at least one valid reply and no worker failure restores
+ * split parsing.  The first worker failure of a pass steps the policy
+ * once.  If that
+ * selects fallback, the rest of the pass parses in-process.  Otherwise
+ * the failure is contained to one library file of one protected
+ * process: remaining lookups in that file (device and inode) for the
+ * same symbol are inconclusive in this pass without retrying (each
+ * failure can cost the full exchange deadline), while the process's
+ * other files -- a second copy of the same library included -- and
+ * every other process still get their own worker attempt.  At most
+ * AC_ELF_PASS_MAX_FAILURES worker failures are taken per pass; past
+ * that the worker is failing broadly, and the remaining lookups follow
+ * the selected action without trying it, so a pass cannot hold the
+ * monitor loop for one exchange deadline per protected process.  The
+ * processes the cap skips are remembered in order, and the next pass
+ * starts at the first of them still protected, so a set of recurring
+ * early failures cannot leave the processes after them unchecked pass
+ * after pass.  A pass that skips nothing keeps that starting point, so
+ * the failing processes stay at the end of the order.  The cap is at
+ * least the number of render libraries, so one failing file per library
+ * never uses it up part-way through the process a pass starts at.  A
+ * process with more failing files than that can use the whole cap by
+ * itself; it is then not a process the next pass starts at, or it would
+ * use the whole cap again in every pass and nothing after it would ever
+ * be checked.  Its remaining files stay inconclusive.
+ * Shutdown (g_stop) is not a worker failure: once it is requested no
+ * new worker exchange or fallback parse starts and the policy is left
+ * as it was.
+ * Not published to privsep.state in this slice (log only; the record
+ * format changes once, with the #142 item). */
+#define AC_ELF_PASS_MAX_FAILURES 3
+_Static_assert(AC_ELF_PASS_MAX_FAILURES >= AC_RENDER_APIS_COUNT,
+               "one failing file per library must not exceed the cap");
+static struct ac_privsep_policy_state g_elf_privsep_policy;
+
+static struct {
+    int active;             /* inside check_render_hooks_periodic() */
+    int failed;             /* a worker failure already stepped policy */
+    struct {                /* the lookups that failed this pass */
+        int pid;
+        const char *symbol;
+        dev_t dev;          /* the library file it was in */
+        ino_t ino;
+    } failed_at[AC_ELF_PASS_MAX_FAILURES];
+    int failures;           /* how many: worker failures this pass */
+    int skipped[AC_MAX_PROTS];  /* processes the failure cap skipped */
+    unsigned int nskipped;
+    int action;             /* AC_PRIVSEP_POLICY_* chosen by that step */
+    int exchanged;          /* at least one valid worker reply */
+    int before_consec;
+    int before_fallback;
+} g_elf_pass;
+
+/* Processes the last capped pass skipped, in order. */
+static int g_elf_render_resume[AC_MAX_PROTS];
+static unsigned int g_elf_render_nresume;
+
+/* Index in `pl` the periodic render-hook pass starts at: the first
+ * process a capped pass skipped that is still protected, or 0. */
+static unsigned int ac_elf_render_pass_start(const struct ac_prot_list *pl)
+{
+    unsigned int i, r;
+
+    for (r = 0; r < g_elf_render_nresume; r++)
+        for (i = 0; i < pl->count; i++)
+            if (pl->items[i].pid == g_elf_render_resume[r])
+                return i;
+    return 0;
+}
+
+/* 1 if this lookup already failed in the worker during this pass. */
+static int ac_elf_render_pass_failed_at(int pid, const char *symbol,
+                                        const struct stat *st)
+{
+    int i;
+
+    for (i = 0; i < g_elf_pass.failures; i++)
+        if (g_elf_pass.failed_at[i].pid == pid &&
+            g_elf_pass.failed_at[i].dev == st->st_dev &&
+            g_elf_pass.failed_at[i].ino == st->st_ino &&
+            strcmp(g_elf_pass.failed_at[i].symbol, symbol) == 0)
+            return 1;
+    return 0;
+}
+
+/* The failure cap left a lookup for `pid` untried.  A process's lookups
+ * are consecutive, so comparing with the last entry removes repeats.  A
+ * process that used the whole cap itself had its turn. */
+static void ac_elf_render_pass_skip(int pid)
+{
+    int i;
+
+    for (i = 0; i < g_elf_pass.failures; i++)
+        if (g_elf_pass.failed_at[i].pid != pid)
+            break;
+    if (i == g_elf_pass.failures)
+        return;
+    if (g_elf_pass.nskipped > 0 &&
+        g_elf_pass.skipped[g_elf_pass.nskipped - 1] == pid)
+        return;
+    if (g_elf_pass.nskipped < AC_MAX_PROTS)
+        g_elf_pass.skipped[g_elf_pass.nskipped++] = pid;
+}
+
+static void ac_elf_render_pass_begin(void)
+{
+    memset(&g_elf_pass, 0, sizeof(g_elf_pass));
+    g_elf_pass.active = 1;
+    g_elf_pass.before_consec = g_elf_privsep_policy.consecutive_failures;
+    g_elf_pass.before_fallback = g_elf_privsep_policy.fallback_active;
+}
+
+static void ac_elf_render_pass_end(void)
+{
+    /* A pass ended by shutdown did not finish: it proves no recovery and
+     * keeps the previous resume point. */
+    if (g_stop) {
+        g_elf_pass.active = 0;
+        return;
+    }
+    if (g_elf_pass.active && !g_elf_pass.failed && g_elf_pass.exchanged) {
+        (void)ac_privsep_policy_step(&g_elf_privsep_policy,
+                                     ac_privsep_required(), 0);
+        if (g_elf_pass.before_consec > 0 || g_elf_pass.before_fallback)
+            logmsg(LOG_INFO, "privsep: ELF worker recovered; split "
+                   "render-hook parsing restored");
+    }
+    if (g_elf_pass.active && g_elf_pass.nskipped > 0) {
+        memcpy(g_elf_render_resume, g_elf_pass.skipped,
+               sizeof(g_elf_render_resume));
+        g_elf_render_nresume = g_elf_pass.nskipped;
+    }
+    g_elf_pass.active = 0;
+}
+
+/* First worker failure of a periodic pass: step the policy once and
+ * log it.  Returns the action for the rest of the pass. */
+static int ac_elf_render_pass_failed(int err)
+{
+    int action = ac_privsep_policy_step(&g_elf_privsep_policy,
+                                        ac_privsep_required(), 1);
+
+    g_elf_pass.failed = 1;
+    g_elf_pass.action = action;
+    if (action == AC_PRIVSEP_POLICY_FALLBACK && !g_elf_pass.before_fallback)
+        logmsg(LOG_ERR, "privsep: ELF worker failed %d consecutive "
+               "passes (%s); render-hook check falling back to monolithic "
+               "ELF parsing (isolation reduced)",
+               g_elf_privsep_policy.consecutive_failures, strerror(err));
+    else
+        logmsg(LOG_WARNING, "privsep: ELF worker failed (%s); render-hook "
+               "pass %s (consecutive failures %d)", strerror(err),
+               action == AC_PRIVSEP_POLICY_FALLBACK
+                   ? "continues monolithically" : "inconclusive",
+               g_elf_privsep_policy.consecutive_failures);
+    return action;
+}
+
+/* elf_find_symbol_offset() for the render-hook check, through the
+ * worker whenever privsep selects it.  Same contract as the parser:
+ * 0 found, -1 inconclusive.  Outside a periodic pass (the one-shot
+ * `scan --check-hooks`) a worker failure is simply inconclusive, like
+ * the one-shot Vulkan worker; inside one it feeds the pass policy. */
+static int ac_elf_find_symbol_routed(int pid, int fd, const char *symbol,
+                                     struct ac_elf_loc *loc,
+                                     uint64_t *size_out)
+{
+    if (ac_privsep_use_worker()) {
+        struct stat st;
+        int rc, action;
+
+        /* Shutdown requested: start no new worker exchange and no
+         * fallback parse. */
+        if (g_stop)
+            return -1;
+        if (g_elf_pass.active && g_elf_pass.failed) {
+            if (g_elf_pass.action == AC_PRIVSEP_POLICY_FALLBACK)
+                return elf_find_symbol_offset(fd, symbol, loc, size_out);
+            if (fstat(fd, &st) != 0 ||
+                ac_elf_render_pass_failed_at(pid, symbol, &st))
+                return -1;
+            if (g_elf_pass.failures >= AC_ELF_PASS_MAX_FAILURES) {
+                ac_elf_render_pass_skip(pid);
+                return -1;
+            }
+        }
+        rc = g_elf_worker_find_fn(fd, symbol, loc, size_out);
+        if (rc != -2) {
+            if (g_elf_pass.active)
+                g_elf_pass.exchanged = 1;
+            return rc;
+        }
+        /* An exchange cut short by shutdown is not a worker failure. */
+        if (!g_elf_pass.active || g_stop)
+            return -1;
+        action = g_elf_pass.failed ? g_elf_pass.action
+                                   : ac_elf_render_pass_failed(errno);
+        /* The cap check above leaves room for this entry.  A file that
+         * can't be identified still counts towards the cap. */
+        if (g_elf_pass.failures < AC_ELF_PASS_MAX_FAILURES) {
+            if (fstat(fd, &st) != 0)
+                memset(&st, 0, sizeof(st));
+            g_elf_pass.failed_at[g_elf_pass.failures].pid = pid;
+            g_elf_pass.failed_at[g_elf_pass.failures].symbol = symbol;
+            g_elf_pass.failed_at[g_elf_pass.failures].dev = st.st_dev;
+            g_elf_pass.failed_at[g_elf_pass.failures].ino = st.st_ino;
+            g_elf_pass.failures++;
+        }
+        /* Shutdown may have been requested while the failure was being
+         * logged: the in-process parse has no worker deadline. */
+        if (action != AC_PRIVSEP_POLICY_FALLBACK || g_stop)
+            return -1;
+    }
+    return elf_find_symbol_offset(fd, symbol, loc, size_out);
+}
+
+/* Hidden worker subcommands (argv[1]), shared by main() and the test
+ * binaries that re-exec themselves as workers.  Returns only when argv
+ * names no worker; a named worker never returns. */
+static void ac_privsep_worker_dispatch(int argc, char **argv)
+{
+    char *end = NULL;
+    long sock_fd;
+    int is_vk, is_elf;
+
+    if (argc != 3)
+        return;
+    is_vk = strcmp(argv[1], AC_VKLAYER_WORKER_CMD) == 0;
+    is_elf = strcmp(argv[1], AC_ELF_WORKER_CMD) == 0;
+    if (!is_vk && !is_elf)
+        return;
+    errno = 0;
+    sock_fd = strtol(argv[2], &end, 10);
+    if (errno || !end || *end != '\0' || sock_fd < 3 || sock_fd > INT_MAX)
+        _exit(126);
+    if (is_vk)
+        _exit(ac_vklayer_worker_main((int)sock_fd));
+    _exit(ac_elf_worker_main((int)sock_fd));
 }
 
 /* Scans one implicit_layer.d directory for *.json manifests, appending
@@ -10010,16 +10509,7 @@ int main(int argc, char **argv)
 
     /* Internal re-exec target.  Must run before openat2 probing, root
      * checks, logs, NSS, baselines, or any other daemon initialization. */
-    if (argc == 3 && strcmp(argv[1], AC_VKLAYER_WORKER_CMD) == 0) {
-        char *end = NULL;
-        long sock_fd;
-
-        errno = 0;
-        sock_fd = strtol(argv[2], &end, 10);
-        if (errno || !end || *end != '\0' || sock_fd < 3 || sock_fd > INT_MAX)
-            _exit(126);
-        return ac_vklayer_worker_main((int)sock_fd);
-    }
+    ac_privsep_worker_dispatch(argc, argv);   /* never returns for a worker */
 
     /* #96: probe openat2 ONCE at startup, before any threads, so a
      * container seccomp profile returning EPERM (or old kernel ENOSYS)

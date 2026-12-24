@@ -25,7 +25,13 @@
  *     the environment lookup: such a layer stays listed even when the
  *     target's environment contains the sanitized/truncated name,
  *     while an ordinary ASCII key still suppresses its layer;
- *   - prints the measured per-call round-trip cost.
+ *   - prints the measured per-call round-trip cost;
+ *   - #161 ELF symbol worker: the same ids/capabilities/fd-3-only
+ *     properties plus a 256 MiB RLIMIT_AS (the Vulkan worker stays
+ *     unlimited), its own seccomp allowlist kills forbidden calls, one
+ *     made from inside its parser included, and
+ *     real round trips equal the in-process parse (found, missing,
+ *     truncated, non-ELF) while a non-regular descriptor is refused.
  *
  * Build/run: make test/vklayer_privsep_test && sudo ./test/vklayer_privsep_test
  * (or pkexec ./test/vklayer_privsep_test where pkexec is available).
@@ -33,11 +39,34 @@
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
+#include <string.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+
+/* ELF worker canary: a file that starts with this makes the worker try a
+ * forbidden syscall as soon as its parser has read the first bytes.  The
+ * daemon source below reads through this wrapper; it changes nothing for
+ * any other file, and no other test's file starts this way. */
+#define ELF_CANARY_MAGIC "AC-ELF-WORKER-FORBIDDEN-CANARY"
+
+static ssize_t canary_pread(int fd, void *buf, size_t count, off_t off)
+{
+    ssize_t n = pread(fd, buf, count, off);
+
+    if (off == 0 && n >= (ssize_t)sizeof(ELF_CANARY_MAGIC) &&
+        memcmp(buf, ELF_CANARY_MAGIC, sizeof(ELF_CANARY_MAGIC)) == 0)
+        (void)syscall(SYS_openat, -1, "", 0, 0);
+    return n;
+}
+
 #define main ac_daemon_unused_main
+#define pread canary_pread
 #include "../src/anticheat_daemon.c"
+#undef pread
 #undef main
 
 #include <grp.h>
+#include <sys/mman.h>
 
 static int failures;
 
@@ -805,12 +834,12 @@ static void test_non_dumpable_ancestor(void)
 /* Forbidden-syscall canary in a freshly exec'd copy of this binary:
  * hidden "__ac_vklayer_test_forbidden" mode installs the worker's
  * filter, then issues the syscall.  Death must be SIGSYS. */
-static void test_forbidden_exec(long syscall_nr, const char *what)
+static void test_forbidden_exec_cmd(const char *canary, long syscall_nr,
+                                    const char *what)
 {
     char nr_arg[32];
     char *const argv_copy[] = {
-        (char *)"vklayer_privsep_test", (char *)"__ac_vklayer_test_forbidden",
-        nr_arg, NULL
+        (char *)"vklayer_privsep_test", (char *)canary, nr_arg, NULL
     };
     char *const envp_copy[] = { NULL };
     pid_t pid;
@@ -835,6 +864,11 @@ static void test_forbidden_exec(long syscall_nr, const char *what)
             return;
     }
     CHECK(WIFSIGNALED(wstatus) && WTERMSIG(wstatus) == SIGSYS, what);
+}
+
+static void test_forbidden_exec(long syscall_nr, const char *what)
+{
+    test_forbidden_exec_cmd("__ac_vklayer_test_forbidden", syscall_nr, what);
 }
 
 /* The hidden worker subcommand must refuse to run (exit 126) unless
@@ -1796,20 +1830,341 @@ static void test_batch_periodic(void)
     }
 }
 
+/* ---- #161 ELF symbol worker against the real sandbox ---- */
+
+static int elf_find_mapped_libc(char *out, size_t outsz)
+{
+    FILE *f = fopen("/proc/self/maps", "r");
+    char line[PATH_MAX + 256];
+    int found = -1;
+
+    if (!f)
+        return -1;
+    while (fgets(line, sizeof(line), f)) {
+        char *p = strchr(line, '/');
+        char *nl;
+
+        if (!p || !strstr(p, "/libc.so"))
+            continue;
+        nl = strchr(p, '\n');
+        if (nl)
+            *nl = '\0';
+        snprintf(out, outsz, "%s", p);
+        found = 0;
+        break;
+    }
+    fclose(f);
+    return found;
+}
+
+static int elf_memfd_from(int src, size_t len, int fill)
+{
+    unsigned char *buf = malloc(len);
+    int fd = -1;
+
+    if (!buf)
+        return -1;
+    if (src >= 0) {
+        if (pread(src, buf, len, 0) != (ssize_t)len)
+            goto out;
+    } else {
+        memset(buf, fill, len);
+    }
+    fd = memfd_create("ac_elf_test", MFD_CLOEXEC);
+    if (fd >= 0 && write(fd, buf, len) != (ssize_t)len) {
+        close(fd);
+        fd = -1;
+    }
+out:
+    free(buf);
+    return fd;
+}
+
+/* Worker result must equal the in-process parse: same location and
+ * size when found, "no match" (-1, never a worker failure) when the
+ * in-process parse finds nothing. */
+static int elf_parity(int fd, const char *symbol, int *mono_rc)
+{
+    struct ac_elf_loc wl, ml;
+    uint64_t ws = 0, ms = 0;
+    int mrc, wrc;
+
+    memset(&wl, 0, sizeof(wl));
+    memset(&ml, 0, sizeof(ml));
+    mrc = elf_find_symbol_offset(fd, symbol, &ml, &ms);
+    wrc = ac_elf_worker_find_symbol(fd, symbol, &wl, &ws);
+    if (mono_rc)
+        *mono_rc = mrc;
+    if (mrc == 0)
+        return wrc == 0 && wl.file_off == ml.file_off &&
+               wl.seg_off == ml.seg_off && wl.seg_end == ml.seg_end &&
+               ws == ms;
+    return wrc == -1;
+}
+
+/* #162 review: a daemon running under a tighter inherited address-space
+ * limit must keep its ELF worker working (the ceiling only lowers it). */
+static void test_elf_worker_tight_inherited_limit(void)
+{
+    char libc[PATH_MAX];
+    pid_t child;
+    int wstatus = 0;
+
+    if (elf_find_mapped_libc(libc, sizeof(libc)) != 0) {
+        CHECK(0, "locate mapped libc for the inherited-limit test");
+        return;
+    }
+    child = fork();
+    if (child == 0) {
+        const rlim_t cap = 128UL << 20;
+        struct rlimit tight;
+        struct ac_elf_loc wl, ml;
+        uint64_t ws = 0, ms = 0;
+        int fd;
+
+        /* Only ever lower what this test itself inherited. */
+        if (getrlimit(RLIMIT_AS, &tight) < 0)
+            _exit(2);
+        if (tight.rlim_max > cap)
+            tight.rlim_max = cap;
+        if (tight.rlim_cur > tight.rlim_max)
+            tight.rlim_cur = tight.rlim_max;
+        if (setrlimit(RLIMIT_AS, &tight) < 0)
+            _exit(2);
+        fd = open(libc, O_RDONLY | O_CLOEXEC);
+        if (fd < 0 || elf_find_symbol_offset(fd, "puts", &ml, &ms) != 0)
+            _exit(3);
+        if (ac_elf_worker_find_symbol(fd, "puts", &wl, &ws) != 0)
+            _exit(4);
+        _exit(wl.file_off == ml.file_off && ws == ms ? 0 : 5);
+    }
+    CHECK(child > 0 && reap_bounded(child, 10000, &wstatus, NULL) == 0 &&
+          WIFEXITED(wstatus) && WEXITSTATUS(wstatus) == 0,
+          "ELF worker still works under an inherited hard limit of at "
+          "most 128 MiB");
+}
+
+#ifdef __x86_64__
+/* The canaries that call ac_elf_seccomp_install() themselves prove what
+ * the filter blocks, not that the worker installs it before it parses.
+ * This one goes through the real dispatcher, worker and parser: the
+ * forbidden call comes from inside elf_find_symbol_offset(). */
+static void test_elf_worker_parses_under_seccomp(void)
+{
+    char content[4096] = ELF_CANARY_MAGIC;
+    struct ac_elf_loc loc;
+    uint64_t size = 0;
+    int sock = -1, wstatus = 0, rc;
+    int fd = memfd_create("ac_elf_canary", MFD_CLOEXEC);
+    pid_t pid = -1;
+
+    CHECK(fd >= 0 &&
+          write(fd, content, sizeof(content)) == (ssize_t)sizeof(content),
+          "create the ELF parser canary file");
+    if (fd < 0)
+        return;
+    CHECK(ac_worker_spawn_limited(AC_ELF_WORKER_CMD, AC_ELF_WORKER_AS_LIMIT,
+                                  &sock, &pid) == 0,
+          "spawn the ELF worker for the parser canary");
+    if (pid > 0) {
+        rc = ac_elf_worker_exchange(sock, fd, "puts", &loc, &size);
+        close(sock);
+        CHECK(reap_bounded(pid, 3000, &wstatus, NULL) == 0 &&
+              WIFSIGNALED(wstatus) && WTERMSIG(wstatus) == SIGSYS && rc == -2,
+              "a forbidden syscall inside the ELF worker's parser kills it "
+              "with SIGSYS (filter installed before parsing)");
+    }
+    close(fd);
+}
+#endif
+
+static void test_elf_worker_round_trips(void)
+{
+    int have_pipe;
+    char libc[PATH_MAX];
+    int fd, tfd, gfd, exe, mrc = -1, p[2];
+    struct ac_elf_loc loc;
+    uint64_t size = 0;
+
+    if (elf_find_mapped_libc(libc, sizeof(libc)) != 0) {
+        CHECK(0, "locate mapped libc for ELF worker round trips");
+        return;
+    }
+    fd = open(libc, O_RDONLY | O_CLOEXEC);
+    CHECK(fd >= 0, "open libc for ELF worker round trips");
+    if (fd < 0)
+        return;
+    CHECK(elf_parity(fd, "puts", &mrc) && mrc == 0,
+          "ELF worker finds puts in libc exactly as the in-process parse");
+    CHECK(elf_parity(fd, "ac_no_such_symbol_161", &mrc) && mrc != 0,
+          "missing symbol: ELF worker reports no match, as in-process");
+
+    exe = open("/proc/self/exe", O_RDONLY | O_CLOEXEC);
+    CHECK(exe >= 0 && elf_parity(exe, "puts", NULL),
+          "PIE executable (undefined puts): ELF worker matches in-process");
+    if (exe >= 0)
+        close(exe);
+
+    tfd = elf_memfd_from(fd, 4096, 0);
+    CHECK(tfd >= 0 && elf_parity(tfd, "puts", &mrc) && mrc != 0,
+          "truncated library: ELF worker reports no match, as in-process");
+    if (tfd >= 0)
+        close(tfd);
+    gfd = elf_memfd_from(-1, 8192, 0x41);
+    CHECK(gfd >= 0 && elf_parity(gfd, "puts", &mrc) && mrc != 0,
+          "non-ELF content: ELF worker reports no match, as in-process");
+    if (gfd >= 0)
+        close(gfd);
+
+    have_pipe = pipe2(p, O_CLOEXEC) == 0;
+    CHECK(have_pipe, "set up the non-regular (pipe) descriptor");
+    if (have_pipe) {
+        CHECK(ac_elf_worker_find_symbol(p[0], "puts", &loc, &size) == -2,
+              "non-regular descriptor: the ELF worker refuses it (worker "
+              "failure, never a result)");
+        close(p[0]);
+        close(p[1]);
+    }
+    close(fd);
+}
+
+/* One /proc/<pid>/limits value: "unlimited" reads as RLIM_INFINITY. */
+static int limit_field(const char **p, unsigned long long *out)
+{
+    char *end = NULL;
+
+    while (**p == ' ' || **p == '\t')
+        (*p)++;
+    if (strncmp(*p, "unlimited", 9) == 0) {
+        *out = (unsigned long long)RLIM_INFINITY;
+        *p += 9;
+        return 0;
+    }
+    *out = strtoull(*p, &end, 10);
+    if (end == *p)
+        return -1;
+    *p = end;
+    return 0;
+}
+
+static int read_limit_bytes(pid_t pid, const char *name,
+                            unsigned long long *soft,
+                            unsigned long long *hard)
+{
+    char path[64], line[256];
+    FILE *f;
+    int rc = -1;
+
+    snprintf(path, sizeof(path), "/proc/%d/limits", (int)pid);
+    f = fopen(path, "r");
+    if (!f)
+        return -1;
+    while (fgets(line, sizeof(line), f)) {
+        if (strncmp(line, name, strlen(name)) == 0) {
+            const char *p = line + strlen(name);
+
+            if (limit_field(&p, soft) == 0 && limit_field(&p, hard) == 0)
+                rc = 0;
+            break;
+        }
+    }
+    fclose(f);
+    return rc;
+}
+
+static unsigned long long min_ull(unsigned long long a, unsigned long long b)
+{
+    return a < b ? a : b;
+}
+
+static void test_elf_worker_sandbox(void)
+{
+    char status[8192];
+    unsigned long long v = 1, soft = 0, hard = 0;
+    unsigned long long want_soft, want_hard;
+    struct rlimit parent_as;
+    int sock = -1, ready = 0, tries, wstatus = 0, rc = 0;
+    pid_t pid = -1;
+
+    if (getrlimit(RLIMIT_AS, &parent_as) < 0) {
+        CHECK(0, "read the test's own RLIMIT_AS");
+        return;
+    }
+    /* The ceiling only lowers what the worker inherits. */
+    want_hard = min_ull((unsigned long long)parent_as.rlim_max,
+                        AC_ELF_WORKER_AS_LIMIT);
+    want_soft = min_ull((unsigned long long)parent_as.rlim_cur, want_hard);
+
+    CHECK(ac_worker_spawn_limited(AC_ELF_WORKER_CMD, AC_ELF_WORKER_AS_LIMIT,
+                                  &sock, &pid) == 0,
+          "spawn the ELF worker (fork + sandbox + fexecve)");
+    if (pid <= 0)
+        return;
+    /* Wait until it has exec'd and is blocked receiving its request:
+     * then fd 3 is its only descriptor. */
+    for (tries = 0; tries < 1000 && !ready; tries++) {
+        struct timespec req = { 0, 5000000L };
+
+        /* Exec'd (fd 3 alone) first, then read the status the checks
+         * below use, so it cannot predate the worker's hardening. */
+        if (proc_fd_only(pid, 3) &&
+            read_proc_status(pid, status, sizeof(status)) == 0 &&
+            status_all_ids(status, "Uid", AC_WORKER_UID))
+            ready = 1;
+        else
+            nanosleep(&req, NULL);
+    }
+    CHECK(ready, "ELF worker reaches its request wait with only fd 3 open");
+    if (ready) {
+        CHECK(status_all_ids(status, "Gid", AC_WORKER_GID),
+              "ELF worker Gid: all fields are the unprivileged worker gid");
+        rc |= status_value(status, "CapEff", 16, &v);
+        CHECK(rc == 0 && v == 0, "ELF worker CapEff: 0");
+        rc |= status_value(status, "CapPrm", 16, &v);
+        CHECK(rc == 0 && v == 0, "ELF worker CapPrm: 0");
+        rc |= status_value(status, "CapBnd", 16, &v);
+        CHECK(rc == 0 && v == 0, "ELF worker CapBnd: 0");
+        rc |= status_value(status, "NoNewPrivs", 10, &v);
+        CHECK(rc == 0 && v == 1, "ELF worker NoNewPrivs: 1");
+        CHECK(read_limit_bytes(pid, "Max address space", &soft, &hard) == 0 &&
+              soft == want_soft && hard == want_hard,
+              "ELF worker address space capped at 256 MiB without raising "
+              "the inherited limits");
+    }
+    close(sock);
+    CHECK(reap_bounded(pid, 3000, &wstatus, NULL) == 0 &&
+          WIFEXITED(wstatus) && WEXITSTATUS(wstatus) != 0,
+          "ELF worker with no request exits non-zero and is reaped");
+
+    /* The Vulkan worker keeps an unlimited address space. */
+    sock = -1;
+    pid = spawn_blocked_worker(&sock);
+    CHECK(pid > 0, "spawn the Vulkan worker for the address-space check");
+    if (pid > 0) {
+        ready = 0;
+        for (tries = 0; tries < 1000 && !ready; tries++) {
+            struct timespec req = { 0, 5000000L };
+
+            if (proc_fd_only(pid, 3))
+                ready = 1;
+            else
+                nanosleep(&req, NULL);
+        }
+        CHECK(ready &&
+              read_limit_bytes(pid, "Max address space", &soft, &hard) == 0 &&
+              soft == (unsigned long long)parent_as.rlim_cur &&
+              hard == (unsigned long long)parent_as.rlim_max,
+              "Vulkan worker inherits the address-space limit unchanged");
+        close(sock);
+        reap_bounded(pid, 3000, &wstatus, NULL);
+    }
+}
+
 int main(int argc, char **argv)
 {
     /* Hidden subcommands first, before any test/probe work: the worker
      * re-exec target, and the forbidden-syscall canary target. */
-    if (argc == 3 && strcmp(argv[1], AC_VKLAYER_WORKER_CMD) == 0) {
-        char *end = NULL;
-        long sock_fd;
-
-        errno = 0;
-        sock_fd = strtol(argv[2], &end, 10);
-        if (errno || !end || *end != '\0' || sock_fd < 3 || sock_fd > INT_MAX)
-            _exit(126);
-        return ac_vklayer_worker_main((int)sock_fd);
-    }
+    ac_privsep_worker_dispatch(argc, argv);   /* never returns for a worker */
     if (argc == 3 && strcmp(argv[1], "__ac_vklayer_test_forbidden") == 0) {
         char *end = NULL;
         long nr;
@@ -1822,6 +2177,19 @@ int main(int argc, char **argv)
             _exit(125);
         (void)syscall((int)nr, 0, 0, 0, 0, 0, 0);
         _exit(126);     /* forbidden call returned instead of killing */
+    }
+    if (argc == 3 && strcmp(argv[1], "__ac_elf_test_forbidden") == 0) {
+        char *end = NULL;
+        long nr;
+
+        errno = 0;
+        nr = strtol(argv[2], &end, 10);
+        if (errno || !end || *end != '\0')
+            _exit(125);
+        if (ac_elf_seccomp_install() < 0)
+            _exit(125);
+        (void)syscall((int)nr, 0, 0, 0, 0, 0, 0);
+        _exit(126);
     }
 
     if (geteuid() != 0) {
@@ -1841,6 +2209,14 @@ int main(int argc, char **argv)
                         "x32-bit syscall kills worker with SIGSYS");
     test_forbidden_exec(SYS_socket,
                         "socket syscall kills worker with SIGSYS");
+    test_forbidden_exec_cmd("__ac_elf_test_forbidden", SYS_openat,
+                            "ELF worker: openat kills with SIGSYS");
+    test_forbidden_exec_cmd("__ac_elf_test_forbidden", SYS_recvmsg,
+                            "ELF worker: recvmsg after seccomp kills with SIGSYS");
+    test_forbidden_exec_cmd("__ac_elf_test_forbidden",
+                            (long)SYS_pread64 | __X32_SYSCALL_BIT,
+                            "ELF worker: x32-bit pread64 kills with SIGSYS");
+    test_elf_worker_parses_under_seccomp();
 #endif
     test_worker_entry_refusal();
     test_hung_worker();
@@ -1851,6 +2227,9 @@ int main(int argc, char **argv)
     test_leaked_fd_round_trip();
     test_closed_stdio_round_trip();
     test_timing();
+    test_elf_worker_sandbox();
+    test_elf_worker_round_trips();
+    test_elf_worker_tight_inherited_limit();
 
     if (failures) {
         fprintf(stderr, "%d check(s) failed\n", failures);
