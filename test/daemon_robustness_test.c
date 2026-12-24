@@ -1274,7 +1274,7 @@ static void test_vklayer_reap_slots(void)
 }
 
 /* #162: each worker kind has its own full quota.  Stuck workers of one
- * kind neither block the other kind's spawn nor lower its admission
+ * kind neither block another kind's spawn nor lower its admission
  * threshold below the sixteen the Vulkan worker had alone. */
 static void test_worker_reap_slots_per_kind(void)
 {
@@ -1292,7 +1292,7 @@ static void test_worker_reap_slots_per_kind(void)
         if (stuck[i] < 0)
             all_forked = 0;
     }
-    CHECK(all_forked, "fork thirty-two stopped children for the per-kind test");
+    CHECK(all_forked, "fork stopped children for the per-kind test");
     if (all_forked) {
         for (i = 0; i < AC_WORKER_MAX_STALE; i++) {
             g_ac_worker_stale_pids[i] = stuck[i];
@@ -1301,12 +1301,19 @@ static void test_worker_reap_slots_per_kind(void)
         CHECK(!ac_worker_stale_slot_free_for(AC_ELF_WORKER_CMD) &&
               ac_worker_stale_slot_free_for(AC_VKLAYER_WORKER_CMD),
               "sixteen stuck ELF workers block only ELF spawns");
-        for (i = AC_WORKER_MAX_STALE; i < AC_WORKER_STALE_SLOTS - 1; i++) {
+        for (i = AC_WORKER_MAX_STALE; i < 2 * AC_WORKER_MAX_STALE; i++) {
+            g_ac_worker_stale_pids[i] = stuck[i];
+            g_ac_worker_stale_kind[i] = AC_ENV_WORKER_CMD;
+        }
+        CHECK(!ac_worker_stale_slot_free_for(AC_ENV_WORKER_CMD) &&
+              ac_worker_stale_slot_free_for(AC_VKLAYER_WORKER_CMD),
+              "sixteen stuck environ workers block only environ spawns");
+        for (i = 2 * AC_WORKER_MAX_STALE; i < AC_WORKER_STALE_SLOTS - 1; i++) {
             g_ac_worker_stale_pids[i] = stuck[i];
             g_ac_worker_stale_kind[i] = AC_VKLAYER_WORKER_CMD;
         }
         CHECK(ac_worker_stale_slot_free_for(AC_VKLAYER_WORKER_CMD),
-              "with the ELF quota full, fifteen stuck Vulkan workers still "
+              "with the other quotas full, fifteen stuck Vulkan workers still "
               "admit a Vulkan spawn (threshold unchanged at sixteen)");
         i = AC_WORKER_STALE_SLOTS - 1;
         g_ac_worker_stale_pids[i] = stuck[i];
@@ -1320,6 +1327,7 @@ static void test_worker_reap_slots_per_kind(void)
         ac_worker_reap_stale();
         CHECK(ac_worker_stale_slot_free_for(AC_ELF_WORKER_CMD) &&
               !ac_worker_stale_slot_free_for(AC_VKLAYER_WORKER_CMD) &&
+              !ac_worker_stale_slot_free_for(AC_ENV_WORKER_CMD) &&
               g_ac_worker_stale_kind[0] == NULL,
               "a reaped slot returns to its own kind's quota only");
     }
@@ -1352,6 +1360,9 @@ static void test_layer_env_verdict(void)
         { -1,  EACCES, 0, AC_LAYER_ACTIVE,       "EACCES -> active, not hidden" },
         { -1, EMSGSIZE, 0, AC_LAYER_ACTIVE,      "oversized environ, no match -> active" },
         { -1, EMSGSIZE, 1, AC_LAYER_DISABLED,    "oversized environ, match in prefix -> disabled" },
+        { -2,  EAGAIN, 0, AC_LAYER_ACTIVE,       "worker failure with EAGAIN -> active, not skipped" },
+        { -2,  ESRCH,  0, AC_LAYER_ACTIVE,       "worker failure with ESRCH -> active, not skipped" },
+        { -2, EMSGSIZE, 1, AC_LAYER_ACTIVE,      "worker failure with EMSGSIZE -> never disabled" },
     };
     size_t i;
 
@@ -4637,6 +4648,920 @@ static void test_render_pass_pid_reuse(void)
     ac_set_start_time_reader(NULL);
 }
 
+/* --- isolated environ worker (#163) --------------------------------- */
+
+enum fake_env_mode {
+    FV_OK, FV_TRUNC, FV_EMPTY, FV_ERROR, FV_REPEAT,
+    FV_BAD_VERSION, FV_BAD_KIND, FV_BAD_MODE, FV_BAD_RESERVED,
+    FV_BAD_STATUS, FV_ZERO_STATUS, FV_ERR_ON_COMPLETE, FV_ERR_ZERO,
+    FV_ERR_HUGE, FV_ERR_EMSGSIZE, FV_ERR_ENODATA, FV_FOUND_ON_EMPTY,
+    FV_FOUND_ON_ERROR, FV_BAD_FOUND, FV_PAST_NNAMES,
+    FV_NO_NUL, FV_ZERO_OCC, FV_BAD_TRUNC, FV_ENTRY_RESERVED,
+    FV_NOTFOUND_VALUE, FV_NOTFOUND_OCC,
+    FV_SHORT, FV_OVERSIZE, FV_CLOSE, FV_SILENT
+};
+
+/* The names every fake exchange asks for, with one rule of each kind. */
+static const char *const FV_NAMES[3] = { "FV_FIRST", "FV_LAST", "FV_ALL" };
+
+static void fake_env_queries(struct ac_environ_query *q)
+{
+    unsigned int i;
+
+    memset(q, 0, 3 * sizeof(*q));
+    for (i = 0; i < 3; i++)
+        q[i].name = FV_NAMES[i];
+    q[1].last_wins = 1;
+    q[2].collect_all = 1;
+}
+
+/* Fake worker: checks the request exactly as the real one would see it,
+ * then answers per mode.  Exit 0 = the request was right. */
+static void fake_env_peer(int sock, enum fake_env_mode mode, int presence)
+{
+    struct ac_env_wire_req in;
+    struct ac_env_wire_name nm[4];
+    union {
+        struct ac_env_wire_hdr hdr;
+        struct ac_env_wire_values v;
+        struct ac_env_wire_presence p;
+        unsigned char raw[sizeof(struct ac_env_wire_values) + 8];
+    } out;
+    size_t len = presence ? sizeof(out.p) : sizeof(out.v);
+    struct stat st;
+    unsigned int i;
+    int fd = -1;
+
+    if (ac_worker_recv_fd(sock, &in, sizeof(in), &fd) != (ssize_t)sizeof(in) ||
+        fstat(fd, &st) < 0 || !S_ISREG(st.st_mode) ||
+        in.version != AC_ENV_WORKER_VERSION ||
+        in.kind != AC_ENV_WORKER_KIND || in.reserved != 0 ||
+        in.nnames != 3 ||
+        in.mode != (uint32_t)(presence ? AC_ENV_PRESENCE : AC_ENV_VALUES))
+        _exit(3);
+    if (read(sock, nm, sizeof(nm)) != (ssize_t)(3 * sizeof(nm[0])))
+        _exit(3);
+    for (i = 0; i < 3; i++)
+        if (nm[i].rule != i || strcmp(nm[i].name, FV_NAMES[i]) != 0)
+            _exit(3);
+
+    memset(&out, 0, sizeof(out));
+    out.hdr.version = AC_ENV_WORKER_VERSION;
+    out.hdr.kind = AC_ENV_WORKER_KIND;
+    out.hdr.mode = in.mode;
+    out.hdr.status = AC_ENV_READ_COMPLETE;
+    if (presence) {
+        out.p.found[1] = 1;
+    } else {
+        out.v.val[1].found = 1;
+        out.v.val[1].occurrences = 1;
+        strcpy(out.v.val[1].value, "/tmp/x.so");
+    }
+#define FV_CLEAR_MATCHES() \
+    memset(out.raw + sizeof(out.hdr), 0, sizeof(out) - sizeof(out.hdr))
+    switch (mode) {
+    case FV_OK:
+        break;
+    case FV_TRUNC:
+        out.hdr.status = AC_ENV_READ_TRUNCATED;
+        break;
+    case FV_EMPTY:
+        FV_CLEAR_MATCHES();
+        out.hdr.status = AC_ENV_READ_EMPTY;
+        break;
+    case FV_ERROR:
+        FV_CLEAR_MATCHES();
+        out.hdr.status = AC_ENV_READ_ERROR;
+        out.hdr.err = EACCES;
+        break;
+    case FV_REPEAT:
+        out.v.val[1].occurrences = 7;
+        out.v.val[1].truncated = 1;
+        break;
+    case FV_BAD_VERSION:
+        out.hdr.version++;
+        break;
+    case FV_BAD_KIND:
+        out.hdr.kind = AC_ELF_WORKER_KIND;
+        break;
+    case FV_BAD_MODE:
+        out.hdr.mode ^= 3;
+        break;
+    case FV_BAD_RESERVED:
+        out.hdr.reserved = 1;
+        break;
+    case FV_BAD_STATUS:
+        out.hdr.status = AC_ENV_READ_ERROR + 1;
+        break;
+    case FV_ZERO_STATUS:
+        FV_CLEAR_MATCHES();
+        out.hdr.status = 0;
+        break;
+    case FV_ERR_ON_COMPLETE:
+        out.hdr.err = EIO;
+        break;
+    case FV_ERR_ZERO:
+    case FV_ERR_HUGE:
+    case FV_ERR_EMSGSIZE:
+    case FV_ERR_ENODATA:
+        FV_CLEAR_MATCHES();
+        out.hdr.status = AC_ENV_READ_ERROR;
+        out.hdr.err = mode == FV_ERR_ZERO ? 0 : mode == FV_ERR_HUGE ? 4096 :
+                      mode == FV_ERR_EMSGSIZE ? EMSGSIZE : ENODATA;
+        break;
+    case FV_FOUND_ON_EMPTY:
+        out.hdr.status = AC_ENV_READ_EMPTY;
+        break;
+    case FV_FOUND_ON_ERROR:
+        out.hdr.status = AC_ENV_READ_ERROR;
+        out.hdr.err = EIO;
+        break;
+    case FV_BAD_FOUND:
+        if (presence)
+            out.p.found[1] = 2;
+        else
+            out.v.val[1].found = 2;
+        break;
+    case FV_PAST_NNAMES:
+        if (presence)
+            out.p.found[3] = 1;
+        else
+            out.v.val[3] = out.v.val[1];
+        break;
+    case FV_NO_NUL:
+        memset(out.v.val[1].value, 'a', sizeof(out.v.val[1].value));
+        break;
+    case FV_ZERO_OCC:
+        out.v.val[1].occurrences = 0;
+        break;
+    case FV_BAD_TRUNC:
+        out.v.val[1].truncated = 2;
+        break;
+    case FV_ENTRY_RESERVED:
+        out.v.val[1].reserved = 1;
+        break;
+    case FV_NOTFOUND_VALUE:
+        out.v.val[0].value[9] = 'x';
+        break;
+    case FV_NOTFOUND_OCC:
+        out.v.val[0].occurrences = 1;
+        break;
+    case FV_SHORT:
+        len -= 8;
+        break;
+    case FV_OVERSIZE:
+        len += 8;
+        break;
+    case FV_CLOSE:
+        _exit(0);
+    case FV_SILENT:
+        /* Blocks until the parent closes its end. */
+        _exit(read(sock, nm, sizeof(nm)) == 0 ? 0 : 5);
+    }
+#undef FV_CLEAR_MATCHES
+    if (write(sock, &out, len) != (ssize_t)len)
+        _exit(4);
+    _exit(0);
+}
+
+static int run_fake_env(enum fake_env_mode mode, int presence, int env_fd,
+                        struct ac_environ_query *q, int *err_out,
+                        int *peer_ok)
+{
+    int sv[2], rc, wstatus = 0;
+    pid_t pid;
+
+    *peer_ok = 0;
+    fake_env_queries(q);
+    /* Results of an earlier use must not survive a failure. */
+    q[0].found = q[1].found = q[2].found = 1;
+    q[0].occurrences = 9;
+    strcpy(q[0].value, "stale");
+    if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sv) < 0)
+        return -99;
+    pid = fork();
+    if (pid == 0) {
+        close(sv[0]);
+        fake_env_peer(sv[1], mode, presence);
+    }
+    close(sv[1]);
+    if (pid < 0) {
+        close(sv[0]);
+        return -99;
+    }
+    errno = 0;
+    rc = ac_env_worker_exchange(sv[0], env_fd, q, 3,
+                                presence ? AC_ENV_PRESENCE : AC_ENV_VALUES);
+    *err_out = errno;
+    close(sv[0]);
+    while (waitpid(pid, &wstatus, 0) < 0 && errno == EINTR)
+        ;
+    *peer_ok = WIFEXITED(wstatus) && WEXITSTATUS(wstatus) == 0;
+    return rc;
+}
+
+static int env_queries_empty(const struct ac_environ_query *q, unsigned int n)
+{
+    unsigned int i;
+
+    for (i = 0; i < n; i++)
+        if (q[i].found || q[i].truncated || q[i].occurrences ||
+            q[i].value[0])
+            return 0;
+    return 1;
+}
+
+static void test_env_worker_exchange(void)
+{
+    static const struct {
+        enum fake_env_mode mode;
+        int values_only;
+        const char *what;
+    } bad[] = {
+        { FV_BAD_VERSION, 0, "wrong version" },
+        { FV_BAD_KIND, 0, "wrong kind" },
+        { FV_BAD_MODE, 0, "the other mode" },
+        { FV_BAD_RESERVED, 0, "a reserved header field set" },
+        { FV_BAD_STATUS, 0, "an unknown status" },
+        { FV_ZERO_STATUS, 0, "status zero" },
+        { FV_ERR_ON_COMPLETE, 0, "an errno on a complete read" },
+        { FV_ERR_ZERO, 0, "a read error without an errno" },
+        { FV_ERR_HUGE, 0, "an errno out of range" },
+        { FV_ERR_EMSGSIZE, 0, "EMSGSIZE as a read error" },
+        { FV_ERR_ENODATA, 0, "ENODATA as a read error" },
+        { FV_FOUND_ON_EMPTY, 0, "a match in an empty environ" },
+        { FV_FOUND_ON_ERROR, 0, "a match after a read error" },
+        { FV_BAD_FOUND, 0, "a found flag that is not 0 or 1" },
+        { FV_PAST_NNAMES, 0, "a match past the requested names" },
+        { FV_NO_NUL, 1, "an unterminated value" },
+        { FV_ZERO_OCC, 1, "a match with no occurrence" },
+        { FV_BAD_TRUNC, 1, "a truncated flag that is not 0 or 1" },
+        { FV_ENTRY_RESERVED, 1, "a reserved entry field set" },
+        { FV_NOTFOUND_VALUE, 1, "value bytes on a name not found" },
+        { FV_NOTFOUND_OCC, 1, "occurrences on a name not found" },
+    };
+    struct ac_environ_query q[3];
+    char longname[AC_MANIFEST_STR_LEN + 1], msg[160];
+    int fd, rc, err = 0, ok = 0, presence, sv[2];
+    size_t i;
+
+    fd = open("/proc/self/exe", O_RDONLY | O_CLOEXEC);
+    CHECK(fd >= 0, "open a regular file to hand the fake environ worker");
+    if (fd < 0)
+        return;
+
+    rc = run_fake_env(FV_OK, 0, fd, q, &err, &ok);
+    CHECK(ok, "environ request: descriptor, names and matching rules");
+    CHECK(rc == 0 && !q[0].found && q[0].occurrences == 0 &&
+          q[0].value[0] == '\0' && q[1].found && q[1].occurrences == 1 &&
+          !q[1].truncated && strcmp(q[1].value, "/tmp/x.so") == 0 &&
+          !q[2].found, "valid values reply fills exactly what was found");
+    rc = run_fake_env(FV_REPEAT, 0, fd, q, &err, &ok);
+    CHECK(rc == 0 && q[1].occurrences == 7 && q[1].truncated,
+          "occurrence count and cut flag come back");
+    rc = run_fake_env(FV_OK, 1, fd, q, &err, &ok);
+    CHECK(rc == 0 && ok && !q[0].found && q[1].found && !q[2].found,
+          "valid presence reply fills the found flags");
+
+    for (presence = 0; presence < 2; presence++) {
+        rc = run_fake_env(FV_TRUNC, presence, fd, q, &err, &ok);
+        CHECK(rc == -1 && err == EMSGSIZE && q[1].found,
+              "cut-off environ: -1/EMSGSIZE with its matches kept");
+        rc = run_fake_env(FV_EMPTY, presence, fd, q, &err, &ok);
+        CHECK(rc == -1 && err == ENODATA && env_queries_empty(q, 3),
+              "empty environ: -1/ENODATA");
+        rc = run_fake_env(FV_ERROR, presence, fd, q, &err, &ok);
+        CHECK(rc == -1 && err == EACCES && env_queries_empty(q, 3),
+              "read error in the worker: -1 with its errno");
+        for (i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+            if (presence && bad[i].values_only)
+                continue;
+            rc = run_fake_env(bad[i].mode, presence, fd, q, &err, &ok);
+            snprintf(msg, sizeof(msg), "%s reply with %s is a worker "
+                     "failure with no results",
+                     presence ? "presence" : "values", bad[i].what);
+            CHECK(rc == -2 && err == EPROTO && ok &&
+                  env_queries_empty(q, 3), msg);
+        }
+        /* Transport errors that share an errno with a content result. */
+        rc = run_fake_env(FV_OVERSIZE, presence, fd, q, &err, &ok);
+        CHECK(rc == -2 && err == EMSGSIZE && env_queries_empty(q, 3),
+              "oversized reply is a worker failure, not a cut-off environ");
+        rc = run_fake_env(FV_SHORT, presence, fd, q, &err, &ok);
+        CHECK(rc == -2 && err == EIO && env_queries_empty(q, 3),
+              "short reply is a worker failure");
+        rc = run_fake_env(FV_CLOSE, presence, fd, q, &err, &ok);
+        CHECK(rc == -2 && env_queries_empty(q, 3),
+              "closing without a reply is a worker failure");
+    }
+    {
+        struct timespec t0, t1;
+        long ms;
+
+        clock_gettime(CLOCK_MONOTONIC, &t0);
+        rc = run_fake_env(FV_SILENT, 0, fd, q, &err, &ok);
+        clock_gettime(CLOCK_MONOTONIC, &t1);
+        ms = (t1.tv_sec - t0.tv_sec) * 1000 +
+             (t1.tv_nsec - t0.tv_nsec) / 1000000;
+        CHECK(rc == -2 && ms >= AC_WORKER_TIMEOUT_MS - 50 &&
+              ms < AC_WORKER_TIMEOUT_MS + 2000,
+              "a silent worker is a failure at the shared deadline");
+    }
+
+    /* Requests the worker would refuse are not sent. */
+    if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sv) == 0) {
+        static struct ac_environ_query many[AC_ENV_MAX_PRESENCE + 1];
+
+        errno = 0;
+        CHECK(ac_env_worker_exchange(sv[0], fd, q, 0, AC_ENV_VALUES) == -2 &&
+              errno == EINVAL, "a request without names is refused");
+        errno = 0;
+        CHECK(ac_env_worker_exchange(sv[0], fd, many, AC_ENV_MAX_VALUES + 1,
+                                     AC_ENV_VALUES) == -2 && errno == EINVAL,
+              "too many names for a values request are refused");
+        errno = 0;
+        CHECK(ac_env_worker_exchange(sv[0], fd, many, AC_ENV_MAX_PRESENCE + 1,
+                                     AC_ENV_PRESENCE) == -2 &&
+              errno == EINVAL,
+              "too many names for a presence request are refused");
+        memset(longname, 'a', sizeof(longname) - 1);
+        longname[sizeof(longname) - 1] = '\0';
+        fake_env_queries(q);
+        q[1].name = longname;
+        errno = 0;
+        CHECK(ac_env_worker_exchange(sv[0], fd, q, 3, AC_ENV_PRESENCE) == -2 &&
+              errno == EINVAL, "an over-long name is refused, not cut");
+        q[1].name = "";
+        errno = 0;
+        CHECK(ac_env_worker_exchange(sv[0], fd, q, 3, AC_ENV_PRESENCE) == -2 &&
+              errno == EINVAL, "an empty name is refused");
+        close(sv[0]);
+        close(sv[1]);
+    }
+    close(fd);
+}
+
+/* The worker's side of the name packets, fed directly. */
+static int recv_names_case(const void *pkt, size_t len, unsigned int nnames)
+{
+    static struct ac_env_wire_name names[AC_ENV_MAX_PRESENCE];
+    static struct ac_environ_query vars[AC_ENV_MAX_PRESENCE];
+    int sv[2], rc = -99;
+
+    if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sv) < 0)
+        return rc;
+    if (write(sv[0], pkt, len) == (ssize_t)len) {
+        close(sv[0]);
+        sv[0] = -1;
+        rc = ac_env_worker_recv_names(sv[1], names, vars, nnames);
+    }
+    if (sv[0] >= 0)
+        close(sv[0]);
+    close(sv[1]);
+    return rc;
+}
+
+static void test_env_worker_request(void)
+{
+    static struct ac_env_wire_name nm[AC_ENV_NAMES_PER_PACKET + 1];
+    struct ac_env_wire_req in = {
+        .version = AC_ENV_WORKER_VERSION, .kind = AC_ENV_WORKER_KIND,
+        .mode = AC_ENV_VALUES, .nnames = AC_ENV_MAX_VALUES,
+    }, t;
+    unsigned int i;
+
+    CHECK(ac_env_request_valid(&in), "worker accepts a full values request");
+    t = in; t.version++;
+    CHECK(!ac_env_request_valid(&t), "worker refuses another version");
+    t = in; t.kind++;
+    CHECK(!ac_env_request_valid(&t), "worker refuses another kind");
+    t = in; t.mode = 0;
+    CHECK(!ac_env_request_valid(&t), "worker refuses an unknown mode");
+    t = in; t.reserved = 1;
+    CHECK(!ac_env_request_valid(&t), "worker refuses a reserved bit");
+    t = in; t.nnames = 0;
+    CHECK(!ac_env_request_valid(&t), "worker refuses zero names");
+    t = in; t.nnames++;
+    CHECK(!ac_env_request_valid(&t), "worker refuses too many value names");
+    t = in; t.mode = AC_ENV_PRESENCE; t.nnames = AC_ENV_MAX_PRESENCE;
+    CHECK(ac_env_request_valid(&t), "worker accepts a full presence request");
+    t.nnames++;
+    CHECK(!ac_env_request_valid(&t),
+          "worker refuses too many presence names");
+
+    for (i = 0; i <= AC_ENV_NAMES_PER_PACKET; i++)
+        snprintf(nm[i].name, sizeof(nm[i].name), "N%u", i);
+    CHECK(recv_names_case(nm, 2 * sizeof(nm[0]), 2) == 0,
+          "name packet of the right size is accepted");
+    CHECK(recv_names_case(nm, sizeof(nm[0]), 2) == -1,
+          "short name packet is refused");
+    CHECK(recv_names_case(nm, 2 * sizeof(nm[0]), 1) == -1,
+          "name packet with an extra name is refused");
+    CHECK(recv_names_case(nm, sizeof(nm), AC_ENV_NAMES_PER_PACKET) == -1,
+          "name packet longer than the largest one is refused, not cut");
+    CHECK(recv_names_case(nm, AC_ENV_NAMES_PER_PACKET * sizeof(nm[0]),
+                          AC_ENV_NAMES_PER_PACKET + 1) == -1,
+          "missing last name packet is refused");
+    nm[0].rule = AC_ENV_RULE_COLLECT + 1;
+    CHECK(recv_names_case(nm, sizeof(nm[0]), 1) == -1,
+          "unknown matching rule is refused");
+    nm[0].rule = 0;
+    nm[0].name[0] = '\0';
+    CHECK(recv_names_case(nm, sizeof(nm[0]), 1) == -1,
+          "empty name is refused");
+    memset(nm[0].name, 'a', sizeof(nm[0].name));
+    CHECK(recv_names_case(nm, sizeof(nm[0]), 1) == -1,
+          "unterminated name is refused");
+}
+
+/* The indexed lookup and the plain linear one (used past
+ * AC_ENVIRON_INDEX_MAX keys) agree on random small-alphabet environs,
+ * where '=' in names, prefixes, duplicates and empty entries are common. */
+static void test_environ_index_matches_linear(void)
+{
+    static struct ac_environ_query a[24], b[AC_ENVIRON_INDEX_MAX + 1];
+    static const char alphabet[] = "AB=\0";
+    char names[24][5], env[257];
+    unsigned int seed = 163, round, i, k, matched = 0;
+    int same = 1;
+
+    for (round = 0; round < 20000 && same; round++) {
+        memset(a, 0, sizeof(a));
+        memset(b, 0, sizeof(b));
+        for (i = 0; i < 24; i++) {
+            unsigned int len = 1 + (unsigned int)rand_r(&seed) % 4;
+
+            for (k = 0; k < len; k++)
+                names[i][k] = alphabet[rand_r(&seed) % 3];
+            names[i][len] = '\0';
+            a[i].name = names[i];
+            a[i].last_wins = rand_r(&seed) % 3 == 0;
+            a[i].collect_all = !a[i].last_wins && rand_r(&seed) % 2;
+            b[i] = a[i];
+        }
+        for (; i <= AC_ENVIRON_INDEX_MAX; i++)
+            b[i].name = "unused";
+        for (k = 0; k < sizeof(env) - 1; k++)
+            env[k] = alphabet[rand_r(&seed) % 4];
+        env[k] = '\0';
+        ac_parse_environ_buf(env, k, a, 24);
+        ac_parse_environ_buf(env, k, b, AC_ENVIRON_INDEX_MAX + 1);
+        for (i = 0; i < 24 && same; i++) {
+            matched += a[i].found != 0;
+            same = a[i].found == b[i].found &&
+                   a[i].occurrences == b[i].occurrences &&
+                   a[i].truncated == b[i].truncated &&
+                   strcmp(a[i].value, b[i].value) == 0;
+        }
+    }
+    CHECK(same && matched > 1000,
+          "indexed environ lookup equals the linear one on random input");
+}
+
+/* When may a worker be given a private environ? */
+static void test_env_worker_gate(void)
+{
+    struct stat st;
+
+    memset(&st, 0, sizeof(st));
+    st.st_mode = S_IFREG | 0711;
+    CHECK(ac_env_exe_unreadable(&st, 0), "root-owned 0711 is unreadable");
+    CHECK(!ac_env_exe_unreadable(&st, 1), "an access ACL counts as readable");
+    st.st_mode = S_IFREG | 0755;
+    CHECK(!ac_env_exe_unreadable(&st, 0), "0755 is readable");
+    st.st_mode = S_IFREG | 0750;
+    CHECK(ac_env_exe_unreadable(&st, 0), "0750 with another group is not");
+    st.st_gid = AC_WORKER_GID;
+    CHECK(!ac_env_exe_unreadable(&st, 0),
+          "group-readable by the worker's group is readable");
+    st.st_mode = S_IFREG | 0711;
+    CHECK(ac_env_exe_unreadable(&st, 0),
+          "the worker's group without the read bit is unreadable");
+    st.st_uid = AC_WORKER_UID;
+    CHECK(!ac_env_exe_unreadable(&st, 0),
+          "a binary owned by the worker uid counts as readable");
+
+    CHECK(ac_env_untraceable(1, 1, 0) && ac_env_untraceable(2, -1, 0) &&
+          ac_env_untraceable(3, 0, 0), "Yama 1 or higher is enough");
+    CHECK(!ac_env_untraceable(0, 0, 0) && !ac_env_untraceable(-1, 2, 0),
+          "readable binary without Yama is traceable");
+    CHECK(ac_env_untraceable(0, 0, 1) && ac_env_untraceable(-1, 2, 1),
+          "unreadable binary is enough while suid_dumpable is not 1");
+    CHECK(!ac_env_untraceable(0, 1, 1),
+          "unreadable binary with suid_dumpable 1 is traceable");
+    CHECK(!ac_env_untraceable(0, -1, 1),
+          "unreadable suid_dumpable counts as not safe");
+}
+
+/* Injected worker and host check for the router tests. */
+static int g_fake_env_rc, g_fake_env_err, g_fake_env_calls;
+static int g_fake_env_fail_first, g_fake_env_stop, g_fake_env_untraceable;
+static int g_fake_env_gate_calls;
+
+static int fake_env_worker(int fd, struct ac_environ_query *vars,
+                           unsigned int nvars, enum ac_env_mode mode)
+{
+    (void)mode;
+    ac_environ_reset_results(vars, nvars);
+    g_fake_env_calls++;
+    if (g_fake_env_stop) {
+        g_stop = 1;
+        errno = EINTR;
+        return -2;
+    }
+    if (g_fake_env_calls <= g_fake_env_fail_first) {
+        errno = EMSGSIZE;       /* means "cut-off environ" only after -1 */
+        /* What a worker that got part-way leaves behind. */
+        (void)lseek(fd, 5, SEEK_SET);
+        return -2;
+    }
+    if (g_fake_env_rc == 0)
+        vars[0].found = 1;
+    errno = g_fake_env_err;
+    return g_fake_env_rc;
+}
+
+static int fake_env_gate(void)
+{
+    g_fake_env_gate_calls++;
+    return g_fake_env_untraceable;
+}
+
+static int env_route(int pid, int fd, struct ac_environ_query *q)
+{
+    memset(q, 0, sizeof(*q));
+    q->name = "FV_REAL";
+    return ac_environ_fd_routed(pid, fd, q, 1, AC_ENV_VALUES);
+}
+
+static void env_router_reset(int fail_first)
+{
+    memset(&g_env_privsep_policy, 0, sizeof(g_env_privsep_policy));
+    memset(&g_env_pass, 0, sizeof(g_env_pass));
+    memset(g_env_resume, 0, sizeof(g_env_resume));
+    g_fake_env_rc = 0;
+    g_fake_env_err = 0;
+    g_fake_env_calls = 0;
+    g_fake_env_stop = 0;
+    g_fake_env_fail_first = fail_first;
+    g_fake_env_untraceable = 1;
+    g_env_traceable_logged = 0;
+}
+
+/* One pass over pids 100, 200, ... */
+static int env_policy_pass(enum ac_env_user user, int fd, int npids,
+                           struct ac_environ_query *q)
+{
+    int i, rc = -9;
+
+    ac_env_pass_begin(user);
+    for (i = 1; i <= npids; i++)
+        rc = env_route(100 * i, fd, q);
+    ac_env_pass_end();
+    return rc;
+}
+
+static int g_env_log_lines;
+static void count_env_log_line(void)
+{
+    g_env_log_lines++;
+}
+
+static void test_env_router_policy(void)
+{
+    const char *saved_env = getenv(AC_PRIVSEP_ENV);
+    char *saved_copy = saved_env ? strdup(saved_env) : NULL;
+    static const char content[] = "A=1\0FV_REAL=in-process\0";
+    struct ac_environ_query q;
+    struct ac_prot_list pl;
+    unsigned int p;
+    int fd, rc, r2;
+
+    fd = memfd_create("ac_env_policy_test", MFD_CLOEXEC);
+    if (fd < 0 ||
+        write(fd, content, sizeof(content) - 1) != (ssize_t)sizeof(content) - 1) {
+        CHECK(0, "create the environ stand-in");
+        free(saved_copy);
+        return;
+    }
+    memset(&pl, 0, sizeof(pl));
+    pl.count = 6;
+    for (p = 0; p < pl.count; p++)
+        pl.items[p].pid = 100 * (int)(p + 1);
+    unsetenv(AC_PRIVSEP_ENV);
+    g_privsep_mode = AC_PRIVSEP_MODE_SPLIT;
+    g_env_worker_read_fn = fake_env_worker;
+    g_env_untraceable_fn = fake_env_gate;
+
+    /* One-shot. */
+    env_router_reset(1);
+    rc = env_route(100, fd, &q);
+    CHECK(rc == -2 && errno == EMSGSIZE && !q.found &&
+          g_env_privsep_policy.consecutive_failures == 0,
+          "one-shot environ worker failure: -2, policy untouched");
+
+    /* Fallback after three failed passes, shared by the three users. */
+    env_router_reset(1000);
+    rc = env_policy_pass(AC_ENV_USER_LD, fd, 2, &q);
+    CHECK(rc == -2 && g_fake_env_calls == 2 &&
+          g_env_privsep_policy.consecutive_failures == 1,
+          "failed environ pass: each process tried, one policy step");
+    rc = env_policy_pass(AC_ENV_USER_VK, fd, 1, &q);
+    CHECK(rc == -2 && g_env_privsep_policy.consecutive_failures == 2 &&
+          !g_env_privsep_policy.fallback_active,
+          "a failed pass of another kind continues the same count");
+    g_fake_env_calls = 0;
+    rc = env_policy_pass(AC_ENV_USER_IMPLICIT, fd, 2, &q);
+    CHECK(rc == 0 && q.found && strcmp(q.value, "in-process") == 0 &&
+          g_fake_env_calls == 1 && g_env_privsep_policy.fallback_active,
+          "third failed pass parses in-process, from the start of the file");
+    CHECK(g_privsep_policy.consecutive_failures == 0 &&
+          g_elf_privsep_policy.consecutive_failures == 0,
+          "environ failures leave the Vulkan and ELF policies alone");
+    g_fake_env_fail_first = 0;
+    rc = env_policy_pass(AC_ENV_USER_LD, fd, 1, &q);
+    CHECK(rc == 0 && q.value[0] == '\0' &&
+          g_env_privsep_policy.consecutive_failures == 0 &&
+          !g_env_privsep_policy.fallback_active,
+          "a pass with a good exchange restores the worker");
+
+    /* A content result is a healthy exchange; an empty pass is nothing. */
+    env_router_reset(0);
+    g_env_privsep_policy.consecutive_failures = 2;
+    (void)env_policy_pass(AC_ENV_USER_LD, fd, 0, &q);
+    CHECK(g_env_privsep_policy.consecutive_failures == 2,
+          "a pass without an exchange keeps the failure count");
+    g_fake_env_rc = -1;
+    g_fake_env_err = ENODATA;
+    rc = env_policy_pass(AC_ENV_USER_LD, fd, 1, &q);
+    CHECK(rc == -1 && errno == ENODATA &&
+          g_env_privsep_policy.consecutive_failures == 0,
+          "an empty environ counts as a healthy exchange");
+
+    /* Same process twice in a pass: not retried after a failure. */
+    env_router_reset(1);
+    ac_env_pass_begin(AC_ENV_USER_IMPLICIT);
+    rc = env_route(100, fd, &q);
+    r2 = env_route(100, fd, &q);
+    CHECK(rc == -2 && r2 == -2 && errno == ECANCELED && g_fake_env_calls == 1,
+          "a failed process is not tried again in the same pass");
+    rc = env_route(200, fd, &q);
+    ac_env_pass_end();
+    CHECK(rc == 0 && g_fake_env_calls == 2,
+          "other processes in the pass still use the worker");
+
+    /* The cap, and where the next pass of each kind starts. */
+    env_router_reset(1000);
+    rc = env_policy_pass(AC_ENV_USER_LD, fd, 6, &q);
+    CHECK(rc == -2 && g_fake_env_calls == AC_ENV_PASS_MAX_FAILURES,
+          "an environ pass stops trying after three failures");
+    ac_env_pass_begin(AC_ENV_USER_VK);
+    CHECK(ac_env_pass_start(&pl) == 0,
+          "another kind of pass keeps its own starting point");
+    ac_env_pass_begin(AC_ENV_USER_LD);
+    CHECK(ac_env_pass_start(&pl) == 3,
+          "the next pass starts at the first skipped process");
+    pl.items[3].pid = 999;
+    CHECK(ac_env_pass_start(&pl) == 4,
+          "first skipped process gone: starts at the next one");
+    pl.items[3].pid = 400;
+    g_env_privsep_policy.consecutive_failures = 2;
+    g_fake_env_fail_first = 0;
+    (void)env_route(400, fd, &q);
+    g_stop = 1;
+    ac_env_pass_end();
+    g_stop = 0;
+    ac_env_pass_begin(AC_ENV_USER_LD);
+    CHECK(ac_env_pass_start(&pl) == 3 &&
+          g_env_privsep_policy.consecutive_failures == 2,
+          "a pass ended by shutdown changes nothing");
+    ac_env_pass_end();
+
+    /* Shutdown. */
+    env_router_reset(0);
+    g_stop = 1;
+    rc = env_route(100, fd, &q);
+    g_stop = 0;
+    CHECK(rc == -2 && g_fake_env_calls == 0,
+          "shutdown requested: no environ worker exchange starts");
+    env_router_reset(0);
+    g_env_privsep_policy.consecutive_failures = 2;
+    g_fake_env_stop = 1;
+    rc = env_policy_pass(AC_ENV_USER_LD, fd, 1, &q);
+    g_stop = 0;
+    CHECK(rc == -2 && g_fake_env_calls == 1 &&
+          g_env_privsep_policy.consecutive_failures == 2 &&
+          !g_env_privsep_policy.fallback_active,
+          "SIGTERM mid-exchange: no fallback parse, policy unchanged");
+    env_router_reset(1000);
+    g_env_privsep_policy.consecutive_failures = 2;
+    ac_env_pass_begin(AC_ENV_USER_LD);
+    g_test_syslog_hook = stop_while_logging;
+    rc = env_route(100, fd, &q);
+    g_test_syslog_hook = NULL;
+    ac_env_pass_end();
+    CHECK(g_stop && rc == -2, "SIGTERM while logging the failure: no "
+          "fallback parse starts");
+    g_stop = 0;
+
+    /* Host that lets workers be traced. */
+    env_router_reset(0);
+    g_env_privsep_policy.consecutive_failures = 1;
+    g_fake_env_untraceable = 0;
+    g_env_log_lines = 0;
+    g_test_syslog_hook = count_env_log_line;
+    rc = env_policy_pass(AC_ENV_USER_LD, fd, 2, &q);
+    CHECK(rc == 0 && strcmp(q.value, "in-process") == 0 &&
+          g_fake_env_calls == 0 &&
+          g_env_privsep_policy.consecutive_failures == 1,
+          "traceable host, auto: in-process parse, no failure counted");
+    CHECK(g_env_log_lines == 1, "traceable host is logged once");
+    setenv(AC_PRIVSEP_ENV, "required", 1);
+    rc = env_policy_pass(AC_ENV_USER_LD, fd, 1, &q);
+    CHECK(rc == -2 && !q.found && g_fake_env_calls == 0 &&
+          g_env_privsep_policy.consecutive_failures == 1,
+          "traceable host, required: inconclusive, no failure counted");
+    g_fake_env_untraceable = 1;
+    rc = env_policy_pass(AC_ENV_USER_LD, fd, 1, &q);
+    CHECK(rc == 0 && g_fake_env_calls == 1,
+          "host no longer traceable: the worker is used again");
+    g_fake_env_gate_calls = 0;
+    (void)env_policy_pass(AC_ENV_USER_LD, fd, 3, &q);
+    CHECK(g_fake_env_gate_calls == 3,
+          "the host is checked before every exchange");
+    g_test_syslog_hook = NULL;
+
+    /* Required never falls back. */
+    env_router_reset(1000);
+    for (p = 0; p < 4; p++)
+        rc = env_policy_pass(AC_ENV_USER_LD, fd, 1, &q);
+    CHECK(rc == -2 && g_env_privsep_policy.consecutive_failures == 4 &&
+          !g_env_privsep_policy.fallback_active,
+          "required: environ worker failures never fall back");
+    unsetenv(AC_PRIVSEP_ENV);
+
+    env_router_reset(0);
+    g_privsep_mode = AC_PRIVSEP_MODE_MONOLITHIC;
+    rc = env_route(100, fd, &q);
+    CHECK(rc == 0 && g_fake_env_calls == 0 &&
+          strcmp(q.value, "in-process") == 0,
+          "monolithic mode never calls the environ worker");
+
+    env_router_reset(0);
+    g_env_worker_read_fn = ac_env_worker_read;
+    g_env_untraceable_fn = ac_env_worker_untraceable;
+    ac_privsep_reset_for_test();
+    if (saved_copy)
+        setenv(AC_PRIVSEP_ENV, saved_copy, 1);
+    free(saved_copy);
+    close(fd);
+}
+
+/* The real periodic passes and one-shot checks over two live children,
+ * with an injected worker. */
+static pid_t g_env_child[2];
+static unsigned long long g_env_child_start[2];
+static int g_env_reuse_second, g_env_worker_mode;
+static ino_t g_env_seen[8];
+static int g_env_nseen;
+
+static int fake_env_list_ioctl(unsigned long req, void *arg)
+{
+    struct ac_prot_list *pl = arg;
+
+    if (req != AC_IOCTL_LIST_PROTECTED) {
+        errno = ENOTTY;
+        return -1;
+    }
+    pl->count = 2;
+    pl->items[0].pid = g_env_child[0];
+    pl->items[1].pid = g_env_child[1];
+    return 0;
+}
+
+static int fake_env_start_time(int pid, unsigned long long *out)
+{
+    int i = pid == g_env_child[1];
+
+    if (pid != g_env_child[0] && pid != g_env_child[1])
+        return -1;
+    *out = g_env_child_start[i];
+    return *out ? 0 : -1;
+}
+
+static int fake_env_pass_worker(int fd, struct ac_environ_query *vars,
+                                unsigned int nvars, enum ac_env_mode mode)
+{
+    struct stat st;
+
+    (void)mode;
+    ac_environ_reset_results(vars, nvars);
+    if (fstat(fd, &st) == 0 && g_env_nseen < 8)
+        g_env_seen[g_env_nseen++] = st.st_ino;
+    if (g_env_reuse_second)
+        g_env_child_start[1] = 777;
+    if (g_env_worker_mode == 0) {       /* finds the first variable */
+        vars[0].found = 1;
+        vars[0].occurrences = 1;
+        strcpy(vars[0].value, "/tmp/x.so");
+        return 0;
+    }
+    if (g_env_worker_mode == 2)
+        g_stop = 1;
+    errno = EMSGSIZE;
+    return -2;
+}
+
+static void env_periodic_case(int vk, int mode, int reuse,
+                              unsigned long long second_start)
+{
+    env_router_reset(0);
+    memset(g_preload_warned, 0, sizeof(g_preload_warned));
+    memset(g_vklayer_warned, 0, sizeof(g_vklayer_warned));
+    g_env_child_start[0] = 111;
+    g_env_child_start[1] = second_start;
+    g_env_reuse_second = reuse;
+    g_env_worker_mode = mode;
+    g_env_nseen = 0;
+    if (vk)
+        check_vk_layers_periodic();
+    else
+        check_ld_preload_periodic();
+}
+
+static void test_env_periodic_passes(void)
+{
+    int i, vk;
+
+    for (i = 0; i < 2; i++) {
+        g_env_child[i] = fork();
+        if (g_env_child[i] == 0) {
+            pause();
+            _exit(0);
+        }
+    }
+    if (g_env_child[0] < 0 || g_env_child[1] < 0) {
+        CHECK(0, "fork children for the periodic environ passes");
+        goto out;
+    }
+    unsetenv(AC_PRIVSEP_ENV);
+    g_privsep_mode = AC_PRIVSEP_MODE_SPLIT;
+    g_env_worker_read_fn = fake_env_pass_worker;
+    g_env_untraceable_fn = fake_env_gate;
+    g_test_ioctl = fake_env_list_ioctl;
+    ac_set_start_time_reader(fake_env_start_time);
+
+    for (vk = 0; vk < 2; vk++) {
+        int (*warned)(int) = vk ? vklayer_already_warned
+                                : preload_already_warned;
+
+        env_periodic_case(vk, 0, 0, 222);
+        CHECK(g_env_nseen == 2 && warned(g_env_child[0]) &&
+              warned(g_env_child[1]),
+              "periodic environ pass reports each process, one worker each");
+        env_periodic_case(vk, 1, 0, 222);
+        CHECK(g_env_nseen == 2 && !warned(g_env_child[0]) &&
+              !warned(g_env_child[1]) &&
+              g_env_privsep_policy.consecutive_failures == 1,
+              "worker failure with EMSGSIZE is no cut-off report: retried "
+              "next pass");
+        env_periodic_case(vk, 0, 1, 222);
+        CHECK(g_env_nseen == 1 && warned(g_env_child[0]) &&
+              !warned(g_env_child[1]),
+              "pid reused while an earlier process was checked is refused");
+        env_periodic_case(vk, 0, 0, 0);
+        CHECK(g_env_nseen == 1 && !warned(g_env_child[1]),
+              "a listed process that is already gone is skipped");
+        env_periodic_case(vk, 2, 0, 222);
+        CHECK(g_stop && g_env_nseen == 1,
+              "shutdown ends the periodic environ pass");
+        g_stop = 0;
+    }
+    ac_set_start_time_reader(NULL);
+    env_router_reset(0);
+    g_env_worker_mode = 1;
+    g_env_reuse_second = 0;
+    CHECK(check_ld_preload(g_env_child[0]) == -1 &&
+          check_vk_layer_env(g_env_child[0]) == -1,
+          "one-shot environ checks are inconclusive when the worker fails");
+
+out:
+    memset(g_preload_warned, 0, sizeof(g_preload_warned));
+    memset(g_vklayer_warned, 0, sizeof(g_vklayer_warned));
+    env_router_reset(0);
+    g_test_ioctl = NULL;
+    ac_set_start_time_reader(NULL);
+    g_env_worker_read_fn = ac_env_worker_read;
+    g_env_untraceable_fn = ac_env_worker_untraceable;
+    ac_privsep_reset_for_test();
+    for (i = 0; i < 2; i++)
+        if (g_env_child[i] > 0) {
+            kill(g_env_child[i], SIGKILL);
+            while (waitpid(g_env_child[i], NULL, 0) < 0 && errno == EINTR)
+                ;
+        }
+}
+
 int main(int argc, char **argv)
 {
     char ts[32];
@@ -4663,6 +5588,12 @@ int main(int argc, char **argv)
     test_worker_recv_fd();
     test_elf_render_policy();
     test_render_pass_pid_reuse();
+    test_env_worker_request();
+    test_env_worker_exchange();
+    test_environ_index_matches_linear();
+    test_env_worker_gate();
+    test_env_router_policy();
+    test_env_periodic_passes();
     test_worker_reap_slots_per_kind();
     test_pid_state_reader();
     test_pid_starttime_binding();

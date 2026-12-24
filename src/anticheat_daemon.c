@@ -75,6 +75,7 @@
 #include <sys/syslog.h>
 #include <sys/un.h>
 #include <sys/wait.h>
+#include <sys/xattr.h>
 #include <linux/audit.h>
 #include <linux/capability.h>
 #include <linux/filter.h>
@@ -2138,6 +2139,20 @@ static int check_render_hooks(int pid)
     return hooked;
 }
 
+/* Notes which process each listed pid is now, before any worker exchange:
+ * the waits for earlier entries leave time for a later one to exit and its
+ * pid to be reused, and a finding in the successor must not be reported
+ * under the listed process's name.  0 means gone or unreadable. */
+static void ac_note_start_times(const struct ac_prot_list *pl,
+                                unsigned long long *starts)
+{
+    unsigned int i;
+
+    for (i = 0; i < pl->count; i++)
+        if (ac_proc_start_time(pl->items[i].pid, &starts[i]) != 0)
+            starts[i] = 0;
+}
+
 /* Periodic daemon-loop counterpart: silent unless a hook is actually
  * found (matching anon_baseline_check()/check_baselines_periodic()'s
  * style -- a clean or skipped check every cycle for every protected
@@ -2155,13 +2170,7 @@ static void check_render_hooks_periodic(void)
     if (ioctl(dev_fd, AC_IOCTL_LIST_PROTECTED, &pl) < 0)
         return;
     pl.count = clamp_prot_count(pl.count);
-    /* Note which process each listed pid is now, before any worker
-     * exchange: the waits for earlier entries leave time for a later one
-     * to exit and its pid to be reused, and a finding in the successor
-     * must not be reported under the listed process's name. */
-    for (i = 0; i < pl.count; i++)
-        if (ac_proc_start_time(pl.items[i].pid, &starts[i]) != 0)
-            starts[i] = 0;
+    ac_note_start_times(&pl, starts);
     /* One render-hook pass for the ELF worker's failure policy (#161).
      * It starts where a capped previous pass stopped trying the
      * worker, so every process is reached over successive passes. */
@@ -2339,9 +2348,17 @@ static int check_ld_preload(int pid)
 {
     struct ac_environ_query vars[AC_LD_INJECT_ENV_VARS_COUNT];
     unsigned int i;
-    int found_any = 0, incomplete = 0;
+    int rc, found_any = 0, incomplete = 0;
 
-    if (ac_read_ld_inject_vars(pid, vars) < 0) {
+    rc = ac_read_ld_inject_vars(pid, vars);
+    if (rc == -2) {
+        /* The sandboxed worker failed: errno describes the worker, not
+         * the environ, so it must not be read as below. */
+        printf("  LD_PRELOAD check: inconclusive -- sandboxed environ worker "
+               "unavailable or failed (%s)\n", strerror(errno));
+        return -1;
+    }
+    if (rc < 0) {
         /* EMSGSIZE: environ exceeded the read buffer. The matches parsed
          * from the prefix are still in vars[] -- report them, marked
          * incomplete, instead of discarding them with the error. Every
@@ -2390,6 +2407,11 @@ static int check_vk_layer_env(int pid)
         vars[i].name = AC_VK_LAYER_ENV_VARS[i];
     }
     rc = ac_read_environ_vars(pid, vars, AC_VK_LAYER_ENV_VARS_COUNT);
+    if (rc == -2) {
+        printf("  Vulkan-layer check: inconclusive -- sandboxed environ worker "
+               "unavailable or failed (%s)\n", strerror(errno));
+        return -1;
+    }
     if (rc < 0) {
         printf("  Vulkan-layer check: could not fully read /proc/%d/environ (%s)\n",
                pid, strerror(errno));
@@ -3327,7 +3349,9 @@ static void anon_baseline_check(int pid, const char *comm, unsigned int count,
  * reliable for names that were actually matched (a variable that would
  * have appeared past the truncation point is indistinguishable from one
  * that was never set, so treat -1 as inconclusive, never a confident
- * "not set"). errno is set on failure. */
+ * "not set"). Returns -2 when the sandboxed worker failed: also
+ * inconclusive, and errno says nothing about the environ. errno is set on
+ * failure. */
 
 /* The scan itself, over `total` bytes of NUL-separated entries; buf[total]
  * must be a NUL. Split out of ac_read_environ_vars() so it can be tested
@@ -3377,34 +3401,49 @@ static void ac_environ_store(struct ac_environ_query *q, const char *val)
     q->found = 1;
 }
 
-/* Upper bound on the query keys the bucket index below can hold. Every
- * call site passes a small fixed array; a larger nvars falls back to a
- * linear scan rather than growing the stack. */
-#define AC_ENVIRON_INDEX_MAX 32U
+/* Upper bound on the query keys the index below can hold: the most
+ * disable_environment names one implicit-layer pass can look up. A larger
+ * nvars falls back to a linear scan rather than growing the stack. */
+#define AC_ENVIRON_INDEX_MAX 512U
+
+/* One step of the hash the index is keyed on (32-bit FNV-1a). */
+#define AC_ENVIRON_HASH_INIT 2166136261U
+#define AC_ENVIRON_BUCKETS 1024U
+static unsigned int ac_environ_hash_step(unsigned int h, unsigned char c)
+{
+    return (h ^ c) * 16777619U;
+}
 
 static void ac_parse_environ_buf(const char *buf, size_t total,
                                  struct ac_environ_query *vars,
                                  unsigned int nvars)
 {
-    size_t klen[AC_ENVIRON_INDEX_MAX];
-    unsigned int first[256], next[AC_ENVIRON_INDEX_MAX];
+    size_t klen[AC_ENVIRON_INDEX_MAX], max_klen = 0;
+    unsigned int hash[AC_ENVIRON_INDEX_MAX], next[AC_ENVIRON_INDEX_MAX];
+    unsigned int first[AC_ENVIRON_BUCKETS];
     int indexed = nvars <= AC_ENVIRON_INDEX_MAX;
-    size_t pos;
+    size_t pos, k;
     unsigned int i;
 
-    /* Index the distinct keys once by their first byte, so each
-     * environment entry is looked up in a single bucket instead of
-     * being compared against every key: environ can hold thousands of
-     * entries while there are only a handful of keys. */
+    /* Index the keys once by a hash of the whole name.  An entry is then
+     * hashed as it is walked and looked up only where a name could end,
+     * at each '=', instead of being compared against every key: environ
+     * can hold over a hundred thousand entries, chosen by the target, and
+     * the keys can come from planted manifests. */
     if (indexed) {
-        for (i = 0; i < 256; i++)
+        for (i = 0; i < AC_ENVIRON_BUCKETS; i++)
             first[i] = AC_ENVIRON_INDEX_MAX;    /* chain terminator */
         for (i = 0; i < nvars; i++) {
-            unsigned int c = (unsigned char)vars[i].name[0];
+            unsigned int h = AC_ENVIRON_HASH_INIT;
 
             klen[i] = strlen(vars[i].name);
-            next[i] = first[c];
-            first[c] = i;
+            if (klen[i] > max_klen)
+                max_klen = klen[i];
+            for (k = 0; k < klen[i]; k++)
+                h = ac_environ_hash_step(h, (unsigned char)vars[i].name[k]);
+            hash[i] = h;
+            next[i] = first[h % AC_ENVIRON_BUCKETS];
+            first[h % AC_ENVIRON_BUCKETS] = i;
         }
     }
 
@@ -3421,21 +3460,22 @@ static void ac_parse_environ_buf(const char *buf, size_t total,
             continue;
         }
         if (indexed) {
+            unsigned int h = AC_ENVIRON_HASH_INIT;
+
             /* Match the full query name and require '=' immediately
              * after it, exactly like the linear path below: a query
-             * name may itself contain '=', so splitting the entry at
-             * its first '=' would reject valid keys with '=' and
-             * disagree with the linear path (used when there are more
-             * than AC_ENVIRON_INDEX_MAX queries).  The value starts
+             * name may itself contain '=', so every '=' is a possible
+             * end of the name, not only the first.  The value starts
              * after the name's terminating '=', including any later
              * '=' characters. */
-            for (i = first[(unsigned char)entry[0]];
-                 i < AC_ENVIRON_INDEX_MAX; i = next[i]) {
-                if (entry_len <= klen[i] ||
-                    entry[klen[i]] != '=' ||
-                    memcmp(entry, vars[i].name, klen[i]) != 0)
-                    continue;
-                ac_environ_store(&vars[i], entry + klen[i] + 1);
+            for (k = 0; k < entry_len && k <= max_klen; k++) {
+                if (entry[k] == '=')
+                    for (i = first[h % AC_ENVIRON_BUCKETS];
+                         i < AC_ENVIRON_INDEX_MAX; i = next[i])
+                        if (hash[i] == h && klen[i] == k &&
+                            memcmp(entry, vars[i].name, k) == 0)
+                            ac_environ_store(&vars[i], entry + k + 1);
+                h = ac_environ_hash_step(h, (unsigned char)entry[k]);
             }
         } else {
             for (i = 0; i < nvars; i++) {
@@ -3452,54 +3492,59 @@ static void ac_parse_environ_buf(const char *buf, size_t total,
     }
 }
 
-static int ac_read_environ_vars_at(int pid, struct ac_environ_query *vars,
-                                    unsigned int nvars,
-                                    unsigned long long expected_start)
+static void ac_environ_reset_results(struct ac_environ_query *vars,
+                                     unsigned int nvars)
 {
-    char *buf;
-    size_t total = 0;
-    ssize_t n;
-    int fd;
     unsigned int i;
-    int truncated;
 
     for (i = 0; i < nvars; i++) {
         vars[i].found = 0;
         vars[i].truncated = 0;
         vars[i].occurrences = 0;
+        vars[i].value[0] = '\0';
     }
+}
 
-    fd = ac_open_proc_regular(pid, "environ", O_RDONLY,
-                              expected_start, NULL);
-    if (fd < 0)
-        return -1;
+/* Reads and parses an already-open environ descriptor, which stays open
+ * and is always read from the start: the in-process parse after a worker
+ * failure gets a descriptor the worker may have read from. Runs in the
+ * sandboxed worker, or in-process when that is not in use. Returns 0, or
+ * -1 with errno set (see the contract above). */
+static int ac_read_environ_fd(int fd, struct ac_environ_query *vars,
+                              unsigned int nvars)
+{
+    char *buf;
+    size_t total = 0;
+    ssize_t n;
+    int truncated;
+
+    ac_environ_reset_results(vars, nvars);
     buf = malloc(AC_ENVIRON_BUF);
-    if (!buf) {
-        close(fd);
+    if (!buf)
         return -1;
-    }
 
-    /* Loop to true EOF rather than trusting a single read() to capture
+    /* Loop to true EOF rather than trusting a single read to capture
      * the whole file -- a real Steam/Proton/Flatpak launch environment
      * can comfortably exceed one read's worth. */
     while (total < AC_ENVIRON_BUF - 1) {
-        n = read(fd, buf + total, AC_ENVIRON_BUF - 1 - total);
+        n = pread(fd, buf + total, AC_ENVIRON_BUF - 1 - total, (off_t)total);
         if (n < 0) {
+            int saved = errno;
+
             /* Handlers here run without SA_RESTART (see cmd_start()),
              * so a SIGTERM/SIGINT mid-read surfaces as EINTR -- retry
              * it rather than reporting this pid's environ as
              * unreadable/inconclusive over a transient interruption. */
-            if (errno == EINTR)
+            if (saved == EINTR)
                 continue;
-            close(fd);
             free(buf);
+            errno = saved;
             return -1;
         }
         if (n == 0)
             break;
         total += (size_t)n;
     }
-    close(fd);
     if (total == 0) {
         /* Nothing to read is not "nothing set": environ also reads back
          * empty for a process that has already exited (no mm left), so
@@ -3520,17 +3565,65 @@ static int ac_read_environ_vars_at(int pid, struct ac_environ_query *vars,
     return 0;
 }
 
+/* What a caller needs back for each name. */
+enum ac_env_mode {
+    AC_ENV_VALUES = 1,      /* found, value, truncated, occurrences */
+    AC_ENV_PRESENCE = 2,    /* found only */
+};
+
+/* ac_read_environ_fd(), through the sandboxed worker whenever privsep
+ * selects it; defined with the worker below. */
+static int ac_environ_fd_routed(int pid, int fd,
+                                struct ac_environ_query *vars,
+                                unsigned int nvars, enum ac_env_mode mode);
+
+/* Opens and identity-checks /proc/<pid>/environ, then reads it. Returns 0
+ * or -1 as described above, or -2 when the sandboxed worker (or the
+ * decision not to use it) failed: errno then describes the worker, never
+ * the environ, and nothing is known about the target. */
+static int ac_read_environ_vars_at(int pid, struct ac_environ_query *vars,
+                                   unsigned int nvars, enum ac_env_mode mode,
+                                   unsigned long long expected_start)
+{
+    int fd, rc, saved;
+
+    ac_environ_reset_results(vars, nvars);
+    fd = ac_open_proc_regular(pid, "environ", O_RDONLY,
+                              expected_start, NULL);
+    if (fd < 0)
+        return -1;
+    rc = ac_environ_fd_routed(pid, fd, vars, nvars, mode);
+    saved = errno;
+    close(fd);
+    errno = saved;
+    return rc;
+}
+
 static int ac_read_environ_vars(int pid, struct ac_environ_query *vars,
                                  unsigned int nvars)
 {
-    return ac_read_environ_vars_at(pid, vars, nvars, AC_START_CAPTURE);
+    return ac_read_environ_vars_at(pid, vars, nvars, AC_ENV_VALUES,
+                                   AC_START_CAPTURE);
 }
+
+/* The periodic passes that read environs. Each remembers its own resume
+ * point; they share one worker failure policy (see g_env_privsep_policy). */
+enum ac_env_user {
+    AC_ENV_USER_LD,         /* LD_PRELOAD / LD_AUDIT */
+    AC_ENV_USER_VK,         /* Vulkan-layer variables */
+    AC_ENV_USER_IMPLICIT,   /* disable_environment lookups */
+    AC_ENV_USERS
+};
+static void ac_env_pass_begin(enum ac_env_user user);
+static unsigned int ac_env_pass_start(const struct ac_prot_list *pl);
+static void ac_env_pass_end(void);
 
 /* Fills vars[AC_LD_INJECT_ENV_VARS_COUNT], one per AC_LD_INJECT_ENV_VARS
  * entry; same return as ac_read_environ_vars(). LD_PRELOAD keeps
  * last-wins selection; LD_AUDIT collects every occurrence (see
  * ac_environ_query.collect_all). */
-static int ac_read_ld_inject_vars(int pid, struct ac_environ_query *vars)
+static int ac_read_ld_inject_vars_at(int pid, struct ac_environ_query *vars,
+                                     unsigned long long expected_start)
 {
     unsigned int i;
 
@@ -3542,7 +3635,13 @@ static int ac_read_ld_inject_vars(int pid, struct ac_environ_query *vars)
         else
             vars[i].last_wins = 1;
     }
-    return ac_read_environ_vars(pid, vars, AC_LD_INJECT_ENV_VARS_COUNT);
+    return ac_read_environ_vars_at(pid, vars, AC_LD_INJECT_ENV_VARS_COUNT,
+                                   AC_ENV_VALUES, expected_start);
+}
+
+static int ac_read_ld_inject_vars(int pid, struct ac_environ_query *vars)
+{
+    return ac_read_ld_inject_vars_at(pid, vars, AC_START_CAPTURE);
 }
 
 /* Vulkan-layer injection: the render-hook check above only catches
@@ -3625,25 +3724,32 @@ static void preload_mark_warned(int pid)
 static void check_ld_preload_periodic(void)
 {
     struct ac_prot_list pl;
-    unsigned int i, j;
+    unsigned long long starts[AC_MAX_PROTS];
+    unsigned int i, j, k, start;
 
     memset(&pl, 0, sizeof(pl));
     if (ioctl(dev_fd, AC_IOCTL_LIST_PROTECTED, &pl) < 0)
         return;
     pl.count = clamp_prot_count(pl.count);
     preload_warned_forget_stale(&pl);
-    for (i = 0; i < pl.count; i++) {
+    ac_note_start_times(&pl, starts);
+    ac_env_pass_begin(AC_ENV_USER_LD);
+    start = ac_env_pass_start(&pl);
+    for (k = 0; k < pl.count && !g_stop; k++) {
         struct ac_environ_query vars[AC_LD_INJECT_ENV_VARS_COUNT];
         char line[AC_LOG_LINE_MAX];
-        int found_any = 0, incomplete = 0;
+        int rc, found_any = 0, incomplete = 0;
 
-        if (preload_already_warned(pl.items[i].pid))
+        i = (start + k) % pl.count;
+        if (starts[i] == 0 || preload_already_warned(pl.items[i].pid))
             continue;
-        if (ac_read_ld_inject_vars(pl.items[i].pid, vars) < 0) {
-            /* Only EMSGSIZE leaves usable matches behind; anything else
-             * (exited process, unreadable environ) stays inconclusive and
+        rc = ac_read_ld_inject_vars_at(pl.items[i].pid, vars, starts[i]);
+        if (rc < 0) {
+            /* Only an EMSGSIZE from the read itself leaves usable matches
+             * behind; anything else (exited process, unreadable environ,
+             * a worker failure whatever its errno) stays inconclusive and
              * is retried next interval. */
-            if (errno != EMSGSIZE)
+            if (rc == -2 || errno != EMSGSIZE)
                 continue;
             incomplete = 1;
         }
@@ -3669,6 +3775,7 @@ static void check_ld_preload_periodic(void)
         if (found_any || incomplete)
             preload_mark_warned(pl.items[i].pid);
     }
+    ac_env_pass_end();
 }
 
 static int ac_ld_preload_check_interval(void)
@@ -3734,25 +3841,31 @@ static void vklayer_mark_warned(int pid)
 static void check_vk_layers_periodic(void)
 {
     struct ac_prot_list pl;
-    unsigned int i, j;
+    unsigned long long starts[AC_MAX_PROTS];
+    unsigned int i, j, k, start;
 
     memset(&pl, 0, sizeof(pl));
     if (ioctl(dev_fd, AC_IOCTL_LIST_PROTECTED, &pl) < 0)
         return;
     pl.count = clamp_prot_count(pl.count);
     vklayer_warned_forget_stale(&pl);
-    for (i = 0; i < pl.count; i++) {
+    ac_note_start_times(&pl, starts);
+    ac_env_pass_begin(AC_ENV_USER_VK);
+    start = ac_env_pass_start(&pl);
+    for (k = 0; k < pl.count && !g_stop; k++) {
         struct ac_environ_query vars[AC_VK_LAYER_ENV_VARS_COUNT];
         char line[AC_LOG_LINE_MAX];
 
-        if (vklayer_already_warned(pl.items[i].pid))
+        i = (start + k) % pl.count;
+        if (starts[i] == 0 || vklayer_already_warned(pl.items[i].pid))
             continue;
         for (j = 0; j < AC_VK_LAYER_ENV_VARS_COUNT; j++) {
             memset(&vars[j], 0, sizeof(vars[j]));
             vars[j].name = AC_VK_LAYER_ENV_VARS[j];
         }
-        if (ac_read_environ_vars(pl.items[i].pid, vars,
-                                  AC_VK_LAYER_ENV_VARS_COUNT) < 0)
+        if (ac_read_environ_vars_at(pl.items[i].pid, vars,
+                                    AC_VK_LAYER_ENV_VARS_COUNT,
+                                    AC_ENV_VALUES, starts[i]) < 0)
             continue;
         for (j = 0; j < AC_VK_LAYER_ENV_VARS_COUNT; j++) {
             if (!vars[j].found)
@@ -3764,6 +3877,7 @@ static void check_vk_layers_periodic(void)
         }
         vklayer_mark_warned(pl.items[i].pid);
     }
+    ac_env_pass_end();
 }
 
 static int ac_vk_layer_check_interval(void)
@@ -5918,16 +6032,16 @@ static int ac_privsep_probe(void)
         g_privsep_mode = AC_PRIVSEP_MODE_UNAVAILABLE_REQUIRED;
         fprintf(stderr,
                 "ERROR: privsep unavailable (%s) but AC_PRIVSEP=required: "
-                "no monolithic fallback; Vulkan JSON and ELF worker failures "
-                "will be inconclusive\n",
+                "no monolithic fallback; Vulkan JSON, ELF and environ "
+                "worker failures will be inconclusive\n",
                 g_privsep_probe_errno ? strerror(g_privsep_probe_errno) :
                                         "worker probe round trip failed");
     } else {
         g_privsep_mode = AC_PRIVSEP_MODE_UNAVAILABLE;
         fprintf(stderr,
                 "WARNING: privsep unavailable (%s); falling back to "
-                "monolithic Vulkan JSON and render-hook ELF parsing (detection retained, "
-                "isolation reduced). Set AC_PRIVSEP=required to forbid "
+                "monolithic Vulkan JSON, render-hook ELF and environ "
+                "parsing (detection retained, isolation reduced). Set AC_PRIVSEP=required to forbid "
                 "this fallback\n",
                 g_privsep_probe_errno ? strerror(g_privsep_probe_errno) :
                                         "worker probe round trip failed");
@@ -6422,6 +6536,738 @@ static int ac_elf_find_symbol_routed(int pid, int fd, const char *symbol,
     return elf_find_symbol_offset(fd, symbol, loc, size_out);
 }
 
+/* ------------------------------------------------------------------ */
+/* #34 (#163): isolated environ worker.                                */
+/*                                                                      */
+/* The target controls every byte of /proc/<pid>/environ, so in split  */
+/* mode the read and the parse run in an ac_worker_* sandbox.  The     */
+/* parent opens the file with its identity check, chooses the names    */
+/* and their matching rules, and applies the verdicts; the worker gets */
+/* the open read-only descriptor (SCM_RIGHTS) and the names.           */
+/*                                                                      */
+/* Trust limit: the parent cannot confirm what the worker reports, so  */
+/* a compromised worker can hide or invent a variable.  Accepted: each */
+/* worker sees one process's environ, so it can only lie about the     */
+/* process that supplied its input, and that process can overwrite its */
+/* own environment block anyway.  Processes are therefore never        */
+/* batched into one worker.                                            */
+/*                                                                      */
+/* Unlike a manifest or a library, an environ is private to its owner  */
+/* and can hold tokens: see ac_env_worker_untraceable().  Reply        */
+/* contents are never logged when validation fails.                    */
+/* ------------------------------------------------------------------ */
+
+#define AC_ENV_WORKER_CMD "__ac_environ_worker"
+#define AC_ENV_WORKER_VERSION 1U
+#define AC_ENV_WORKER_KIND 0x31564e45U /* "ENV1" */
+#define AC_ENV_WORKER_AS_LIMIT (256UL * 1024UL * 1024UL)
+#define AC_ENV_MAX_VALUES 4U        /* names in one values request */
+#define AC_ENV_MAX_PRESENCE 512U    /* names in one presence request */
+#define AC_ENV_NAMES_PER_PACKET 64U
+
+/* Which entry counts when a name is repeated (struct ac_environ_query). */
+#define AC_ENV_RULE_FIRST 0U
+#define AC_ENV_RULE_LAST 1U
+#define AC_ENV_RULE_COLLECT 2U
+
+/* How reading the environ ended. */
+#define AC_ENV_READ_COMPLETE 1U
+#define AC_ENV_READ_TRUNCATED 2U    /* longer than AC_ENVIRON_BUF */
+#define AC_ENV_READ_EMPTY 3U
+#define AC_ENV_READ_ERROR 4U        /* err holds the errno */
+
+/* First packet, sent with the descriptor.  The names follow in packets of
+ * AC_ENV_NAMES_PER_PACKET, the last one shorter. */
+struct ac_env_wire_req {
+    uint32_t version;
+    uint32_t kind;
+    uint32_t mode;              /* enum ac_env_mode */
+    uint32_t nnames;
+    uint32_t reserved;
+};
+
+struct ac_env_wire_name {
+    uint32_t rule;
+    char name[AC_MANIFEST_STR_LEN];
+};
+
+struct ac_env_wire_hdr {
+    uint32_t version;
+    uint32_t kind;
+    uint32_t mode;
+    uint32_t status;            /* AC_ENV_READ_* */
+    uint32_t err;               /* AC_ENV_READ_ERROR only, else 0 */
+    uint32_t reserved;
+};
+
+struct ac_env_wire_value {
+    uint32_t found;
+    uint32_t truncated;
+    uint32_t occurrences;
+    uint32_t reserved;
+    char value[AC_ENVIRON_VAL_LEN];
+};
+
+/* Replies are fixed-size per mode; entries past nnames are zero. */
+struct ac_env_wire_values {
+    struct ac_env_wire_hdr hdr;
+    struct ac_env_wire_value val[AC_ENV_MAX_VALUES];
+};
+
+struct ac_env_wire_presence {
+    struct ac_env_wire_hdr hdr;
+    uint8_t found[AC_ENV_MAX_PRESENCE];
+};
+
+_Static_assert(AC_LD_INJECT_ENV_VARS_COUNT <= AC_ENV_MAX_VALUES &&
+               AC_VK_LAYER_ENV_VARS_COUNT <= AC_ENV_MAX_VALUES,
+               "a values request must hold every fixed variable list");
+_Static_assert(AC_ENV_MAX_PRESENCE <= AC_ENVIRON_INDEX_MAX,
+               "the worker's parse must use the index");
+
+/* The ELF worker's allowlist plus read(), for the name packets. */
+static int ac_env_seccomp_install(void)
+{
+    static const int allowed[] = {
+        SYS_read, SYS_pread64, SYS_write, SYS_close, SYS_exit,
+        SYS_exit_group, SYS_rt_sigreturn, SYS_brk, SYS_mmap, SYS_munmap,
+        SYS_mprotect, SYS_madvise, SYS_mremap, SYS_futex, SYS_sched_yield,
+    };
+
+    return ac_worker_seccomp_install(allowed,
+                                     sizeof(allowed) / sizeof(allowed[0]));
+}
+
+static unsigned int ac_env_mode_max(uint32_t mode)
+{
+    if (mode == AC_ENV_VALUES)
+        return AC_ENV_MAX_VALUES;
+    if (mode == AC_ENV_PRESENCE)
+        return AC_ENV_MAX_PRESENCE;
+    return 0;
+}
+
+static int ac_env_request_valid(const struct ac_env_wire_req *in)
+{
+    return in->version == AC_ENV_WORKER_VERSION &&
+           in->kind == AC_ENV_WORKER_KIND && in->reserved == 0 &&
+           in->nnames > 0 && in->nnames <= ac_env_mode_max(in->mode);
+}
+
+static int ac_env_name_valid(const struct ac_env_wire_name *nm)
+{
+    return nm->rule <= AC_ENV_RULE_COLLECT && nm->name[0] != '\0' &&
+           memchr(nm->name, '\0', sizeof(nm->name)) != NULL;
+}
+
+/* Worker side: receives every name packet into names[] and points vars[]
+ * at them.  Returns 0, or -1 on any malformed packet. */
+static int ac_env_worker_recv_names(int sock_fd,
+                                    struct ac_env_wire_name *names,
+                                    struct ac_environ_query *vars,
+                                    unsigned int nnames)
+{
+    /* One spare byte, or read() would cut an oversized packet to the
+     * expected length unnoticed. */
+    unsigned char pkt[AC_ENV_NAMES_PER_PACKET *
+                      sizeof(struct ac_env_wire_name) + 1];
+    unsigned int i, got = 0;
+
+    while (got < nnames) {
+        unsigned int batch = nnames - got;
+        size_t want;
+
+        if (batch > AC_ENV_NAMES_PER_PACKET)
+            batch = AC_ENV_NAMES_PER_PACKET;
+        want = batch * sizeof(struct ac_env_wire_name);
+        if (read(sock_fd, pkt, sizeof(pkt)) != (ssize_t)want)
+            return -1;
+        memcpy(&names[got], pkt, want);
+        for (i = got; i < got + batch; i++) {
+            if (!ac_env_name_valid(&names[i]))
+                return -1;
+            vars[i].name = names[i].name;
+            vars[i].last_wins = names[i].rule == AC_ENV_RULE_LAST;
+            vars[i].collect_all = names[i].rule == AC_ENV_RULE_COLLECT;
+        }
+        got += batch;
+    }
+    return 0;
+}
+
+static int ac_env_worker_main(int sock_fd)
+{
+    struct ac_env_wire_req in;
+    struct ac_env_wire_hdr hdr;
+    struct ac_env_wire_values values;
+    struct ac_env_wire_presence presence;
+    struct ac_env_wire_name *names;
+    struct ac_environ_query *vars;
+    const void *reply;
+    size_t reply_len;
+    struct stat st;
+    unsigned int i;
+    ssize_t n;
+    int fd = -1;
+
+    /* Same entry order as the ELF worker: nothing is read from the
+     * received descriptor until the filter is installed. */
+    if (prctl(PR_SET_DUMPABLE, 0, 0, 0, 0) < 0)
+        _exit(126);
+    if (!ac_worker_fd_valid(sock_fd))
+        _exit(126);
+    memset(&in, 0, sizeof(in));
+    n = ac_worker_recv_fd(sock_fd, &in, sizeof(in), &fd);
+    if (n != (ssize_t)sizeof(in) || fd < 0 || !ac_env_request_valid(&in))
+        _exit(1);
+    if (fstat(fd, &st) < 0 || !S_ISREG(st.st_mode))
+        _exit(1);
+    if (ac_env_seccomp_install() < 0)
+        _exit(126);
+
+    names = calloc(in.nnames, sizeof(*names));
+    vars = calloc(in.nnames, sizeof(*vars));
+    if (!names || !vars ||
+        ac_env_worker_recv_names(sock_fd, names, vars, in.nnames) < 0)
+        _exit(1);
+
+    memset(&hdr, 0, sizeof(hdr));
+    hdr.version = AC_ENV_WORKER_VERSION;
+    hdr.kind = AC_ENV_WORKER_KIND;
+    hdr.mode = in.mode;
+    if (ac_read_environ_fd(fd, vars, in.nnames) == 0) {
+        hdr.status = AC_ENV_READ_COMPLETE;
+    } else if (errno == EMSGSIZE) {
+        hdr.status = AC_ENV_READ_TRUNCATED;
+    } else if (errno == ENODATA) {
+        hdr.status = AC_ENV_READ_EMPTY;
+    } else {
+        hdr.status = AC_ENV_READ_ERROR;
+        hdr.err = (uint32_t)errno;
+    }
+
+    if (in.mode == AC_ENV_VALUES) {
+        memset(&values, 0, sizeof(values));
+        values.hdr = hdr;
+        for (i = 0; i < in.nnames; i++) {
+            if (!vars[i].found)
+                continue;
+            values.val[i].found = 1;
+            values.val[i].truncated = vars[i].truncated ? 1 : 0;
+            values.val[i].occurrences = vars[i].occurrences;
+            memcpy(values.val[i].value, vars[i].value,
+                   strlen(vars[i].value));
+        }
+        reply = &values;
+        reply_len = sizeof(values);
+    } else {
+        memset(&presence, 0, sizeof(presence));
+        presence.hdr = hdr;
+        for (i = 0; i < in.nnames; i++)
+            presence.found[i] = vars[i].found ? 1 : 0;
+        reply = &presence;
+        reply_len = sizeof(presence);
+    }
+    if (write(sock_fd, reply, reply_len) != (ssize_t)reply_len)
+        _exit(1);
+    (void)close(sock_fd);
+    _exit(0);
+}
+
+/* Validate the header.  The two errno values with a status of their own
+ * may not come back as a read error: the callers give them a meaning. */
+static int ac_env_hdr_valid(const struct ac_env_wire_hdr *h, uint32_t mode)
+{
+    if (h->version != AC_ENV_WORKER_VERSION ||
+        h->kind != AC_ENV_WORKER_KIND || h->mode != mode || h->reserved != 0)
+        return 0;
+    switch (h->status) {
+    case AC_ENV_READ_COMPLETE:
+    case AC_ENV_READ_TRUNCATED:
+    case AC_ENV_READ_EMPTY:
+        return h->err == 0;
+    case AC_ENV_READ_ERROR:
+        return h->err > 0 && h->err < 4096 && h->err != EMSGSIZE &&
+               h->err != ENODATA;
+    default:
+        return 0;
+    }
+}
+
+/* Only a complete or cut-off read can have matched anything. */
+static int ac_env_status_has_matches(uint32_t status)
+{
+    return status == AC_ENV_READ_COMPLETE || status == AC_ENV_READ_TRUNCATED;
+}
+
+static int ac_env_values_valid(const struct ac_env_wire_values *r,
+                               unsigned int nnames)
+{
+    static const struct ac_env_wire_value zero;
+    unsigned int i;
+
+    if (!ac_env_hdr_valid(&r->hdr, AC_ENV_VALUES))
+        return 0;
+    for (i = 0; i < AC_ENV_MAX_VALUES; i++) {
+        const struct ac_env_wire_value *v = &r->val[i];
+
+        if (v->found == 0) {
+            if (memcmp(v, &zero, sizeof(zero)) != 0)
+                return 0;
+            continue;
+        }
+        if (v->found != 1 || i >= nnames ||
+            !ac_env_status_has_matches(r->hdr.status) ||
+            v->truncated > 1 || v->occurrences == 0 || v->reserved != 0 ||
+            !memchr(v->value, '\0', sizeof(v->value)))
+            return 0;
+    }
+    return 1;
+}
+
+static int ac_env_presence_valid(const struct ac_env_wire_presence *r,
+                                 unsigned int nnames)
+{
+    unsigned int i;
+
+    if (!ac_env_hdr_valid(&r->hdr, AC_ENV_PRESENCE))
+        return 0;
+    for (i = 0; i < AC_ENV_MAX_PRESENCE; i++) {
+        if (r->found[i] == 0)
+            continue;
+        if (r->found[i] != 1 || i >= nnames ||
+            !ac_env_status_has_matches(r->hdr.status))
+            return 0;
+    }
+    return 1;
+}
+
+/* A validated header as ac_read_environ_fd()'s return value and errno. */
+static int ac_env_status_rc(const struct ac_env_wire_hdr *h)
+{
+    switch (h->status) {
+    case AC_ENV_READ_COMPLETE:
+        return 0;
+    case AC_ENV_READ_TRUNCATED:
+        errno = EMSGSIZE;
+        return -1;
+    case AC_ENV_READ_EMPTY:
+        errno = ENODATA;
+        return -1;
+    default:
+        errno = (int)h->err;
+        return -1;
+    }
+}
+
+static int ac_env_send_names(int sock, const struct ac_environ_query *vars,
+                             unsigned int nvars, const struct timespec *start)
+{
+    struct ac_env_wire_name pkt[AC_ENV_NAMES_PER_PACKET];
+    unsigned int i, sent = 0;
+
+    while (sent < nvars) {
+        unsigned int batch = nvars - sent;
+
+        if (batch > AC_ENV_NAMES_PER_PACKET)
+            batch = AC_ENV_NAMES_PER_PACKET;
+        memset(pkt, 0, sizeof(pkt));
+        for (i = 0; i < batch; i++) {
+            const struct ac_environ_query *q = &vars[sent + i];
+            size_t len = strlen(q->name);
+
+            if (len == 0 || len >= sizeof(pkt[i].name)) {
+                errno = EINVAL;
+                return -1;
+            }
+            pkt[i].rule = q->collect_all ? AC_ENV_RULE_COLLECT :
+                          q->last_wins ? AC_ENV_RULE_LAST :
+                                         AC_ENV_RULE_FIRST;
+            memcpy(pkt[i].name, q->name, len);
+        }
+        if (ac_worker_send(sock, pkt, batch * sizeof(pkt[0]), start,
+                           AC_WORKER_TIMEOUT_MS) < 0)
+            return -1;
+        sent += batch;
+    }
+    return 0;
+}
+
+/* Drive one request over an already-spawned worker socket (split out so
+ * tests can fault-inject with a fake peer).  Returns what
+ * ac_read_environ_fd() would, or -2 with errno set on any worker,
+ * transport, deadline or reply-validation failure; vars[] then holds no
+ * results.  Presence mode fills only `found`. */
+static int ac_env_worker_exchange(int sock, int env_fd,
+                                  struct ac_environ_query *vars,
+                                  unsigned int nvars, enum ac_env_mode mode)
+{
+    struct ac_env_wire_req in;
+    struct timespec start;
+    unsigned int i;
+
+    ac_environ_reset_results(vars, nvars);
+    if (nvars == 0 || nvars > ac_env_mode_max(mode)) {
+        errno = EINVAL;
+        return -2;
+    }
+    if (clock_gettime(CLOCK_MONOTONIC, &start) < 0)
+        return -2;
+    memset(&in, 0, sizeof(in));
+    in.version = AC_ENV_WORKER_VERSION;
+    in.kind = AC_ENV_WORKER_KIND;
+    in.mode = mode;
+    in.nnames = nvars;
+    if (ac_worker_send_fd(sock, &in, sizeof(in), env_fd, &start,
+                          AC_WORKER_TIMEOUT_MS) < 0 ||
+        ac_env_send_names(sock, vars, nvars, &start) < 0)
+        return -2;
+
+    if (mode == AC_ENV_VALUES) {
+        struct ac_env_wire_values out;
+
+        memset(&out, 0, sizeof(out));
+        if (ac_worker_recv(sock, &out, sizeof(out), &start,
+                           AC_WORKER_TIMEOUT_MS) < 0)
+            return -2;
+        if (!ac_env_values_valid(&out, nvars)) {
+            errno = EPROTO;
+            return -2;
+        }
+        for (i = 0; i < nvars; i++) {
+            vars[i].found = (int)out.val[i].found;
+            vars[i].truncated = (int)out.val[i].truncated;
+            vars[i].occurrences = out.val[i].occurrences;
+            snprintf(vars[i].value, sizeof(vars[i].value), "%s",
+                     out.val[i].value);
+        }
+        return ac_env_status_rc(&out.hdr);
+    } else {
+        struct ac_env_wire_presence out;
+
+        memset(&out, 0, sizeof(out));
+        if (ac_worker_recv(sock, &out, sizeof(out), &start,
+                           AC_WORKER_TIMEOUT_MS) < 0)
+            return -2;
+        if (!ac_env_presence_valid(&out, nvars)) {
+            errno = EPROTO;
+            return -2;
+        }
+        for (i = 0; i < nvars; i++)
+            vars[i].found = out.found[i];
+        return ac_env_status_rc(&out.hdr);
+    }
+}
+
+/* Spawn, exchange, close, bounded reap.  Same return contract as
+ * ac_env_worker_exchange(). */
+static int ac_env_worker_read(int env_fd, struct ac_environ_query *vars,
+                              unsigned int nvars, enum ac_env_mode mode)
+{
+    int sock = -1;
+    pid_t pid = -1;
+    int rc, saved;
+
+    if (ac_worker_spawn_limited(AC_ENV_WORKER_CMD, AC_ENV_WORKER_AS_LIMIT,
+                                &sock, &pid) < 0)
+        return -2;
+    rc = ac_env_worker_exchange(sock, env_fd, vars, nvars, mode);
+    saved = errno;
+    close(sock);
+    ac_worker_reap(pid, AC_ENV_WORKER_CMD);
+    errno = saved;
+    return rc;
+}
+
+/* A small non-negative integer from a sysctl file, or -1. */
+static int ac_read_sysctl_int(const char *path)
+{
+    char buf[16], *end = NULL;
+    ssize_t n;
+    long v;
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+
+    if (fd < 0)
+        return -1;
+    n = read(fd, buf, sizeof(buf) - 1);
+    close(fd);
+    if (n <= 0)
+        return -1;
+    buf[n] = '\0';
+    errno = 0;
+    v = strtol(buf, &end, 10);
+    if (errno || end == buf || (*end != '\n' && *end != '\0') ||
+        v < 0 || v > INT_MAX)
+        return -1;
+    return (int)v;
+}
+
+/* 1 if the worker uid cannot read (or make itself able to read) a file
+ * with this owner and mode.  Conservative: any bit that could grant it
+ * counts, and has_acl means an access ACL that is not evaluated. */
+static int ac_env_exe_unreadable(const struct stat *st, int has_acl)
+{
+    if (has_acl || st->st_uid == AC_WORKER_UID || (st->st_mode & S_IROTH))
+        return 0;
+    return !(st->st_gid == AC_WORKER_GID && (st->st_mode & S_IRGRP));
+}
+
+/* The decision itself, from the two sysctls (-1 when unreadable) and the
+ * binary's readability, so tests can cover every combination. */
+static int ac_env_untraceable(int ptrace_scope, int suid_dumpable,
+                              int exe_unreadable)
+{
+    if (ptrace_scope >= 1)
+        return 1;
+    return exe_unreadable && suid_dumpable >= 0 && suid_dumpable != 1;
+}
+
+/* 1 if no other process running as the worker's shared uid can attach to
+ * a worker between its execve and the moment it makes itself
+ * non-dumpable (see ac_worker.h).  An attached process would see the
+ * environ the worker is given.  Either Yama forbids the attach, or the
+ * kernel keeps the worker non-dumpable through execve because it cannot
+ * read the binary, which needs fs.suid_dumpable not to be 1.  Checked
+ * before every exchange: the sysctls can change at runtime. */
+static int ac_env_worker_untraceable(void)
+{
+    struct stat st;
+    int unreadable = 0;
+
+    if (stat("/proc/self/exe", &st) == 0) {
+        ssize_t acl = getxattr("/proc/self/exe", "system.posix_acl_access",
+                               NULL, 0);
+
+        unreadable = ac_env_exe_unreadable(
+            &st, !(acl < 0 && (errno == ENODATA || errno == ENOTSUP)));
+    }
+    return ac_env_untraceable(
+        ac_read_sysctl_int("/proc/sys/kernel/yama/ptrace_scope"),
+        ac_read_sysctl_int("/proc/sys/fs/suid_dumpable"), unreadable);
+}
+
+/* Test hooks: the worker call and the host check the router uses. */
+static int (*g_env_worker_read_fn)(int, struct ac_environ_query *,
+                                   unsigned int, enum ac_env_mode) =
+    ac_env_worker_read;
+static int (*g_env_untraceable_fn)(void) = ac_env_worker_untraceable;
+static int g_env_traceable_logged;
+
+/* Environ pass failure policy (#163): the ELF worker's rules with one
+ * consecutive-failure counter of its own, shared by the three periodic
+ * passes that read environs, since they run the same worker on the same
+ * processes.  The first worker failure of a pass steps the counter once;
+ * three consecutive failed passes select in-process parsing in auto mode,
+ * and a pass with a valid reply and no failure restores the worker.  A
+ * failed process is not tried again in the same pass, and at most
+ * AC_ENV_PASS_MAX_FAILURES failures are taken per pass, so a pass cannot
+ * hold the monitor loop for one deadline per process.  The processes that
+ * cap skips are remembered per kind of pass, and its next pass starts at
+ * the first of them still protected; a pass that skips nothing keeps that
+ * starting point.  Passes that never exchange anything change nothing.
+ * Shutdown (g_stop) is not a worker failure: no new exchange or fallback
+ * parse starts and the policy is left as it was.  Logged only, like the
+ * ELF counter. */
+#define AC_ENV_PASS_MAX_FAILURES 3
+static struct ac_privsep_policy_state g_env_privsep_policy;
+
+static struct {
+    int active;
+    enum ac_env_user user;
+    int failed;             /* a worker failure already stepped policy */
+    int failed_pid[AC_ENV_PASS_MAX_FAILURES];
+    int failures;
+    int skipped[AC_MAX_PROTS];  /* processes the failure cap skipped */
+    unsigned int nskipped;
+    int action;             /* AC_PRIVSEP_POLICY_* chosen by that step */
+    int exchanged;          /* at least one valid worker reply */
+    int before_consec;
+    int before_fallback;
+} g_env_pass;
+
+/* Processes the last capped pass of each kind skipped, in order. */
+static struct {
+    int pid[AC_MAX_PROTS];
+    unsigned int count;
+} g_env_resume[AC_ENV_USERS];
+
+static const char *ac_env_pass_name(void)
+{
+    switch (g_env_pass.user) {
+    case AC_ENV_USER_LD:
+        return "LD_PRELOAD/LD_AUDIT";
+    case AC_ENV_USER_VK:
+        return "Vulkan-layer variable";
+    default:
+        return "implicit-layer";
+    }
+}
+
+static void ac_env_pass_begin(enum ac_env_user user)
+{
+    memset(&g_env_pass, 0, sizeof(g_env_pass));
+    g_env_pass.active = 1;
+    g_env_pass.user = user;
+    g_env_pass.before_consec = g_env_privsep_policy.consecutive_failures;
+    g_env_pass.before_fallback = g_env_privsep_policy.fallback_active;
+}
+
+/* Index in `pl` the current pass starts at: the first process a capped
+ * pass of the same kind skipped that is still protected, or 0. */
+static unsigned int ac_env_pass_start(const struct ac_prot_list *pl)
+{
+    unsigned int i, r;
+
+    for (r = 0; r < g_env_resume[g_env_pass.user].count; r++)
+        for (i = 0; i < pl->count && i < AC_MAX_PROTS; i++)
+            if (pl->items[i].pid == g_env_resume[g_env_pass.user].pid[r])
+                return i;
+    return 0;
+}
+
+static void ac_env_pass_end(void)
+{
+    int active = g_env_pass.active;
+
+    g_env_pass.active = 0;
+    /* A pass ended by shutdown did not finish: it proves no recovery and
+     * keeps the previous resume point. */
+    if (!active || g_stop)
+        return;
+    if (!g_env_pass.failed && g_env_pass.exchanged) {
+        (void)ac_privsep_policy_step(&g_env_privsep_policy,
+                                     ac_privsep_required(), 0);
+        if (g_env_pass.before_consec > 0 || g_env_pass.before_fallback)
+            logmsg(LOG_INFO, "privsep: environ worker recovered; split "
+                   "environ parsing restored");
+    }
+    if (g_env_pass.nskipped > 0) {
+        memcpy(g_env_resume[g_env_pass.user].pid, g_env_pass.skipped,
+               sizeof(g_env_pass.skipped));
+        g_env_resume[g_env_pass.user].count = g_env_pass.nskipped;
+    }
+}
+
+/* Worker failure for `pid` in a periodic pass.  The first of the pass
+ * steps the policy once and logs it.  Returns the action to follow. */
+static int ac_env_pass_failed(int pid, int err)
+{
+    /* The router's cap check leaves room for this entry. */
+    if (g_env_pass.failures < AC_ENV_PASS_MAX_FAILURES)
+        g_env_pass.failed_pid[g_env_pass.failures++] = pid;
+    if (g_env_pass.failed)
+        return g_env_pass.action;
+    g_env_pass.failed = 1;
+    g_env_pass.action = ac_privsep_policy_step(&g_env_privsep_policy,
+                                               ac_privsep_required(), 1);
+    if (g_env_pass.action == AC_PRIVSEP_POLICY_FALLBACK &&
+        !g_env_pass.before_fallback)
+        logmsg(LOG_ERR, "privsep: environ worker failed %d consecutive "
+               "passes (%s); environ checks falling back to monolithic "
+               "parsing (isolation reduced)",
+               g_env_privsep_policy.consecutive_failures, strerror(err));
+    else
+        logmsg(LOG_WARNING, "privsep: environ worker failed (%s); %s pass "
+               "%s (consecutive failures %d)", strerror(err),
+               ac_env_pass_name(),
+               g_env_pass.action == AC_PRIVSEP_POLICY_FALLBACK
+                   ? "continues monolithically" : "inconclusive",
+               g_env_privsep_policy.consecutive_failures);
+    return g_env_pass.action;
+}
+
+/* 1 if this pass must not try the worker for `pid`: it already failed for
+ * it, or the failure cap is used up (which records the skip). */
+static int ac_env_pass_blocks(int pid)
+{
+    int i;
+
+    for (i = 0; i < g_env_pass.failures; i++)
+        if (g_env_pass.failed_pid[i] == pid)
+            return 1;
+    if (g_env_pass.failures < AC_ENV_PASS_MAX_FAILURES)
+        return 0;
+    if (g_env_pass.nskipped < AC_MAX_PROTS &&
+        (g_env_pass.nskipped == 0 ||
+         g_env_pass.skipped[g_env_pass.nskipped - 1] != pid))
+        g_env_pass.skipped[g_env_pass.nskipped++] = pid;
+    return 1;
+}
+
+/* Whether this host lets a worker hold an environ, logged on every
+ * change. */
+static int ac_env_host_allows_worker(void)
+{
+    if (g_env_untraceable_fn()) {
+        if (g_env_traceable_logged)
+            logmsg(LOG_INFO, "privsep: environ workers can no longer be "
+                   "traced by other uid %d processes; sandboxed environ "
+                   "parsing in use", AC_WORKER_UID);
+        g_env_traceable_logged = 0;
+        return 1;
+    }
+    if (!g_env_traceable_logged)
+        logmsg(LOG_WARNING, "privsep: another uid %d process could trace a "
+               "starting environ worker and read the target's environment; "
+               "%s. Install the binary with mode 0711 (and "
+               "fs.suid_dumpable not 1), or set kernel.yama.ptrace_scope "
+               "to 1 or higher", AC_WORKER_UID,
+               ac_privsep_required()
+                   ? "environ checks are inconclusive (AC_PRIVSEP=required)"
+                   : "parsing environs in-process instead (isolation "
+                     "reduced)");
+    g_env_traceable_logged = 1;
+    return 0;
+}
+
+/* Return contract: see ac_read_environ_vars_at().  Outside a periodic
+ * pass (the one-shot `scan` checks) a worker failure is inconclusive;
+ * inside one it feeds the pass policy. */
+static int ac_environ_fd_routed(int pid, int fd,
+                                struct ac_environ_query *vars,
+                                unsigned int nvars, enum ac_env_mode mode)
+{
+    int rc, err;
+
+    if (!ac_privsep_use_worker())
+        return ac_read_environ_fd(fd, vars, nvars);
+    if (g_stop) {
+        errno = ECANCELED;
+        return -2;
+    }
+    /* A property of the host, not a worker failure: the policy counter
+     * is left alone. */
+    if (!ac_env_host_allows_worker()) {
+        if (!ac_privsep_required())
+            return ac_read_environ_fd(fd, vars, nvars);
+        errno = EPERM;
+        return -2;
+    }
+    if (g_env_pass.active && g_env_pass.failed) {
+        if (g_env_pass.action == AC_PRIVSEP_POLICY_FALLBACK)
+            return ac_read_environ_fd(fd, vars, nvars);
+        if (ac_env_pass_blocks(pid)) {
+            errno = ECANCELED;
+            return -2;
+        }
+    }
+    rc = g_env_worker_read_fn(fd, vars, nvars, mode);
+    if (rc != -2) {
+        if (g_env_pass.active)
+            g_env_pass.exchanged = 1;
+        return rc;
+    }
+    err = errno;
+    /* An exchange cut short by shutdown is not a worker failure, and
+     * shutdown can also arrive while the failure is being logged. */
+    if (g_env_pass.active && !g_stop &&
+        ac_env_pass_failed(pid, err) == AC_PRIVSEP_POLICY_FALLBACK &&
+        !g_stop)
+        return ac_read_environ_fd(fd, vars, nvars);
+    errno = err;
+    return -2;
+}
+
 /* Hidden worker subcommands (argv[1]), shared by main() and the test
  * binaries that re-exec themselves as workers.  Returns only when argv
  * names no worker; a named worker never returns. */
@@ -6429,13 +7275,14 @@ static void ac_privsep_worker_dispatch(int argc, char **argv)
 {
     char *end = NULL;
     long sock_fd;
-    int is_vk, is_elf;
+    int is_vk, is_elf, is_env;
 
     if (argc != 3)
         return;
     is_vk = strcmp(argv[1], AC_VKLAYER_WORKER_CMD) == 0;
     is_elf = strcmp(argv[1], AC_ELF_WORKER_CMD) == 0;
-    if (!is_vk && !is_elf)
+    is_env = strcmp(argv[1], AC_ENV_WORKER_CMD) == 0;
+    if (!is_vk && !is_elf && !is_env)
         return;
     errno = 0;
     sock_fd = strtol(argv[2], &end, 10);
@@ -6443,6 +7290,8 @@ static void ac_privsep_worker_dispatch(int argc, char **argv)
         _exit(126);
     if (is_vk)
         _exit(ac_vklayer_worker_main((int)sock_fd));
+    if (is_env)
+        _exit(ac_env_worker_main((int)sock_fd));
     _exit(ac_elf_worker_main((int)sock_fd));
 }
 
@@ -6573,6 +7422,11 @@ static enum ac_layer_verdict ac_layer_env_verdict(int rc, int err, int found)
 {
     if (rc == 0)
         return found ? AC_LAYER_DISABLED : AC_LAYER_ACTIVE;
+    /* The sandboxed worker failed: err describes the worker, so an EAGAIN
+     * or EMSGSIZE here has neither meaning below. The disable state is
+     * unproven and the layer stays listed. */
+    if (rc == -2)
+        return AC_LAYER_ACTIVE;
     /* Only EMSGSIZE leaves a usable prefix behind (same rule as the
      * LD_PRELOAD check): a variable found in it really is set; otherwise
      * the disable state is unprovable and the layer stays listed. */
@@ -6659,6 +7513,7 @@ static int ac_filter_active_layers_counted_at(
             }
             if (nq > 0) {
                 env_rc = ac_read_environ_vars_at(pid, qs, nq,
+                                                 AC_ENV_PRESENCE,
                                                  expected_start);
                 env_err = errno;
             }
@@ -6686,7 +7541,8 @@ static int ac_filter_active_layers_counted_at(
 
                 memset(&q, 0, sizeof(q));
                 q.name = found[i].disable_env;
-                rc = ac_read_environ_vars_at(pid, &q, 1, expected_start);
+                rc = ac_read_environ_vars_at(pid, &q, 1, AC_ENV_PRESENCE,
+                                             expected_start);
                 err = errno;
                 is_found = q.found;
             }
@@ -7077,6 +7933,9 @@ static void implicit_layer_baseline_forget_stale(const struct ac_prot_list *pl)
 #define AC_PERIODIC_MAX_BATCHES 8U
 #define AC_PERIODIC_MAX_MANIFESTS \
     (AC_VKLAYER_BATCH_MAX_ITEMS * AC_PERIODIC_MAX_BATCHES)
+_Static_assert(AC_PERIODIC_MAX_MANIFESTS <= AC_ENV_MAX_PRESENCE &&
+               AC_MAX_IMPLICIT_LAYERS <= AC_ENV_MAX_PRESENCE,
+               "one environ worker request must hold every disable name");
 #define AC_PERIODIC_FLOOD_DIR_THRESHOLD 256U
 #define AC_PERIODIC_PER_DIR_STORE 512U
 
@@ -8387,6 +9246,7 @@ static void ac_periodic_implicit_pass(const struct ac_prot_list *pl)
     struct ac_periodic_manifest *manifests = NULL;
     struct ac_periodic_dir_info *infos = NULL;
     unsigned int nmanifests = 0, total_present = 0, observed_skips = 0;
+    unsigned int npids, first_pid, turn;
     struct ac_periodic_parsed parsed;
     struct ac_implicit_layer *filter_buf = NULL;
     int want_split, required, parse_rc;
@@ -8695,7 +9555,10 @@ static void ac_periodic_implicit_pass(const struct ac_prot_list *pl)
             home_complete[specs[i].owner_home] = 0;
     }
 
-    for (i = 0; i < pl->count && i < AC_MAX_PROTS; i++) {
+    npids = pl->count < AC_MAX_PROTS ? pl->count : AC_MAX_PROTS;
+    ac_env_pass_begin(AC_ENV_USER_IMPLICIT);
+    first_pid = ac_env_pass_start(pl);
+    for (turn = 0; turn < npids && !g_stop; turn++) {
         struct ac_implicit_layer layers[AC_MAX_IMPLICIT_LAYERS];
         int pid_complete;
         unsigned int total_active = 0, unknown = 0;
@@ -8707,6 +9570,7 @@ static void ac_periodic_implicit_pass(const struct ac_prot_list *pl)
         unsigned int names_omitted = 0, unconfirmed_omitted = 0;
         int n, disable_unproven = 0;
 
+        i = (first_pid + turn) % npids;
         names[0] = '\0';
         unconfirmed_names[0] = '\0';
         if (pid_home[i] == -2)
@@ -8766,6 +9630,10 @@ static void ac_periodic_implicit_pass(const struct ac_prot_list *pl)
          * leave the layer-count baseline untouched. */
         if (n < 0)
             continue;
+        /* Shutdown stops the disable lookup, so its layers would all be
+         * reported as unconfirmed. */
+        if (g_stop)
+            break;
         {
             unsigned long long cur_start = 0;
 
@@ -8867,6 +9735,7 @@ static void ac_periodic_implicit_pass(const struct ac_prot_list *pl)
             g_implicit_layer_baseline[slot].count = d.count;
         }
     }
+    ac_env_pass_end();
 
 out:
     ac_periodic_discard_dir_cursors();
