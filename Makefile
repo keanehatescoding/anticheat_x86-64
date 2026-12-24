@@ -378,10 +378,11 @@ clean:
 	rm -f anticheat test/ac_open_regular_test test/ac_open_proc_regular_real test/libmock_anticheat.so test/priv_drop_test test/render_hook_test test/mount_ns_probe test/anon_exec_test test/thread_exit_migration_test test/thread_spawn_after_protect_test test/clone_vm_exec_test test/process_vm_test test/pagination_test test/ioctl_fuzz test/baseline_test test/ac_report_status_test test/ac_report_url_test test/daemon_robustness_test test/libwaitpid_eintr_fault.so test/vklayer_privsep_test test/fuzz_manifest test/fuzz_environ test/fuzz_elf
 	rm -rf test/lld test/fuzz/corpus-build
 
-# 0711, not 0755: the kernel keeps a process non-dumpable from the start of
-# execve when the process cannot read the file it runs.  The sandboxed
-# workers re-exec this binary as uid 65534, so without read permission no
-# other process of that uid can attach to one while it starts (#163).
+# 0711, not 0755: when a process cannot read the file it runs, execve sets
+# its dumpable flag to fs.suid_dumpable instead of 1.  The sandboxed workers
+# re-exec this binary as uid 65534, so with that sysctl at 0 (the kernel's
+# default) or 2, no other unprivileged process of that uid can attach to one
+# while it starts.  With it at 1 the mode does not help (#163).
 install: all
 	install -D -m 0711 anticheat /usr/local/sbin/anticheat
 	install -D -m 0644 anticheat.ko /lib/modules/$(KVER)/extra/anticheat.ko

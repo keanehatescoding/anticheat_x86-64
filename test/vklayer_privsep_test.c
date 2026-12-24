@@ -2169,24 +2169,27 @@ static void test_elf_worker_sandbox(void)
  * the control showing the report can tell the two apart. */
 #define DUMPABLE_REPORT_CMD "__ac_test_report_dumpable"
 
-/* Returns the flag the copy started with, or -1 when it could not be read. */
+/* Returns the flag the copy started with, -1 when the copy did not report
+ * one, or DUMPABLE_SETUP_FAILED when it was never started. */
+#define DUMPABLE_SETUP_FAILED (-2)
 static int dumpable_after_exec(mode_t mode)
 {
     char path[PATH_MAX + 16], buf[65536];
-    int src, dst, exe = -1, sv[2] = { -1, -1 }, value = -1, copied = 0;
+    int src, dst, exe = -1, sv[2] = { -1, -1 }, copied = 0;
+    int value = DUMPABLE_SETUP_FAILED;
     ssize_t n, len;
     pid_t pid;
 
     len = readlink("/proc/self/exe", path, PATH_MAX);
     if (len <= 0 || len >= PATH_MAX)
-        return -1;
+        return DUMPABLE_SETUP_FAILED;
     memcpy(path + len, ".XXXXXX", sizeof(".XXXXXX"));
     src = open("/proc/self/exe", O_RDONLY | O_CLOEXEC);
     dst = src < 0 ? -1 : mkostemp(path, O_CLOEXEC);
     if (dst < 0) {
         if (src >= 0)
             close(src);
-        return -1;
+        return DUMPABLE_SETUP_FAILED;
     }
     while ((n = read(src, buf, sizeof(buf))) > 0)
         if (write(dst, buf, (size_t)n) != n)
@@ -2198,10 +2201,10 @@ static int dumpable_after_exec(mode_t mode)
         exe = open(path, O_RDONLY | O_CLOEXEC);
     unlink(path);
     if (exe < 0)
-        return -1;
+        return DUMPABLE_SETUP_FAILED;
     if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sv) < 0) {
         close(exe);
-        return -1;
+        return DUMPABLE_SETUP_FAILED;
     }
     pid = fork();
     if (pid == 0) {
@@ -2237,6 +2240,13 @@ static void test_exec_only_binary_not_dumpable(void)
             host = -1;
         fclose(f);
     }
+
+    CHECK(readable != DUMPABLE_SETUP_FAILED &&
+          exec_only != DUMPABLE_SETUP_FAILED,
+          "set up both copies of this binary, next to it");
+    if (readable == DUMPABLE_SETUP_FAILED ||
+        exec_only == DUMPABLE_SETUP_FAILED)
+        return;     /* says nothing about the kernel */
 
     CHECK(readable == 1,
           "control: a worker started from a 0755 binary begins dumpable");
