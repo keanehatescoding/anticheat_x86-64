@@ -203,6 +203,80 @@ static int ac_fake_pwuid_fail(uid_t uid, struct passwd *pwbuf, char *pwdata,
     return EIO;
 }
 
+static char g_fake_home[PATH_MAX];
+
+static int ac_fake_pwuid_home(uid_t uid, struct passwd *pwbuf, char *pwdata,
+                              size_t pwdata_sz, struct passwd **pw)
+{
+    (void)pwdata;
+    (void)pwdata_sz;
+    memset(pwbuf, 0, sizeof(*pwbuf));
+    pwbuf->pw_uid = uid;
+    pwbuf->pw_dir = g_fake_home;
+    *pw = pwbuf;
+    return 0;
+}
+
+/* The one-shot scan counts a manifest it found but could not open, so
+ * "none active" is not claimed; harmless non-manifests are not counted. */
+static void test_one_shot_unread_manifest(void)
+{
+    static const char *const sub[] = { "/.config", "/.config/vulkan",
+                                       "/.config/vulkan/implicit_layer.d" };
+    char dir[PATH_MAX + 64], fifo[PATH_MAX + 128], dangling[PATH_MAX + 128];
+    char procfs[PATH_MAX + 128];
+    struct ac_implicit_layer layers[AC_MAX_IMPLICIT_LAYERS];
+    int made, n, i;
+    unsigned int base;
+
+    snprintf(g_fake_home, sizeof(g_fake_home), "/tmp/ac_unread_XXXXXX");
+    made = mkdtemp(g_fake_home) != NULL;
+    for (i = 0; made && i < 3; i++) {
+        snprintf(dir, sizeof(dir), "%s%s", g_fake_home, sub[i]);
+        made = mkdir(dir, 0700) == 0;
+    }
+    CHECK(made, "one-shot unread fixture dirs created");
+    if (!made)
+        return;
+    snprintf(fifo, sizeof(fifo), "%s/fifo.json", dir);
+    snprintf(dangling, sizeof(dangling), "%s/dangling.json", dir);
+    snprintf(procfs, sizeof(procfs), "%s/procfs.json", dir);
+
+    g_pwuid_reader = ac_fake_pwuid_home;
+    /* The host's own system directories may add to the count. */
+    n = ac_scan_active_implicit_layers(getpid(), layers,
+                                       AC_MAX_IMPLICIT_LAYERS);
+    base = g_implicit_scan_unread;
+    CHECK(n >= 0 && mkfifo(fifo, 0600) == 0 &&
+          symlink("/nonexistent/x.json", dangling) == 0,
+          "one-shot unread fixture: FIFO and dangling link");
+    n = ac_scan_active_implicit_layers(getpid(), layers,
+                                       AC_MAX_IMPLICIT_LAYERS);
+    CHECK(n >= 0 && g_implicit_scan_unread == base,
+          "one-shot: FIFO and dangling link are not unread manifests");
+    CHECK(symlink("/proc/version", procfs) == 0,
+          "one-shot unread fixture: link into procfs");
+    n = ac_scan_active_implicit_layers(getpid(), layers,
+                                       AC_MAX_IMPLICIT_LAYERS);
+    CHECK(n >= 0 && g_implicit_scan_unread == base + 1,
+          "one-shot: manifest link into procfs is counted as unread");
+    if (n == 0)
+        CHECK(check_implicit_layers(getpid()) == -1,
+              "one-shot: an unread manifest is not reported as none active");
+    else
+        printf("SKIP: one-shot unread result (host has active layers)\n");
+    g_pwuid_reader = NULL;
+
+    unlink(fifo);
+    unlink(dangling);
+    unlink(procfs);
+    for (i = 2; i >= 0; i--) {
+        snprintf(dir, sizeof(dir), "%s%s", g_fake_home, sub[i]);
+        rmdir(dir);
+    }
+    rmdir(g_fake_home);
+}
+
 static void test_resolve_pid_home(void)
 {
     char home[PATH_MAX];
@@ -1921,8 +1995,8 @@ static void test_privsep_policy(void)
     }
 
     {
-        /* A Unix socket named *.json makes open(2) fail with ENXIO before
-         * ac_open_regular()'s S_ISREG gate.  The periodic reader must
+        /* A Unix socket named *.json: a plain open(2) fails with ENXIO,
+         * but ac_open_regular() sees its type first.  The periodic reader must
          * treat a verified non-regular entry as a skip (0), not a read
          * failure (-1) that would pin the directory's coverage as
          * incomplete; a regular manifest still reads normally. */
@@ -1950,6 +2024,12 @@ static void test_privsep_policy(void)
                                                 &mtrunc, NULL, NULL,
                                                 NULL) == 0,
                       "unix socket manifest is a skip, not a read failure");
+                /* The loader may still read a manifest in procfs, so not
+                 * reading it leaves the scan incomplete. */
+                CHECK(ac_periodic_read_manifest("/proc/version", mbuf, &mlen,
+                                                &mtrunc, NULL, NULL,
+                                                NULL) == -1,
+                      "manifest in procfs is a read failure, not a skip");
                 {
                     FILE *fp = fopen(reg_path, "w");
 
@@ -4652,6 +4732,7 @@ int main(int argc, char **argv)
     ac_openat2_probe();
 
     test_resolve_pid_home();
+    test_one_shot_unread_manifest();
     test_vklayer_worker();
     test_oneshot_truncated_scan();
     test_move_fd_above_2();

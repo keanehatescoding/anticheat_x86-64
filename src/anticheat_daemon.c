@@ -6446,6 +6446,11 @@ static void ac_privsep_worker_dispatch(int argc, char **argv)
     _exit(ac_elf_worker_main((int)sock_fd));
 }
 
+/* Manifests that the current one-shot scan found but could not open, such
+ * as a link into procfs, which ac_open_regular() refuses. The loader may
+ * still read them, so the result must not be a plain "none active". */
+static unsigned int g_implicit_scan_unread;
+
 /* Scans one implicit_layer.d directory for *.json manifests, appending
  * successfully-parsed layers into layers[*count] (capped at
  * AC_MAX_IMPLICIT_LAYERS total across all directories -- more than that
@@ -6494,14 +6499,21 @@ static int ac_scan_implicit_layer_dir(const char *dir,
          * FIFO/special-file risk holds through a symlink too and is still
          * closed by the S_ISREG gate in ac_open_regular(). #96 routes
          * this through ac_open_regular(AC_OPEN_FOLLOW): O_NONBLOCK +
-         * fstat/S_ISREG as before, PLUS openat2 RESOLVE_NO_MAGICLINKS so
+         * fstat/S_ISREG as before (now ahead of the real open, so that a
+         * device is never opened), PLUS openat2 RESOLVE_NO_MAGICLINKS so
          * a `$HOME` symlink cannot point this root scan at
          * /proc/<pid>/fd, /proc/<pid>/root or other magic links. On an
          * openat2-less kernel it warns once and falls back to the current
          * guards. */
         fd = ac_open_regular(AT_FDCWD, path, O_RDONLY, AC_OPEN_FOLLOW);
-        if (fd < 0)
+        if (fd < 0) {
+            /* The same errors as ac_periodic_open_manifest(): vanished,
+             * not a regular file, or a link the scan won't follow. */
+            if (errno != ENOENT && errno != ENOTDIR && errno != ELOOP &&
+                errno != EINVAL)
+                g_implicit_scan_unread++;
             continue;
+        }
         buf = malloc(AC_MANIFEST_MAX_BYTES + 1);
         if (!buf) {
             close(fd);
@@ -6799,6 +6811,7 @@ static int ac_scan_active_implicit_layers_mode_ex(
     char home[PATH_MAX];
     int lookup_failed = 0, home_unobserved = 0;
 
+    g_implicit_scan_unread = 0;
     if (home_unobserved_out)
         *home_unobserved_out = 0;
     if (ac_resolve_pid_home_start(pid, home, sizeof(home), NULL,
@@ -6894,6 +6907,13 @@ static int check_implicit_layers(int pid)
                    ac_privsep_mode_str());
             return -1;
         }
+        if (g_implicit_scan_unread) {
+            printf("  Implicit Vulkan-layer check (privsep: %s): "
+                   "inconclusive (no active layers found, but %u manifest(s) "
+                   "could not be read)\n",
+                   ac_privsep_mode_str(), g_implicit_scan_unread);
+            return -1;
+        }
         printf("  Implicit Vulkan-layer check (privsep: %s): none active "
                "for this process\n", ac_privsep_mode_str());
         return 0;
@@ -6922,6 +6942,9 @@ static int check_implicit_layers(int pid)
         printf("    (incomplete coverage: account lookup failed; only "
                "system-wide manifest directories were examined, not the "
                "target's per-user directories)\n");
+    if (g_implicit_scan_unread)
+        printf("    (incomplete coverage: %u manifest(s) could not be "
+               "read)\n", g_implicit_scan_unread);
     printf("    (informational only -- also used by legitimate overlay tools\n"
            "     like MangoHud; not a verdict. Name-based allowlist matching\n"
            "     can be spoofed by a layer that names itself similarly)\n");
@@ -7875,22 +7898,6 @@ static int ac_periodic_open_manifest(const char *path, dev_t *dev_out,
         if (open_errno == ENOENT || open_errno == ENOTDIR ||
             open_errno == ELOOP || open_errno == EINVAL)
             return -1;
-        if (open_errno == ENXIO) {
-            /* open(2) on a Unix-domain socket (or a device node with no
-             * backing device) fails with ENXIO before ac_open_regular()
-             * reaches its fstat()/S_ISREG gate.  Confirm the entry really
-             * is non-regular (stat follows symlinks, like the open did)
-             * and skip it; a regular file that fails with ENXIO is a
-             * genuine open error and must still leave coverage
-             * incomplete. */
-            if (stat(path, &st) == 0) {
-                if (S_ISREG(st.st_mode))
-                    *hard_out = 1;
-                return -1;
-            }
-            if (errno == ENOENT || errno == ENOTDIR || errno == ELOOP)
-                return -1;
-        }
         *hard_out = 1;
         return -1;
     }

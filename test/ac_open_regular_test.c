@@ -8,7 +8,8 @@
  *   - magic links rejected in both modes (/proc/self/exe, /proc/self/fd,
  *     tmp symlink pointing at a proc magic link);
  *   - FIFO (no writer, must NOT hang) / socket / device rejected
- *     (fstat + S_ISREG); nothing is opened for read;
+ *     (fstat + S_ISREG); nothing is opened for read (seen with inotify);
+ *   - procfs files refused in FOLLOW, readable in STRICT;
  *   - #97 regression: FOLLOW mode still follows a symlinked Vulkan
  *     manifest (`evil.json -> payload.json`) so a symlinked manifest is
  *     still scanned, while magic links stay blocked;
@@ -28,6 +29,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/inotify.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/types.h>
@@ -55,6 +57,50 @@ static int rejected(int fd) {
     int e = errno;
     if (fd >= 0) { close(fd); return 0; }
     return e != ENOENT;
+}
+
+/* In FOLLOW mode a non-regular file must be refused without being opened:
+ * for a device, the open alone can act on it (/dev/watchdog). A FIFO stands
+ * in for a device, and inotify shows whether it was opened. */
+static void test_follow_never_opens(const char *fifo, const char *regular,
+                                    const char *how)
+{
+    char msg[160], ev[512];
+    int ino = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+    int fd;
+
+    snprintf(msg, sizeof msg, "%s: fixture: watch the FIFO", how);
+    CHECK(ino >= 0 && inotify_add_watch(ino, fifo, IN_OPEN) >= 0, msg);
+    fd = ac_open_regular(AT_FDCWD, fifo, O_RDONLY, AC_OPEN_FOLLOW);
+    snprintf(msg, sizeof msg, "%s: FIFO refused with EINVAL", how);
+    CHECK(fd < 0 && errno == EINVAL, msg);
+    if (fd >= 0) close(fd);
+    snprintf(msg, sizeof msg, "%s: and never opened", how);
+    CHECK(read(ino, ev, sizeof ev) < 0 && errno == EAGAIN, msg);
+    fd = open(fifo, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+    snprintf(msg, sizeof msg, "%s: control: inotify does see an open", how);
+    CHECK(fd >= 0 && read(ino, ev, sizeof ev) > 0, msg);
+    if (fd >= 0) close(fd);
+    if (ino >= 0) close(ino);
+
+    fd = ac_open_regular(AT_FDCWD, "/proc/version", O_RDONLY, AC_OPEN_FOLLOW);
+    snprintf(msg, sizeof msg, "%s: procfs file refused with EACCES", how);
+    CHECK(fd < 0 && errno == EACCES, msg);
+    if (fd >= 0) close(fd);
+
+    fd = ac_open_regular(AT_FDCWD, regular, O_RDONLY, AC_OPEN_FOLLOW);
+    snprintf(msg, sizeof msg, "%s: regular file readable, blocking, cloexec",
+             how);
+    CHECK(fd >= 0 && read(fd, ev, 1) == 1 &&
+          !(fcntl(fd, F_GETFL) & (O_NONBLOCK | O_PATH)) &&
+          (fcntl(fd, F_GETFD) & FD_CLOEXEC), msg);
+    if (fd >= 0) close(fd);
+    errno = 0;
+    fd = ac_open_regular(AT_FDCWD, "/nonexistent/x.json", O_RDONLY,
+                         AC_OPEN_FOLLOW);
+    snprintf(msg, sizeof msg, "%s: missing file is still ENOENT", how);
+    CHECK(fd < 0 && errno == ENOENT, msg);
+    if (fd >= 0) close(fd);
 }
 
 /* PR1: ENOSYS hook + EPERM seccomp probe + fallback, manifest preserved. */
@@ -410,6 +456,12 @@ int main(void) {
     fd = ac_open_regular(AT_FDCWD, "/dev/null", O_RDONLY, AC_OPEN_FOLLOW);
     CHECK(fd < 0, "device /dev/null rejected (S_ISREG)");
     if (fd >= 0) close(fd);
+
+    test_follow_never_opens(fifo, payload, "openat2");
+    ac_set_openat2_force_enosys(1);
+    test_follow_never_opens(fifo, payload, "fallback");
+    ac_set_openat2_force_enosys(0);
+    ac_openat2_probe();
 
     /* #97 regression: symlinked manifest still scanned in FOLLOW */
     fd = ac_open_regular(AT_FDCWD, jlink, O_RDONLY, AC_OPEN_FOLLOW);
