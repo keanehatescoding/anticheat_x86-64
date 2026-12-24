@@ -2211,9 +2211,13 @@ static int dumpable_after_exec(mode_t mode)
     close(exe);
     close(sv[1]);
     if (pid > 0) {
-        /* Bounded: the child's 1 s self-kill closes its end. */
-        if (recv(sv[0], &value, sizeof(value), 0) != (ssize_t)sizeof(value))
+        struct pollfd pfd = { .fd = sv[0], .events = POLLIN };
+
+        /* The child kills itself after 1 s, but not while it is stopped. */
+        if (poll(&pfd, 1, 3000) <= 0 ||
+            recv(sv[0], &value, sizeof(value), 0) != (ssize_t)sizeof(value))
             value = -1;
+        kill(pid, SIGKILL);
         while (waitpid(pid, NULL, 0) < 0 && errno == EINTR)
             ;
     }
@@ -2225,12 +2229,27 @@ static void test_exec_only_binary_not_dumpable(void)
 {
     int readable = dumpable_after_exec(0755);
     int exec_only = dumpable_after_exec(0711);
+    int host = -1;
+    FILE *f = fopen("/proc/sys/fs/suid_dumpable", "re");
+
+    if (f) {
+        if (fscanf(f, "%d", &host) != 1)
+            host = -1;
+        fclose(f);
+    }
 
     CHECK(readable == 1,
           "control: a worker started from a 0755 binary begins dumpable");
-    /* 0, or 2 when fs.suid_dumpable is 2; neither allows an attach. */
-    CHECK(exec_only == 0 || exec_only == 2,
-          "a worker started from a 0711 binary is never dumpable");
+    /* The kernel uses fs.suid_dumpable here.  0 and 2 don't allow an
+     * attach; with 1 the mode gives no protection (see the README). */
+    CHECK(host >= 0 && exec_only == host,
+          "a worker started from a 0711 binary gets fs.suid_dumpable");
+    if (host == 1)
+        fprintf(stderr, "note: fs.suid_dumpable is 1 here, so a 0711 binary "
+                        "does not protect a starting worker\n");
+    else
+        CHECK(exec_only == 0 || exec_only == 2,
+              "a worker started from a 0711 binary is never dumpable");
 }
 
 int main(int argc, char **argv)

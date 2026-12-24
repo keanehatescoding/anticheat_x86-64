@@ -337,7 +337,9 @@ The daemon cannot detect that: a valid-looking wrong offset can hide a hook
 or fake one, and it does not count as a worker failure. Installing the
 binary as `0711`, as `make install` and the packages do, closes that moment:
 the kernel keeps a process non-dumpable from the start of `execve` when it
-cannot read the file it runs. A binary that uid 65534 can read (a build run
+cannot read the file it runs. That needs `fs.suid_dumpable` to be 0 (the
+kernel's default) or 2 (set by many distributions); with the debugging value
+1 the worker still starts dumpable, and `0711` does not help. A binary that uid 65534 can read (a build run
 from the source tree, or the extracted release archive) still has it, so
 install the binary with `install -m 0711`, or keep
 `kernel.yama.ptrace_scope` at 1 or higher. Do not run other services as

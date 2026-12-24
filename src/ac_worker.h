@@ -44,7 +44,8 @@
  * (kernel.yama.ptrace_scope=0, or no Yama), another nobody process can
  * attach then, stay attached, and change the reply.  Installing the
  * binary without read permission for others (0711) closes that moment:
- * the kernel then keeps the worker non-dumpable through execve (#163). */
+ * the kernel then keeps the worker non-dumpable through execve (#163),
+ * unless the host sets fs.suid_dumpable to 1. */
 #define AC_WORKER_UID 65534
 #define AC_WORKER_GID 65534
 #define AC_WORKER_TIMEOUT_SEC 1
