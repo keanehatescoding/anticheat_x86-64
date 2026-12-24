@@ -334,9 +334,16 @@ host lets same-uid processes trace each other
 also attach to the worker in the moment between its `execve` and its first
 instruction that makes it non-dumpable again, and then change the reply.
 The daemon cannot detect that: a valid-looking wrong offset can hide a hook
-or fake one, and it does not count as a worker failure. Keep
-`kernel.yama.ptrace_scope` at 1 or higher, and do not run other services
-as `nobody`, on a host that relies on this check. The one-shot `scan --check-hooks`
+or fake one, and it does not count as a worker failure. Installing the
+binary as `0711`, as `make install` and the packages do, closes that moment:
+the kernel keeps a process non-dumpable from the start of `execve` when it
+cannot read the file it runs. That needs `fs.suid_dumpable` to be 0 (the
+kernel's default) or 2 (set by many distributions); with the debugging value
+1 the worker still starts dumpable, and `0711` does not help. A binary that uid 65534 can read (a build run
+from the source tree, or the extracted release archive) still has it, so
+install the binary with `install -m 0711`, or keep
+`kernel.yama.ptrace_scope` at 1 or higher. Do not run other services as
+`nobody` on a host that relies on this check. The one-shot `scan --check-hooks`
 treats a worker failure as inconclusive. The periodic check counts
 worker-failed passes separately from the Vulkan check: in
 `AC_PRIVSEP=auto` mode three consecutive failed passes switch it to
@@ -523,8 +530,9 @@ capabilities, seccomp, and the post-exec non-dumpable flag (which blocks
 new same-uid ptrace attaches once the worker has set it; see the tracing
 limit in the render-hook section for the moment before that), not from uid
 uniqueness; and the installed daemon binary
-must be world-executable (mode `0755`, as `make install` and the packages
-install it), because the worker `fexecve`s it as uid 65534 after dropping
+must be world-executable but should not be world-readable (mode `0711`, as
+`make install` and the packages install it; see the tracing limit for why),
+because the worker `fexecve`s it as uid 65534 after dropping
 privileges — a `0700` install makes the probe fail with `EACCES`; in
 `AC_PRIVSEP=auto` mode the failed probe prints the warning described
 above before selecting monolithic parsing, while `AC_PRIVSEP=required`
