@@ -47,6 +47,8 @@
 #include "../src/anticheat_daemon.c"
 #undef main
 
+#include <sys/mman.h>
+
 #include <dlfcn.h>
 #include <limits.h>
 #include <sys/time.h>
@@ -4361,6 +4363,67 @@ static void test_elf_render_policy(void)
               g_elf_render_nresume == 1 && g_elf_render_resume[0] == 200,
               "a process the cap cuts off part-way is where the next "
               "pass starts");
+    }
+    g_elf_render_nresume = 0;
+
+    /* Two files of the same library in one process are separate lookups:
+     * a failure on one does not skip the other, and neither is retried. */
+    {
+        int f[AC_ELF_PASS_MAX_FAILURES + 1];
+        int nf = (int)(sizeof(f) / sizeof(f[0]));
+        int r1, r2, r3, r4, q, ok = 1;
+
+        for (q = 0; q < nf; q++) {
+            f[q] = memfd_create("ac_elf_policy_test", MFD_CLOEXEC);
+            ok = ok && f[q] >= 0;
+        }
+        CHECK(ok, "create distinct library files for the ELF policy test");
+
+        memset(&g_elf_privsep_policy, 0, sizeof(g_elf_privsep_policy));
+        g_fake_elf_fail_first = 1;
+        g_fake_elf_calls = 0;
+        ac_elf_render_pass_begin();
+        r1 = ac_elf_find_symbol_routed(100, f[0], "puts", &loc, &size_dummy);
+        r2 = ac_elf_find_symbol_routed(100, f[1], "puts", &loc, &size_dummy);
+        r3 = ac_elf_find_symbol_routed(100, f[0], "puts", &loc, &size_dummy);
+        ac_elf_render_pass_end();
+        CHECK(r1 == -1 && r2 == 0 && r3 == -1 && g_fake_elf_calls == 2,
+              "a failure on one library file still tries a second file "
+              "with the same symbol in the same process");
+
+        /* Both files failing: going back to the first is no new try. */
+        memset(&g_elf_privsep_policy, 0, sizeof(g_elf_privsep_policy));
+        g_fake_elf_fail_first = 2;
+        g_fake_elf_calls = 0;
+        ac_elf_render_pass_begin();
+        r1 = ac_elf_find_symbol_routed(100, f[0], "puts", &loc, &size_dummy);
+        r2 = ac_elf_find_symbol_routed(100, f[1], "puts", &loc, &size_dummy);
+        r3 = ac_elf_find_symbol_routed(100, f[0], "puts", &loc, &size_dummy);
+        r4 = ac_elf_find_symbol_routed(100, f[2], "puts", &loc, &size_dummy);
+        ac_elf_render_pass_end();
+        CHECK(r1 == -1 && r2 == -1 && r3 == -1 && r4 == 0 &&
+              g_fake_elf_calls == 3,
+              "every failed library file is remembered for the pass, not "
+              "only the last one");
+
+        /* A process that uses the whole cap itself must not be where
+         * the next pass starts, or it would starve the others. */
+        memset(&g_elf_privsep_policy, 0, sizeof(g_elf_privsep_policy));
+        g_fake_elf_fail_first = 100;
+        g_fake_elf_calls = 0;
+        ac_elf_render_pass_begin();
+        for (q = 0; q < nf; q++)
+            (void)ac_elf_find_symbol_routed(100, f[q], "puts", &loc,
+                                            &size_dummy);
+        (void)ac_elf_find_symbol_routed(200, f[0], "puts", &loc, &size_dummy);
+        ac_elf_render_pass_end();
+        CHECK(g_fake_elf_calls == AC_ELF_PASS_MAX_FAILURES &&
+              g_elf_render_nresume == 1 && g_elf_render_resume[0] == 200,
+              "a process that uses the whole failure cap is not where the "
+              "next pass starts");
+        for (q = 0; q < nf; q++)
+            if (f[q] >= 0)
+                close(f[q]);
     }
     g_elf_render_nresume = 0;
 

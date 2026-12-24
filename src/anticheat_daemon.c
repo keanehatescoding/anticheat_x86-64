@@ -6191,11 +6191,12 @@ static int (*g_elf_worker_find_fn)(int, const char *, struct ac_elf_loc *,
  * split parsing.  The first worker failure of a pass steps the policy
  * once.  If that
  * selects fallback, the rest of the pass parses in-process.  Otherwise
- * the failure is contained to one render library of one protected
- * process: remaining lookups for that library in the pass are
- * inconclusive without retrying (each failure can cost the full
- * exchange deadline), while the process's other libraries and every
- * other process still get their own worker attempt.  At most
+ * the failure is contained to one library file of one protected
+ * process: remaining lookups in that file (device and inode) for the
+ * same symbol are inconclusive in this pass without retrying (each
+ * failure can cost the full exchange deadline), while the process's
+ * other files -- a second copy of the same library included -- and
+ * every other process still get their own worker attempt.  At most
  * AC_ELF_PASS_MAX_FAILURES worker failures are taken per pass; past
  * that the worker is failing broadly, and the remaining lookups follow
  * the selected action without trying it, so a pass cannot hold the
@@ -6205,8 +6206,12 @@ static int (*g_elf_worker_find_fn)(int, const char *, struct ac_elf_loc *,
  * early failures cannot leave the processes after them unchecked pass
  * after pass.  A pass that skips nothing keeps that starting point, so
  * the failing processes stay at the end of the order.  The cap is at
- * least the number of render libraries, so the process a pass starts
- * at always gets every library tried.
+ * least the number of render libraries, so one failing file per library
+ * never uses it up part-way through the process a pass starts at.  A
+ * process with more failing files than that can use the whole cap by
+ * itself; it is then not a process the next pass starts at, or it would
+ * use the whole cap again in every pass and nothing after it would ever
+ * be checked.  Its remaining files stay inconclusive.
  * Shutdown (g_stop) is not a worker failure: once it is requested no
  * new worker exchange or fallback parse starts and the policy is left
  * as it was.
@@ -6214,15 +6219,19 @@ static int (*g_elf_worker_find_fn)(int, const char *, struct ac_elf_loc *,
  * format changes once, with the #142 item). */
 #define AC_ELF_PASS_MAX_FAILURES 3
 _Static_assert(AC_ELF_PASS_MAX_FAILURES >= AC_RENDER_APIS_COUNT,
-               "one process's failing libraries must not exceed the cap");
+               "one failing file per library must not exceed the cap");
 static struct ac_privsep_policy_state g_elf_privsep_policy;
 
 static struct {
     int active;             /* inside check_render_hooks_periodic() */
     int failed;             /* a worker failure already stepped policy */
-    int failed_pid;         /* process whose lookup failed most recently */
-    const char *failed_symbol;  /* and the library's symbol it was for */
-    int failures;           /* worker failures taken this pass */
+    struct {                /* the lookups that failed this pass */
+        int pid;
+        const char *symbol;
+        dev_t dev;          /* the library file it was in */
+        ino_t ino;
+    } failed_at[AC_ELF_PASS_MAX_FAILURES];
+    int failures;           /* how many: worker failures this pass */
     int skipped[AC_MAX_PROTS];  /* processes the failure cap skipped */
     unsigned int nskipped;
     int action;             /* AC_PRIVSEP_POLICY_* chosen by that step */
@@ -6248,10 +6257,33 @@ static unsigned int ac_elf_render_pass_start(const struct ac_prot_list *pl)
     return 0;
 }
 
+/* 1 if this lookup already failed in the worker during this pass. */
+static int ac_elf_render_pass_failed_at(int pid, const char *symbol,
+                                        const struct stat *st)
+{
+    int i;
+
+    for (i = 0; i < g_elf_pass.failures; i++)
+        if (g_elf_pass.failed_at[i].pid == pid &&
+            g_elf_pass.failed_at[i].dev == st->st_dev &&
+            g_elf_pass.failed_at[i].ino == st->st_ino &&
+            strcmp(g_elf_pass.failed_at[i].symbol, symbol) == 0)
+            return 1;
+    return 0;
+}
+
 /* The failure cap left a lookup for `pid` untried.  A process's lookups
- * are consecutive, so comparing with the last entry removes repeats. */
+ * are consecutive, so comparing with the last entry removes repeats.  A
+ * process that used the whole cap itself had its turn. */
 static void ac_elf_render_pass_skip(int pid)
 {
+    int i;
+
+    for (i = 0; i < g_elf_pass.failures; i++)
+        if (g_elf_pass.failed_at[i].pid != pid)
+            break;
+    if (i == g_elf_pass.failures)
+        return;
     if (g_elf_pass.nskipped > 0 &&
         g_elf_pass.skipped[g_elf_pass.nskipped - 1] == pid)
         return;
@@ -6323,6 +6355,7 @@ static int ac_elf_find_symbol_routed(int pid, int fd, const char *symbol,
                                      uint64_t *size_out)
 {
     if (ac_privsep_use_worker()) {
+        struct stat st;
         int rc, action;
 
         /* Shutdown requested: start no new worker exchange and no
@@ -6332,8 +6365,8 @@ static int ac_elf_find_symbol_routed(int pid, int fd, const char *symbol,
         if (g_elf_pass.active && g_elf_pass.failed) {
             if (g_elf_pass.action == AC_PRIVSEP_POLICY_FALLBACK)
                 return elf_find_symbol_offset(fd, symbol, loc, size_out);
-            if (pid == g_elf_pass.failed_pid &&
-                strcmp(symbol, g_elf_pass.failed_symbol) == 0)
+            if (fstat(fd, &st) != 0 ||
+                ac_elf_render_pass_failed_at(pid, symbol, &st))
                 return -1;
             if (g_elf_pass.failures >= AC_ELF_PASS_MAX_FAILURES) {
                 ac_elf_render_pass_skip(pid);
@@ -6349,11 +6382,19 @@ static int ac_elf_find_symbol_routed(int pid, int fd, const char *symbol,
         /* An exchange cut short by shutdown is not a worker failure. */
         if (!g_elf_pass.active || g_stop)
             return -1;
-        g_elf_pass.failed_pid = pid;
-        g_elf_pass.failed_symbol = symbol;
-        g_elf_pass.failures++;
         action = g_elf_pass.failed ? g_elf_pass.action
                                    : ac_elf_render_pass_failed(errno);
+        /* The cap check above leaves room for this entry.  A file that
+         * can't be identified still counts towards the cap. */
+        if (g_elf_pass.failures < AC_ELF_PASS_MAX_FAILURES) {
+            if (fstat(fd, &st) != 0)
+                memset(&st, 0, sizeof(st));
+            g_elf_pass.failed_at[g_elf_pass.failures].pid = pid;
+            g_elf_pass.failed_at[g_elf_pass.failures].symbol = symbol;
+            g_elf_pass.failed_at[g_elf_pass.failures].dev = st.st_dev;
+            g_elf_pass.failed_at[g_elf_pass.failures].ino = st.st_ino;
+            g_elf_pass.failures++;
+        }
         if (action != AC_PRIVSEP_POLICY_FALLBACK)
             return -1;
     }

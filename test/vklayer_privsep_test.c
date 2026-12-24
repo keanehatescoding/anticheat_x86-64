@@ -28,7 +28,8 @@
  *   - prints the measured per-call round-trip cost;
  *   - #161 ELF symbol worker: the same ids/capabilities/fd-3-only
  *     properties plus a 256 MiB RLIMIT_AS (the Vulkan worker stays
- *     unlimited), its own seccomp allowlist kills forbidden calls, and
+ *     unlimited), its own seccomp allowlist kills forbidden calls, one
+ *     made from inside its parser included, and
  *     real round trips equal the in-process parse (found, missing,
  *     truncated, non-ELF) while a non-regular descriptor is refused.
  *
@@ -38,8 +39,30 @@
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
+#include <string.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+
+/* ELF worker canary: a file that starts with this makes the worker try a
+ * forbidden syscall as soon as its parser has read the first bytes.  The
+ * daemon source below reads through this wrapper; it changes nothing for
+ * any other file, and no other test's file starts this way. */
+#define ELF_CANARY_MAGIC "AC-ELF-WORKER-FORBIDDEN-CANARY"
+
+static ssize_t canary_pread(int fd, void *buf, size_t count, off_t off)
+{
+    ssize_t n = pread(fd, buf, count, off);
+
+    if (off == 0 && n >= (ssize_t)sizeof(ELF_CANARY_MAGIC) &&
+        memcmp(buf, ELF_CANARY_MAGIC, sizeof(ELF_CANARY_MAGIC)) == 0)
+        (void)syscall(SYS_openat, -1, "", 0, 0);
+    return n;
+}
+
 #define main ac_daemon_unused_main
+#define pread canary_pread
 #include "../src/anticheat_daemon.c"
+#undef pread
 #undef main
 
 #include <grp.h>
@@ -1893,11 +1916,19 @@ static void test_elf_worker_tight_inherited_limit(void)
     }
     child = fork();
     if (child == 0) {
-        struct rlimit tight = { 128UL << 20, 128UL << 20 };
+        const rlim_t cap = 128UL << 20;
+        struct rlimit tight;
         struct ac_elf_loc wl, ml;
         uint64_t ws = 0, ms = 0;
         int fd;
 
+        /* Only ever lower what this test itself inherited. */
+        if (getrlimit(RLIMIT_AS, &tight) < 0)
+            _exit(2);
+        if (tight.rlim_max > cap)
+            tight.rlim_max = cap;
+        if (tight.rlim_cur > tight.rlim_max)
+            tight.rlim_cur = tight.rlim_max;
         if (setrlimit(RLIMIT_AS, &tight) < 0)
             _exit(2);
         fd = open(libc, O_RDONLY | O_CLOEXEC);
@@ -1909,8 +1940,43 @@ static void test_elf_worker_tight_inherited_limit(void)
     }
     CHECK(child > 0 && reap_bounded(child, 10000, &wstatus, NULL) == 0 &&
           WIFEXITED(wstatus) && WEXITSTATUS(wstatus) == 0,
-          "ELF worker still works under a 128 MiB inherited hard limit");
+          "ELF worker still works under an inherited hard limit of at "
+          "most 128 MiB");
 }
+
+#ifdef __x86_64__
+/* The canaries that call ac_elf_seccomp_install() themselves prove what
+ * the filter blocks, not that the worker installs it before it parses.
+ * This one goes through the real dispatcher, worker and parser: the
+ * forbidden call comes from inside elf_find_symbol_offset(). */
+static void test_elf_worker_parses_under_seccomp(void)
+{
+    char content[4096] = ELF_CANARY_MAGIC;
+    struct ac_elf_loc loc;
+    uint64_t size = 0;
+    int sock = -1, wstatus = 0, rc;
+    int fd = memfd_create("ac_elf_canary", MFD_CLOEXEC);
+    pid_t pid = -1;
+
+    CHECK(fd >= 0 &&
+          write(fd, content, sizeof(content)) == (ssize_t)sizeof(content),
+          "create the ELF parser canary file");
+    if (fd < 0)
+        return;
+    CHECK(ac_worker_spawn_limited(AC_ELF_WORKER_CMD, AC_ELF_WORKER_AS_LIMIT,
+                                  &sock, &pid) == 0,
+          "spawn the ELF worker for the parser canary");
+    if (pid > 0) {
+        rc = ac_elf_worker_exchange(sock, fd, "puts", &loc, &size);
+        close(sock);
+        CHECK(reap_bounded(pid, 3000, &wstatus, NULL) == 0 &&
+              WIFSIGNALED(wstatus) && WTERMSIG(wstatus) == SIGSYS && rc == -2,
+              "a forbidden syscall inside the ELF worker's parser kills it "
+              "with SIGSYS (filter installed before parsing)");
+    }
+    close(fd);
+}
+#endif
 
 static void test_elf_worker_round_trips(void)
 {
@@ -2146,6 +2212,7 @@ int main(int argc, char **argv)
     test_forbidden_exec_cmd("__ac_elf_test_forbidden",
                             (long)SYS_pread64 | __X32_SYSCALL_BIT,
                             "ELF worker: x32-bit pread64 kills with SIGSYS");
+    test_elf_worker_parses_under_seccomp();
 #endif
     test_worker_entry_refusal();
     test_hung_worker();

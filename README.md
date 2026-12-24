@@ -330,11 +330,15 @@ worker-failed passes separately from the Vulkan check: in
 `AC_PRIVSEP=auto` mode three consecutive failed passes switch it to
 in-process parsing with a loud warning, and the first pass with at least
 one valid reply and no worker failure switches it back (the same rule
-as the Vulkan pass). A worker failure for one render library does not
-stop the worker being tried for the process's other libraries or for
-other processes, up to three failures per pass; the next pass then
-starts at the first process that cap skipped and that is still
-protected, so successive passes reach every process. Shutdown never
+as the Vulkan pass). A worker failure for one library file does not
+stop the worker being tried for the process's other files (a second copy
+of the same library included) or for other processes, up to three
+failures per pass; the next pass then starts at the first process that
+cap skipped and that is still protected, so successive passes reach
+every process. A process that uses up all three failures by itself is
+not started from again; its files past the third stay inconclusive while
+the first three keep failing in the worker (in `auto` mode, until the
+in-process fallback). Shutdown never
 counts as a worker failure or a recovery. `AC_PRIVSEP=required` never falls
 back. This counter is logged only; it is not yet in the record
 `anticheat status` reads.
