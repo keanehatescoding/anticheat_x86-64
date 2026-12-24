@@ -2160,11 +2160,119 @@ static void test_elf_worker_sandbox(void)
     }
 }
 
+/* --- dumpability right after execve, before the worker's own prctl ---
+ *
+ * execve makes a process dumpable again unless it cannot read the file it
+ * runs.  The installed binary is 0711 for that reason (#163).  Both cases
+ * run a copy of this binary through the real pre-exec sandbox, with a
+ * subcommand that only reports the flag it started with; the 0755 copy is
+ * the control showing the report can tell the two apart. */
+#define DUMPABLE_REPORT_CMD "__ac_test_report_dumpable"
+
+/* Returns the flag the copy started with, -1 when the copy did not report
+ * one, or DUMPABLE_SETUP_FAILED when it was never started. */
+#define DUMPABLE_SETUP_FAILED (-2)
+static int dumpable_after_exec(mode_t mode)
+{
+    char path[PATH_MAX + 16], buf[65536];
+    int src, dst, exe = -1, sv[2] = { -1, -1 }, copied = 0;
+    int value = DUMPABLE_SETUP_FAILED;
+    ssize_t n, len;
+    pid_t pid;
+
+    len = readlink("/proc/self/exe", path, PATH_MAX);
+    if (len <= 0 || len >= PATH_MAX)
+        return DUMPABLE_SETUP_FAILED;
+    memcpy(path + len, ".XXXXXX", sizeof(".XXXXXX"));
+    src = open("/proc/self/exe", O_RDONLY | O_CLOEXEC);
+    dst = src < 0 ? -1 : mkostemp(path, O_CLOEXEC);
+    if (dst < 0) {
+        if (src >= 0)
+            close(src);
+        return DUMPABLE_SETUP_FAILED;
+    }
+    while ((n = read(src, buf, sizeof(buf))) > 0)
+        if (write(dst, buf, (size_t)n) != n)
+            break;
+    copied = n == 0 && fchmod(dst, mode) == 0;
+    close(src);
+    close(dst);         /* before exec: a writable fd means ETXTBSY */
+    if (copied)
+        exe = open(path, O_RDONLY | O_CLOEXEC);
+    unlink(path);
+    if (exe < 0)
+        return DUMPABLE_SETUP_FAILED;
+    if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sv) < 0) {
+        close(exe);
+        return DUMPABLE_SETUP_FAILED;
+    }
+    pid = fork();
+    if (pid == 0) {
+        close(sv[0]);
+        ac_worker_exec(exe, sv[1], DUMPABLE_REPORT_CMD);    /* noreturn */
+    }
+    close(exe);
+    close(sv[1]);
+    if (pid > 0) {
+        struct pollfd pfd = { .fd = sv[0], .events = POLLIN };
+
+        /* The child kills itself after 1 s, but not while it is stopped. */
+        if (poll(&pfd, 1, 3000) <= 0 ||
+            recv(sv[0], &value, sizeof(value), 0) != (ssize_t)sizeof(value))
+            value = -1;
+        kill(pid, SIGKILL);
+        while (waitpid(pid, NULL, 0) < 0 && errno == EINTR)
+            ;
+    }
+    close(sv[0]);
+    return value;
+}
+
+static void test_exec_only_binary_not_dumpable(void)
+{
+    int readable = dumpable_after_exec(0755);
+    int exec_only = dumpable_after_exec(0711);
+    int host = -1;
+    FILE *f = fopen("/proc/sys/fs/suid_dumpable", "re");
+
+    if (f) {
+        if (fscanf(f, "%d", &host) != 1)
+            host = -1;
+        fclose(f);
+    }
+
+    CHECK(readable != DUMPABLE_SETUP_FAILED &&
+          exec_only != DUMPABLE_SETUP_FAILED,
+          "set up both copies of this binary, next to it");
+    if (readable == DUMPABLE_SETUP_FAILED ||
+        exec_only == DUMPABLE_SETUP_FAILED)
+        return;     /* says nothing about the kernel */
+
+    CHECK(readable == 1,
+          "control: a worker started from a 0755 binary begins dumpable");
+    /* The kernel uses fs.suid_dumpable here.  0 and 2 don't allow an
+     * attach; with 1 the mode gives no protection (see the README). */
+    CHECK(host >= 0 && exec_only == host,
+          "a worker started from a 0711 binary gets fs.suid_dumpable");
+    if (host == 1)
+        fprintf(stderr, "note: fs.suid_dumpable is 1 here, so a 0711 binary "
+                        "does not protect a starting worker\n");
+    else
+        CHECK(exec_only == 0 || exec_only == 2,
+              "a worker started from a 0711 binary is never dumpable");
+}
+
 int main(int argc, char **argv)
 {
     /* Hidden subcommands first, before any test/probe work: the worker
      * re-exec target, and the forbidden-syscall canary target. */
     ac_privsep_worker_dispatch(argc, argv);   /* never returns for a worker */
+    if (argc == 3 && strcmp(argv[1], DUMPABLE_REPORT_CMD) == 0) {
+        int value = prctl(PR_GET_DUMPABLE, 0, 0, 0, 0);
+
+        _exit(send(3, &value, sizeof(value), MSG_NOSIGNAL) ==
+              (ssize_t)sizeof(value) ? 0 : 1);
+    }
     if (argc == 3 && strcmp(argv[1], "__ac_vklayer_test_forbidden") == 0) {
         char *end = NULL;
         long nr;
@@ -2202,6 +2310,7 @@ int main(int argc, char **argv)
 
     test_blocked_worker_status();
     test_non_dumpable_ancestor();
+    test_exec_only_binary_not_dumpable();
 #ifdef __x86_64__
     test_forbidden_exec(SYS_openat,
                         "forbidden syscall kills worker with SIGSYS");

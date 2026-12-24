@@ -25,7 +25,7 @@ override_dh_auto_test:
 	# here.
 	python3 -m py_compile server/ac_server.py
 override_dh_auto_install:
-	install -Dm755 anticheat debian/hypranticheat/usr/bin/anticheat
+	install -Dm711 anticheat debian/hypranticheat/usr/bin/anticheat
 	install -dm755 debian/hypranticheat/var/lib/anticheat/baselines
 
 	install -Dm644 Makefile \
@@ -40,3 +40,10 @@ override_dh_auto_install:
 	# somewhere to write regardless of install order -- same reasoning
 	# as scripts/dkms-install.sh and the AUR package.
 	install -dm700 debian/hypranticheat-dkms/var/lib/anticheat/mok
+
+# dh_fixperms makes every file world-readable, which would undo the
+# execute-only mode of the daemon binary (see the install target in the
+# Makefile), so set it again afterwards.
+override_dh_fixperms:
+	dh_fixperms
+	chmod 0711 debian/hypranticheat/usr/bin/anticheat
