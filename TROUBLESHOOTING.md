@@ -1,8 +1,9 @@
-# Troubleshooting: crashes, panics, and safe recovery
+# Troubleshooting
 
 This covers what to do if `anticheat.ko` is suspected of causing a crash
-or hang, and how to get it out of the boot path if it did. It does not
-cover normal usage — see `README.md` for that.
+or hang, how to get it out of the boot path if it did, and how to diagnose
+failed reports to `ac_server.py` (see [Report server](#report-server)). It
+does not cover normal usage — see `README.md` for that.
 
 ## Recognizing anticheat as the cause
 
@@ -172,3 +173,53 @@ Include, at minimum:
   just the last few lines
 - The last `anticheat`/daemon action in flight (from `/var/log/anticheat.log`)
 - Whether any kernel live-patching mechanism is in use
+
+## Report server
+
+The daemon sends each report once. It does not queue or retry, so a report
+that fails to send is not resent. Failures are printed as `ac_report: ...`
+lines: in `/var/log/anticheat.log` for a backgrounded `anticheat start`, or
+on stderr with `--foreground` and one-off commands. The server logs to its
+own stderr (`journalctl -u ac_server` with the shipped unit).
+
+`GET /healthz` needs no key and is not rate limited. A `200` means the server
+is accepting and answering requests; it does not check keys or the database.
+
+| Daemon sees | Cause | What to do |
+|---|---|---|
+| `server response status 401` | Report key mismatch (below) | Make the keys match |
+| `server response status 429` | Per-source-IP rate limit (`--rate-limit` requests per `--rate-window` seconds, default 60 per 60) | Raise the limit. Clients behind one NAT or proxy share a bucket (for a proxy, see `--trust-proxy` in the README). All `--unix-socket` clients share one bucket |
+| `server response status 503` | More than `--max-connections` (default 50) connections open at once. The server logs `rejected: over --max-connections` (repeats are coalesced) | Look for slow or stuck clients, or raise the cap |
+| `server response status 500` | Unhandled server error. The server logs `ERROR POST /report -> ...` and a traceback | Read the traceback; check that the `--db` directory is writable and the disk is not full |
+| `could not connect ...` | Server down, wrong `AC_REPORT_URL`, firewall, or socket permissions (below) | Check each in turn |
+
+### Report-key mismatch
+
+The symptoms are `ac_report: server response status 401` from the daemon and
+`"POST /report HTTP/1.1" 401` in the server's access log. No report is stored,
+while local detection and logging carry on, so this is easy to miss.
+
+- The daemon's `AC_REPORT_KEY` must equal the server's `AC_SERVER_REPORT_KEY`
+  (or `AC_SERVER_REPORT_KEY_OLD` during a rotation). The admin key does not
+  work for `POST /report`.
+- The server reads keys at startup, so restart it after editing
+  `/etc/anticheat/ac_server.env`.
+- `sudo` normally drops environment variables. Pass both on the command that
+  starts the daemon (`sudo AC_REPORT_URL=... AC_REPORT_KEY=... ./anticheat start`).
+  Terminate the existing daemon first (there is no `stop` subcommand; send it
+  `SIGTERM`) before starting a replacement, so the old process does not keep
+  running with the rejected key. If a service manager runs it, update the
+  service environment and restart the service instead.
+
+If `AC_REPORT_URL` or `AC_REPORT_KEY` is unset or empty, reporting is off and
+**nothing** is printed.
+
+### Unix socket permissions
+
+With `--unix-socket` the socket is created mode `0600`, so only the server's
+user (and root) can connect. A daemon running as root works as is. For any
+other client, use `--unix-socket-mode 0660` with `--unix-socket-group`, and
+make sure that user can also traverse the socket's parent directories. Set
+the mode with these flags, not `chmod`: the socket is recreated at every
+start. The server refuses to start if the parent directory is group- or
+other-writable.

@@ -1140,6 +1140,20 @@ sudo ./anticheat start            # run the monitor
 `sudo make install` installs the binary to `/usr/local/sbin` and the module
 to `/lib/modules/$(uname -r)/extra/`.
 
+Where the `anticheat` binary ends up depends on how you installed it:
+
+| Method | Binary | Module |
+|---|---|---|
+| `make` (development, not installed) | `./anticheat` | `./anticheat.ko` |
+| `sudo make install` | `/usr/local/sbin/anticheat` | `/lib/modules/$(uname -r)/extra/` |
+| Debian, Fedora, AUR packages | `/usr/bin/anticheat` | built by DKMS (`-dkms` package) |
+| `make install-deck` | `~/.local/share/anticheat/bin/anticheat` | `~/.local/share/anticheat/anticheat.ko` |
+| `scripts/dkms-install.sh` | not installed (module only) | built by DKMS |
+
+The commands above, `test.sh`, `diag.sh` and `TROUBLESHOOTING.md` use
+`./anticheat`, a build in the repository root. With an installed copy, run
+`anticheat` or its full path instead.
+
 ### Automatic rebuild on kernel updates + Secure Boot (DKMS)
 
 `make install` puts a static build in place; it does **not** survive the
