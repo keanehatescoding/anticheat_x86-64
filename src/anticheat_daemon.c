@@ -6446,9 +6446,10 @@ static void ac_privsep_worker_dispatch(int argc, char **argv)
     _exit(ac_elf_worker_main((int)sock_fd));
 }
 
-/* Manifests that the current one-shot scan found but could not open, such
- * as a link into procfs, which ac_open_regular() refuses. The loader may
- * still read them, so the result must not be a plain "none active". */
+/* Manifests that the current one-shot scan found but could not open or
+ * read, such as a link into procfs, which ac_open_regular() refuses. The
+ * loader may still read them, so the result must not be a plain "none
+ * active". */
 static unsigned int g_implicit_scan_unread;
 
 /* Scans one implicit_layer.d directory for *.json manifests, appending
@@ -6507,19 +6508,22 @@ static int ac_scan_implicit_layer_dir(const char *dir,
          * guards. */
         fd = ac_open_regular(AT_FDCWD, path, O_RDONLY, AC_OPEN_FOLLOW);
         if (fd < 0) {
-            /* The same errors as ac_periodic_open_manifest(): vanished,
-             * not a regular file, or a link the scan won't follow. */
-            if (errno != ENOENT && errno != ENOTDIR && errno != ELOOP &&
-                errno != EINVAL)
+            /* Vanished, or not a regular file: nothing the loader could
+             * read either. ELOOP does count: it is also how a magic link
+             * is refused, and the loader follows those. */
+            if (errno != ENOENT && errno != ENOTDIR && errno != EINVAL)
                 g_implicit_scan_unread++;
             continue;
         }
         buf = malloc(AC_MANIFEST_MAX_BYTES + 1);
         if (!buf) {
             close(fd);
+            g_implicit_scan_unread++;
             continue;
         }
-        n = read(fd, buf, AC_MANIFEST_MAX_BYTES - 1);
+        do {
+            n = read(fd, buf, AC_MANIFEST_MAX_BYTES - 1);
+        } while (n < 0 && errno == EINTR);
         if (n > 0 && n == (ssize_t)(AC_MANIFEST_MAX_BYTES - 1)) {
             char extra;
             ssize_t extra_n;
@@ -6527,11 +6531,13 @@ static int ac_scan_implicit_layer_dir(const char *dir,
             do {
                 extra_n = read(fd, &extra, 1);
             } while (extra_n < 0 && errno == EINTR);
-            if (extra_n > 0)
+            if (extra_n != 0)   /* more data, or no way to tell */
                 truncated = 1;
         }
         close(fd);
         if (n <= 0) {
+            if (n < 0)
+                g_implicit_scan_unread++;
             free(buf);
             continue;
         }
