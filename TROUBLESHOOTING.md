@@ -205,8 +205,11 @@ while local detection and logging carry on, so this is easy to miss.
 - The server reads keys at startup, so restart it after editing
   `/etc/anticheat/ac_server.env`.
 - `sudo` normally drops environment variables. Pass both on the command that
-  starts the daemon (`sudo AC_REPORT_URL=... AC_REPORT_KEY=... anticheat start`)
-  or set them in whatever service manager runs it.
+  starts the daemon (`sudo AC_REPORT_URL=... AC_REPORT_KEY=... ./anticheat start`).
+  Terminate the existing daemon first (there is no `stop` subcommand; send it
+  `SIGTERM`) before starting a replacement, so the old process does not keep
+  running with the rejected key. If a service manager runs it, update the
+  service environment and restart the service instead.
 
 If `AC_REPORT_URL` or `AC_REPORT_KEY` is unset or empty, reporting is off and
 **nothing** is printed.
