@@ -2488,16 +2488,8 @@ static void test_env_worker_sandbox(void)
           ac_worker_send_fd(sock, &in, sizeof(in), fd, &now, 1000) == 0,
           "send a request header without its names");
     if (pid > 0) {
-        for (tries = 0, v = 0; tries < 100 && v != 2; tries++) {
-            struct timespec req = { 0, 5000000L };
-
-            if (read_proc_status(pid, status, sizeof(status)) != 0 ||
-                status_value(status, "Seccomp", 10, &v) != 0)
-                v = 0;
-            if (v != 2)
-                nanosleep(&req, NULL);
-        }
-        CHECK(v == 2, "environ worker is filtered before it reads the names");
+        CHECK(probe_worker_seccomp(pid) == 1,
+              "environ worker is filtered before it reads the names");
         close(sock);
         CHECK(reap_bounded(pid, 3000, &wstatus, NULL) == 0 &&
               WIFEXITED(wstatus) && WEXITSTATUS(wstatus) != 0,
