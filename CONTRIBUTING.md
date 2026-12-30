@@ -45,7 +45,8 @@ Most changes don't need root or a VM:
   `server/stress_test.sh` is the sustained-load test.
 - **Parsers** (Vulkan manifest, environ, ELF) — build the libFuzzer
   harnesses with `make fuzz-manifest fuzz-environ fuzz-elf fuzz-elf-seed`
-  (needs clang). `test/fuzz/README.md` covers running them and what to do
+  (needs clang; on a system with no `cc`, also set `CC=clang` so the ELF
+  seed builds). `test/fuzz/README.md` covers running them and what to do
   with a crash, which may need to be reported privately.
 - **Sandboxed worker** — `make vklayer-privsep-test` checks the privilege
   drop and seccomp filter with real privileges. It runs under `sudo`, so use

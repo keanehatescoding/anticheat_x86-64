@@ -204,9 +204,10 @@ while local detection and logging carry on, so this is easy to miss.
   work for `POST /report`.
 - The server reads keys at startup, so restart it after editing
   `/etc/anticheat/ac_server.env`.
-- `sudo` normally drops environment variables. Export both in your shell, then
-  run `sudo --preserve-env=AC_REPORT_URL,AC_REPORT_KEY ./anticheat start` (your
-  sudoers rule must allow keeping them). Do not write
+- `sudo` normally drops environment variables. Export them in your shell, then
+  run `sudo --preserve-env=AC_REPORT_URL,AC_REPORT_KEY,AC_BASELINE_DIR ./anticheat start` (your
+  sudoers rule must allow keeping them; include `AC_BASELINE_DIR` if the
+  original daemon used it). Do not write
   `sudo AC_REPORT_KEY=...`: other local users can read a command's arguments.
   To keep the key out of your shell history too, enter it with
   `read -rs AC_REPORT_KEY` before `export AC_REPORT_KEY`.
