@@ -134,11 +134,9 @@ jobs:
       # cannot. Dependabot keeps the pins (and their comments) current.
       - name: Actions are pinned to commit SHAs
         run: |
-          if git grep -nE '^ *(- +)?uses:' -- .github |
-             grep -vE 'uses: +(\./|[^@ ]+@[0-9a-f]{40}( |$))'; then
-            echo "::error::pin the action(s) above to a full commit SHA"
-            exit 1
-          fi
+          python3 -c 'import yaml' 2>/dev/null || \
+            { sudo apt-get update -qq && sudo apt-get install -y -qq python3-yaml; }
+          python3 scripts/check-action-pins.py
 
       # packaging/aur/PKGBUILD carries sha256sums=('SKIP') as a deliberate
       # placeholder: its source= is a tag-pinned release tarball that does
