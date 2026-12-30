@@ -292,13 +292,18 @@ static void test_one_shot_unread_manifest(void)
         printf("SKIP: one-shot unread result (host has active layers)\n");
     unlink(procfs);
 
-    CHECK(symlink("/proc/self/exe", magic) == 0,
-          "one-shot unread fixture: magic link");
-    n = ac_scan_active_implicit_layers(getpid(), layers,
-                                       AC_MAX_IMPLICIT_LAYERS);
-    CHECK(n >= 0 && g_implicit_scan_unread == base + 1,
-          "one-shot: a manifest behind a magic link is counted as unread");
-    unlink(magic);
+    /* Only openat2 refuses magic links; without it they are followed. */
+    if (ac_openat2_probe()) {
+        CHECK(symlink("/proc/self/exe", magic) == 0,
+              "one-shot unread fixture: magic link");
+        n = ac_scan_active_implicit_layers(getpid(), layers,
+                                           AC_MAX_IMPLICIT_LAYERS);
+        CHECK(n >= 0 && g_implicit_scan_unread == base + 1,
+              "one-shot: a manifest behind a magic link is counted as unread");
+        unlink(magic);
+    } else {
+        printf("SKIP: one-shot magic link (openat2 unavailable)\n");
+    }
 
     i = open(empty, O_WRONLY | O_CREAT | O_CLOEXEC, 0600);
     CHECK(i >= 0 && close(i) == 0, "one-shot unread fixture: empty file");
