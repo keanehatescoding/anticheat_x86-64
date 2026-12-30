@@ -62,7 +62,11 @@ userspace daemon/CLI that talks to it over a small ioctl interface
 4. **ptrace denial.** A kprobe on `__x64_sys_ptrace` (and the ia32 and,
    with `CONFIG_X86_X32_ABI`, x32 entries) intercepts attach/debug requests
    against protected processes. A request aimed at the caller's own thread
-   group is left to the kernel, which already refuses it with `-EPERM`. The request
+   group is left to the kernel, which already refuses it with `-EPERM`. One
+   protected process tracing another is denied like any other tracer, on
+   purpose: otherwise a compromised child of the game could attach to it.
+   This also stops crash handlers that run as a separate process and ptrace
+   the game (Crashpad, Breakpad), so those crash reports are lost. The request
    argument is rewritten to an invalid value, so the syscall fails cleanly
    with `-EIO` and has **no side effects** (the attach never happens). Per
    policy (`ac_policy` bit 0, default on) the offending tracer is also
@@ -80,8 +84,8 @@ userspace daemon/CLI that talks to it over a small ioctl interface
    syscall definitions, so the ia32 syscall table entry is the compat
    wrapper, not the generic ia32 stub), plus the x32
    `__x64_compat_sys_execve[at]` stubs on kernels built with
-   `CONFIG_X86_X32_ABI` — where a missing x32 probe is reported as a
-   degraded load. Fork inheritance and exec tracing
+   `CONFIG_X86_X32_ABI`. If the kernel is built with the ia32 or x32 ABI, a
+   missing probe for that ABI is reported as a degraded load. Fork inheritance and exec tracing
    key off thread-group membership, not the exact registered `task_struct`,
    so a worker thread of a protected process that calls `fork()`/`execve()`
    is covered too.
