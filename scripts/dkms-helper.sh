@@ -6,8 +6,9 @@
 # rather than in the individual maintainer scripts.
 #
 # Usage (as root):
-#   dkms-helper.sh install VERSION [dkms install options...]
-#       Build and install the already-registered module (`dkms add` first).
+#   dkms-helper.sh install VERSION [--force]
+#       Build and install the already-registered module (`dkms add` first) for
+#       the running kernel. --force rebuilds one that is already installed.
 #       Succeeds without building if the running kernel's headers are not
 #       installed: DKMS builds it later (AUTOINSTALL, see dkms.conf).
 #   dkms-helper.sh enroll-mok [--no-prompt]
@@ -42,9 +43,15 @@ is_registered() {
 
 cmd_install() {
     ver="$1"
-    shift
+    # Nothing else is passed on: with e.g. -k, the check for the running
+    # kernel's headers below would look at the wrong kernel.
+    case "${2-}" in
+        ""|--force) ;;
+        *) usage ;;
+    esac
+    [ "$#" -le 2 ] || usage
     rc=0
-    dkms install -m "$NAME" -v "$ver" "$@" || rc=$?
+    dkms install -m "$NAME" -v "$ver" ${2:+"$2"} || rc=$?
     if [ "$rc" -eq 0 ]; then
         say "module installed. Load it with: sudo modprobe $NAME" \
             "(if an older build is loaded, unload that first: sudo rmmod $NAME)"
@@ -110,7 +117,7 @@ cmd_enroll_mok() {
 }
 
 usage() {
-    echo "usage: $0 install VERSION [dkms options...] | enroll-mok [--no-prompt]" >&2
+    echo "usage: $0 install VERSION [--force] | enroll-mok [--no-prompt]" >&2
     exit 2
 }
 
