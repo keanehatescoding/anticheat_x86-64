@@ -2226,6 +2226,10 @@ static int ac_ptrace_pre(struct kprobe *p, struct pt_regs *regs)
          * other request gets past ptrace_check_attach() without a prior
          * attach): denying it here as well would only add a SIGKILL of
          * the protected game itself under the default ac_policy (#28).
+         * There is deliberately no exemption for a caller that is itself
+         * protected: protection is inherited across fork, so one would
+         * let any compromised child of the game attach to it. The cost is
+         * that out-of-process crash handlers are denied too (#151).
          * put_task_struct() is fine in this atomic context: the
          * task_struct free path is RCU-delayed. */
         struct task_struct *t = ac_find_task((pid_t)target);
@@ -2978,26 +2982,30 @@ static unsigned int ac_kprobes_registered;     /* count, for the log line */
  * line don't help: an operator would have to know what the *expected*
  * counts are for their kernel to notice one is missing.
  *
- * The compat (__ia32_*) entries are deliberately non-essential: they are
- * genuinely absent on a kernel built without CONFIG_IA32_EMULATION, which
- * is a normal configuration and not a degradation. Their failure stays a
- * pr_info. The x32 (__x64_compat_sys_*) entries are essential exactly when
- * CONFIG_X86_X32_ABI is on: without the config the symbols don't exist and
- * neither does the ABI, but with it an unprobed stub is a reachable bypass
- * and has to be reported. Everything else failing means a documented
+ * The compat (__ia32_*) entries are essential exactly when
+ * CONFIG_IA32_EMULATION is on, and the x32 (__x64_compat_sys_*) entries
+ * exactly when CONFIG_X86_X32_ABI is on. Without the config the symbols
+ * don't exist and neither does the ABI: a normal configuration, not a
+ * degradation, so the failure stays a pr_info. With it, an unprobed entry
+ * is a reachable bypass (any 64-bit task can issue int $0x80) and has to
+ * be reported. Everything else failing means a documented
  * capability isn't there, and is reported as such -- loudly in the kernel
  * log, and as an AC_EV_INFO event so the daemon sees it in-band rather
  * than having to scrape dmesg. */
 static const bool ac_kp_essential[ARRAY_SIZE(ac_kprobes)] = {
-    true, false,    /* ptrace, ptrace (compat) */
+    true,                               /* ptrace */
+    IS_ENABLED(CONFIG_IA32_EMULATION),  /* ptrace (compat) */
     IS_ENABLED(CONFIG_X86_X32_ABI),     /* ptrace (x32) */
-    true, false,    /* process_vm_readv, process_vm_readv (compat) */
-    true, false,    /* process_vm_writev, process_vm_writev (compat) */
+    true,                               /* process_vm_readv */
+    IS_ENABLED(CONFIG_IA32_EMULATION),  /* process_vm_readv (compat) */
+    true,                               /* process_vm_writev */
+    IS_ENABLED(CONFIG_IA32_EMULATION),  /* process_vm_writev (compat) */
 };
 static const bool ac_kretp_essential[ARRAY_SIZE(ac_kretprobes)] = {
     true,           /* kernel_clone -- fork inheritance */
     true, true,     /* execve, execveat -- exec rekey */
-    false, false,   /* execve, execveat (compat) */
+    IS_ENABLED(CONFIG_IA32_EMULATION),  /* execve (compat) */
+    IS_ENABLED(CONFIG_IA32_EMULATION),  /* execveat (compat) */
     IS_ENABLED(CONFIG_X86_X32_ABI),     /* execve (x32) */
     IS_ENABLED(CONFIG_X86_X32_ABI),     /* execveat (x32) */
 };
