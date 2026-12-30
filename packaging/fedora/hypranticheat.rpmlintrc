@@ -1,0 +1,14 @@
+# Findings that are intentional. Anything else rpmlint reports as an error
+# fails scripts/packaging-smoke.sh.
+
+# Technical terms, not typos
+addFilter("spelling-error")
+# The daemon binary is execute-only for other users (see the Makefile)
+addFilter("hypranticheat.x86_64: E: (non-standard-executable-perm|non-readable) /usr/bin/anticheat 711")
+# The server's bearer keys
+addFilter("hypranticheat-server.noarch: E: non-standard-dir-perm /etc/anticheat 750")
+addFilter("hypranticheat-server.noarch: E: non-readable /etc/anticheat/ac_server.env 600")
+# Module source for DKMS to build, so no binaries. Not noarch: it only
+# supports x86-64.
+addFilter("hypranticheat-dkms.x86_64: E: no-binary")
+addFilter("hypranticheat-dkms.x86_64: W: (devel-file-in-non-devel-package|only-non-binary-in-usr-lib)")

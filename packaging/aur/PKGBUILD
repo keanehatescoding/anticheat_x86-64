@@ -1,20 +1,21 @@
 # Maintainer: keanehatescoding
 #
-# Split package: the DKMS-built kernel module (hypranticheat-dkms) and
-# the userspace daemon/CLI (hypranticheat) are separate so either can be
+# Split package: the DKMS-built kernel module (hypranticheat-dkms), the
+# userspace daemon/CLI (hypranticheat) and the report server
+# (hypranticheat-server) are separate so each can be
 # reinstalled/rebuilt without touching the other -- the normal reason
 # kernel-module AUR packages split this way. See RELEASING.md in the
 # upstream repo for how pkgver here is kept in sync with dkms.conf's
 # PACKAGE_VERSION / MODULE_VERSION(...).
 pkgbase=hypranticheat
-pkgname=(hypranticheat hypranticheat-dkms)
+pkgname=(hypranticheat hypranticheat-dkms hypranticheat-server)
 pkgver=1.0.0
 pkgrel=1
 pkgdesc="Kernel-mode anticheat: syscall/module integrity, ptrace denial, RWX/anon-exec detection"
 arch=('x86_64')
 url="https://github.com/keanehatescoding/anticheat_x86-64"
 license=('MIT OR GPL-2.0-only')
-makedepends=('dkms')
+makedepends=('dkms' 'python')
 # A git+#tag= VCS source is always sha256sums=('SKIP') by design (there's
 # no meaningful checksum for a mutable ref) -- which also means a moved
 # tag would silently change what gets built with no integrity failure.
@@ -96,4 +97,23 @@ package_hypranticheat-dkms() {
     # pre-create the (empty, private) directory so that has somewhere to
     # write regardless of install order.
     install -dm700 "$pkgdir/var/lib/anticheat/mok"
+    install -Dm755 scripts/dkms-helper.sh "$pkgdir/usr/lib/hypranticheat/dkms-helper.sh"
+}
+
+package_hypranticheat-server() {
+    pkgdesc="Ban-pipeline report server for a kernel-mode anticheat"
+    arch=('any')
+    depends=('python')
+    backup=('etc/anticheat/ac_server.env')
+
+    cd "$_srcname-$pkgver"
+    install -Dm755 server/ac_server.py "$pkgdir/usr/lib/hypranticheat-server/ac_server.py"
+    install -dm755 "$pkgdir/usr/lib/systemd/system"
+    sh packaging/server/gen-unit.sh > "$pkgdir/usr/lib/systemd/system/ac_server.service"
+    install -Dm644 packaging/server/sysusers.conf "$pkgdir/usr/lib/sysusers.d/hypranticheat-server.conf"
+    # Holds the bearer keys; systemd reads it as root.
+    install -dm750 "$pkgdir/etc/anticheat"
+    install -m600 packaging/server/ac_server.env "$pkgdir/etc/anticheat/ac_server.env"
+    install -Dm644 README.md "$pkgdir/usr/share/doc/$pkgname/README.md"
+    install -Dm644 LICENSE-MIT LICENSE-GPL -t "$pkgdir/usr/share/licenses/$pkgname/"
 }

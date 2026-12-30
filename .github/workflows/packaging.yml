@@ -1,0 +1,39 @@
+name: Packaging
+
+# Builds, lints, installs and removes the Debian, Fedora and AUR packages in
+# containers. What is and isn't covered: scripts/packaging-smoke.sh.
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  smoke:
+    name: packages (${{ matrix.image }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { distro: debian, image: "debian:trixie" }
+          # Oldest DKMS the packages meet in practice (3.0.10), which
+          # reports missing kernel headers differently.
+          - { distro: debian, image: "debian:bookworm" }
+          - { distro: fedora, image: "fedora:latest" }
+          - { distro: arch, image: "archlinux:base-devel" }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - name: Build, lint, install, exercise and remove the packages
+        env:
+          IMAGE: ${{ matrix.image }}
+          DISTRO: ${{ matrix.distro }}
+        run: |
+          docker run --rm -v "$PWD:/src:ro" "$IMAGE" \
+            /src/scripts/packaging-smoke.sh "$DISTRO"
