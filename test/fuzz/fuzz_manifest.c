@@ -144,8 +144,16 @@ static void fuzz_manifest_check_reply(const uint8_t *data, size_t size,
     clean_len = ac_vklayer_sanitize_field(clean, sizeof(clean),
                           &changed);
     if (clean_len != out->disable_env_len ||
-        memcmp(clean, out->disable_env, clean_len) != 0)
-        abort();
+        memcmp(clean, out->disable_env, clean_len) != 0) {
+        /* The extractor marks a declared-but-unproven key as
+         * untrusted without copying its bytes when it cannot prove
+         * which key the loader will read (ambiguous layer structure,
+         * a decoy/nested copy, or an unscoped-but-ambiguous form).
+         * The wire then carries an empty untrusted key; accept that. */
+        if (!(out->disable_env_len == 0 && out->disable_env[0] == '\0' &&
+              (out->reserved & AC_VKLAYER_FLAG_DISABLE_ENV_UNTRUSTED)))
+            abort();
+    }
     flag = (out->reserved & AC_VKLAYER_FLAG_DISABLE_ENV_UNTRUSTED) != 0;
     expect = !saw_closing_quote || overflowed || escaped ||
          (out->disable_env_len > 0 && changed);
