@@ -1,5 +1,6 @@
 #!/usr/bin/make -f
-# Builds the two hypranticheat / hypranticheat-dkms binary packages. See
+# Builds the hypranticheat, hypranticheat-dkms and hypranticheat-server
+# binary packages. See
 # packaging/debian/README.md for how to actually invoke this (debian/ has
 # to be staged at the repo root first -- dpkg-buildpackage doesn't look in
 # packaging/debian for it).
@@ -24,6 +25,7 @@ override_dh_auto_test:
 	# already runs the mock suite on every push; nothing to duplicate
 	# here.
 	python3 -m py_compile server/ac_server.py
+
 override_dh_auto_install:
 	install -Dm711 anticheat debian/hypranticheat/usr/bin/anticheat
 	install -dm755 debian/hypranticheat/var/lib/anticheat/baselines
@@ -40,10 +42,36 @@ override_dh_auto_install:
 	# somewhere to write regardless of install order -- same reasoning
 	# as scripts/dkms-install.sh and the AUR package.
 	install -dm700 debian/hypranticheat-dkms/var/lib/anticheat/mok
+	install -Dm755 scripts/dkms-helper.sh \
+	        debian/hypranticheat-dkms/usr/lib/hypranticheat/dkms-helper.sh
+
+	install -Dm755 server/ac_server.py \
+	        debian/hypranticheat-server/usr/lib/hypranticheat-server/ac_server.py
+	install -Dm600 packaging/server/ac_server.env \
+	        debian/hypranticheat-server/etc/anticheat/ac_server.env
+	# Where dh_installsystemd and dh_installsysusers pick them up.
+	sh packaging/server/gen-unit.sh > debian/hypranticheat-server.ac_server.service
+	cp packaging/server/sysusers.conf debian/hypranticheat-server.sysusers
+
+# Not enabled (and so not started) on install, unlike Debian's default: it
+# can't run until the admin has set its keys. Don't add --no-start: it leaves
+# a running server stopped after an upgrade, and running after the package is
+# removed.
+override_dh_installsystemd:
+	dh_installsystemd --name=ac_server --no-enable
+
+# Not part of the compat 13 sequence. The user has to exist before the
+# service can be started.
+execute_before_dh_installsystemd:
+	dh_installsysusers
 
 # dh_fixperms makes every file world-readable, which would undo the
 # execute-only mode of the daemon binary (see the install target in the
-# Makefile), so set it again afterwards.
+# Makefile) and the root-only modes of the module signing key's directory and
+# the server's keys, so set them again afterwards.
 override_dh_fixperms:
 	dh_fixperms
 	chmod 0711 debian/hypranticheat/usr/bin/anticheat
+	chmod 0700 debian/hypranticheat-dkms/var/lib/anticheat/mok
+	chmod 0750 debian/hypranticheat-server/etc/anticheat
+	chmod 0600 debian/hypranticheat-server/etc/anticheat/ac_server.env

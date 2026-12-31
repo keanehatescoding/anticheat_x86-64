@@ -1,7 +1,7 @@
 #!/bin/sh
-# DKMS registration + Secure Boot MOK enrollment prompt, mirroring
-# scripts/dkms-install.sh and the AUR package's hypranticheat-dkms.install
-# in the upstream repo.
+# DKMS registration + Secure Boot MOK enrollment. The build and enrollment
+# steps themselves are in scripts/dkms-helper.sh, shared with
+# scripts/dkms-install.sh and the Fedora and AUR packages.
 #
 # /etc/dkms/framework.conf.d/anticheat.conf (the system-wide signing-key
 # config DKMS's built-in Secure Boot signing reads) and
@@ -12,87 +12,7 @@
 # overwritten.
 set -e
 
-# DKMS's own exit code for "kernel headers for this kernel cannot be
-# found" is 21 (see prepare_kernel() in /usr/sbin/dkms) -- stable,
-# documented in dkms's own source header, and distinct from every other
-# failure class. Only that specific code is a "this will build itself
-# later via AUTOINSTALL" situation; every other nonzero exit is a real
-# failure and must not be reported as if it were fine.
-dkms_install() {
-    ver="$1"
-    rc=0
-    # --force: without it, `dkms install` for a version DKMS already has
-    # registered as installed (a pkgrel-only reinstall/upgrade that didn't
-    # change PACKAGE_VERSION, so $ver is unchanged and the stale-version
-    # cleanup loop above deliberately left it alone) can fail instead of
-    # rebuilding against the just-updated /usr/src/anticheat-$ver source --
-    # same reasoning as the AUR package's post_upgrade hook, which passes
-    # --force here for exactly this case.
-    dkms install --force -m anticheat -v "$ver" || rc=$?
-    case "$rc" in
-        0)
-            return 0
-            ;;
-        21)
-            echo "==> dkms install deferred -- no matching kernel headers yet;"
-            echo "==> it will build automatically the next time a kernel with"
-            echo "==> headers installed is booted (AUTOINSTALL, see dkms.conf)."
-            echo "==> note: the Secure Boot signing key also won't exist until"
-            echo "==> that later build actually happens; once it has (check"
-            echo "==> 'dkms status -m anticheat'), re-run:"
-            echo "==>   sudo mokutil --import /var/lib/anticheat/mok/mok.der"
-            echo "==> if Secure Boot is on, to pick up enrollment."
-            return 0
-            ;;
-        *)
-            echo "==> dkms install FAILED (exit $rc, not the missing-headers" >&2
-            echo "==> case above) -- see the dkms output above for the real" >&2
-            echo "==> error, and 'sudo dkms status -m anticheat' /" >&2
-            echo "==> /var/lib/dkms/anticheat/$ver/*/log/make.log for detail." >&2
-            return "$rc"
-            ;;
-    esac
-}
-
-enroll_mok_if_needed() {
-    cert=/var/lib/anticheat/mok/mok.der
-    [ -e "$cert" ] || return 0
-    if ! command -v mokutil >/dev/null 2>&1; then
-        echo "==> mokutil not found -- if Secure Boot is on, install it and run:"
-        echo "==>   sudo mokutil --import $cert"
-        return 0
-    fi
-    mokutil --sb-state 2>/dev/null | grep -qi enabled || return 0
-    if mokutil --test-key "$cert" 2>/dev/null | grep -qi "already enrolled"; then
-        return 0
-    fi
-
-    # mokutil --import always prompts for a one-time password on its
-    # controlling terminal -- it has no non-interactive mode. Debian
-    # policy requires maintainer scripts not to block on stdin (apt runs
-    # postinst with no tty in unattended/scripted installs), so only
-    # attempt it when one is actually available; otherwise defer with
-    # instructions, same as the missing-kernel-headers case above.
-    if [ ! -t 0 ] || [ ! -t 1 ]; then
-        echo "==> Secure Boot is ON and hypranticheat's signing key is not yet trusted,"
-        echo "==> but this install has no terminal to prompt for the MOK enrollment"
-        echo "==> password on (a scripted/unattended install). Enroll it manually:"
-        echo "==>   sudo mokutil --import $cert"
-        echo "==> then REBOOT and approve it in the blue 'MOK Management' screen."
-        return 0
-    fi
-
-    echo "==> Secure Boot is ON and hypranticheat's signing key is not yet trusted."
-    echo "==> Enrolling it now -- you will be asked to set a one-time password."
-    echo "==> REBOOT after this and approve the request in the blue 'MOK Management'"
-    echo "==> screen (Enroll MOK -> Continue -> enter the password -> Reboot). Until"
-    echo "==> you do this, the signed module will still fail to load."
-    if mokutil --import "$cert"; then
-        return 0
-    fi
-    echo "==> mokutil --import failed; enroll manually: sudo mokutil --import $cert" >&2
-    return 1
-}
+helper=/usr/lib/hypranticheat/dkms-helper.sh
 
 case "$1" in
     configure)
@@ -126,20 +46,23 @@ case "$1" in
 
         dkms add -m anticheat -v "$ver" 2>/dev/null || true
         rc=0
-        dkms_install "$ver" || rc=$?
+        # --force: a reinstall or packaging-only upgrade leaves $ver
+        # unchanged, and without it `dkms install` can fail on the
+        # already-installed version instead of rebuilding from the
+        # just-updated source.
+        "$helper" install "$ver" --force || rc=$?
         mok_rc=0
-        enroll_mok_if_needed || mok_rc=$?
+        "$helper" enroll-mok || mok_rc=$?
         if [ "$rc" -ne 0 ]; then
             # A genuine build/install failure (not the deferred-headers
-            # case above, which already returned 0) -- fail the postinst
+            # case, for which the helper returns 0) -- fail the postinst
             # so dpkg reports this package as not configured, rather than
             # silently swallowing it. Matches the AUR hook's behavior
             # (post_install there returns $rc the same way).
             exit "$rc"
         fi
-        echo "==> load it with: sudo modprobe anticheat"
         # A real (interactively attempted) MOK enrollment failure, not the
-        # deferred-no-tty case above (which already returned 0) -- fail the
+        # deferred-no-tty case (for which the helper returns 0) -- fail the
         # postinst here too rather than reporting configured-successfully
         # while Secure Boot is still going to refuse to load the module.
         [ "$mok_rc" -ne 0 ] && exit "$mok_rc"

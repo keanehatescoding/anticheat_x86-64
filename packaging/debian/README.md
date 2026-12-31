@@ -13,8 +13,9 @@ dpkg-buildpackage -us -uc -b
 
 (`-us -uc`: don't try to GPG-sign the source/changes files, which needs a
 key most build machines won't have configured. Drop them to sign a real
-release build.) This produces `../hypranticheat_<ver>_amd64.deb` and
-`../hypranticheat-dkms_<ver>_amd64.deb` (`.deb`s land in the parent
+release build.) This produces `../hypranticheat_<ver>_amd64.deb`,
+`../hypranticheat-dkms_<ver>_amd64.deb` and
+`../hypranticheat-server_<ver>_all.deb` (`.deb`s land in the parent
 directory by convention, not `debian/`). Remove the staged `debian/`
 directory afterwards (`rm -rf debian`) so it doesn't get committed by
 accident.
@@ -22,20 +23,20 @@ accident.
 ## Split package
 
 Same split as the AUR package (`packaging/aur/`) and for the same reason
-— either half can be reinstalled or rebuilt independently:
+— each can be reinstalled or rebuilt independently:
 
 - **`hypranticheat`** — the userspace daemon/CLI (`anticheat`), docs, and
   the `/var/lib/anticheat/baselines` state directory.
 - **`hypranticheat-dkms`** — the kernel module source, registered with
-  DKMS. `hypranticheat-dkms.postinst`/`.prerm` do the same
-  dkms-add/build/install + Secure Boot MOK-signing setup as
-  `scripts/dkms-install.sh` and the AUR package's `.install` hooks, wired
-  into dpkg's `configure`/`remove` maintainer-script actions instead of a
-  manual script run. `control` pins `dkms (>= 3.0)` because
+  DKMS from `hypranticheat-dkms.postinst`/`.prerm`. The build and Secure
+  Boot enrollment steps are in `scripts/dkms-helper.sh`, shared with the
+  other packages and `scripts/dkms-install.sh`. `control` pins `dkms (>= 3.0)` because
   `mok_signing_key`/`mok_certificate`/`framework.conf.d` support — what
   the postinst's `/etc/dkms/framework.conf.d/anticheat.conf` fragment
   relies on — was only added in DKMS 3.0; an older `dkms` would silently
   ignore that fragment and build unsigned.
+- **`hypranticheat-server`** — the ban-pipeline report server, only needed
+  on the machine that collects reports. See "Deployment" in the main README.
 
 ## Native package, not an archive upload
 
@@ -48,22 +49,27 @@ so `dpkg-buildpackage`/`debuild` produce a working, installable `.deb` for
 anyone building locally or hosting their own APT repo, the Debian
 equivalent of what `packaging/aur/PKGBUILD` gives Arch users.
 
-## Not yet verified
+## Testing
 
-Unlike the AUR package (built and `namcap`-checked on a real Arch
-machine — see `packaging/aur/README.md`), this has **not** been run
-through a real `dpkg-buildpackage`/`lintian`/`apt install` cycle — none of
-`dpkg-buildpackage`, `debhelper`, or `lintian` were available in the
-environment this was authored in. Before relying on this for a real
-install, build it and check `lintian ../hypranticheat*.changes` comes back
-clean, and run through a real `apt install ../hypranticheat*.deb` /
-`apt remove hypranticheat-dkms` cycle on a disposable VM (the DKMS + MOK
-setup mutates real system state — `/etc/dkms/`, `/var/lib/dkms/`, the
-running kernel's module tree — same reason the AUR README gives for not
-testing `pacman -U` on the authoring machine). A container isn't enough
-for the full cycle: it shares the host kernel, so it can't actually build
-against or load a real kernel module, and has no UEFI to enroll a MOK
-into — it only exercises package install/removal and the maintainer
-scripts' own logic (the dkms-status parsing, the `--force`/upgrade
-handling, the tty-gated MOK messaging), not the DKMS build or Secure Boot
-enrollment themselves.
+`scripts/packaging-smoke.sh debian` builds, lints, installs, exercises and
+removes these packages in a throwaway container (the command is at the top
+of the script). `.github/workflows/packaging.yml` runs it on every pull
+request. DKMS really builds and signs the module there, against the
+distribution's kernel headers.
+
+Not covered, because a container can't: loading the module, enrolling a
+key in real Secure Boot firmware (a stand-in `mokutil` checks when it is
+called), and running the report server under systemd.
+
+## Supported releases
+
+Debian 13 or later, and the Ubuntu LTS releases that have a new enough
+kernel (the module needs 6.12 or later):
+
+- **Ubuntu 26.04**: works with its default kernel.
+- **Ubuntu 24.04**: needs the HWE kernel and headers
+  (`linux-generic-hwe-24.04`); its original kernel is 6.8. While
+  `hypranticheat-dkms` is installed, 24.04's DKMS (3.0.11) treats a too-old
+  kernel as an error, so installing headers for 6.8 fails.
+- **Ubuntu 22.04**: not supported. Its newest kernel is 6.8 and its DKMS is
+  older than 3.0.

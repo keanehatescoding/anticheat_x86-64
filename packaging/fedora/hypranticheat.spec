@@ -1,7 +1,7 @@
 Name:           hypranticheat
 Version:        1.0.0
 Release:        1%{?dist}
-Summary:        Kernel-mode anticheat: syscall/module integrity, ptrace denial, RWX/anon-exec detection
+Summary:        Daemon and CLI for a kernel-mode anticheat
 
 License:        MIT OR GPL-2.0-only
 URL:            https://github.com/keanehatescoding/anticheat_x86-64
@@ -14,6 +14,7 @@ Source0:        %{url}/archive/refs/tags/v%{version}.tar.gz
 
 BuildRequires:  gcc
 BuildRequires:  make
+BuildRequires:  systemd-rpm-macros
 Requires:       glibc
 
 # Only x86-64 is supported: the kernel module hooks __x64_sys_*/
@@ -54,13 +55,28 @@ kernel headers for the running kernel.
 On install this package also points DKMS's built-in Secure Boot signing
 at a self-generated Machine Owner Key (MOK) under /var/lib/anticheat/mok/.
 Fedora packaging guidelines don't allow an interactive scriptlet, so unlike
-upstream's scripts/dkms-install.sh and the AUR package, this package does
+upstream's scripts/dkms-install.sh, this package does
 NOT run the MOK enrollment prompt for you -- if Secure Boot is on, enroll
 it yourself once after installing with "sudo mokutil --import
 /var/lib/anticheat/mok/mok.der", then reboot and approve it in the blue
 "MOK Management" screen (Enroll MOK -> Continue -> enter the one-time
 password -> Reboot). Until you do this, the signed module will fail to
 load.
+
+%package server
+Summary:        Ban-pipeline report server for a kernel-mode anticheat
+BuildArch:      noarch
+Requires:       python3
+%{?systemd_requires}
+
+%description server
+HTTP server that collects the reports hypranticheat daemons send and
+answers ban lookups, backed by SQLite. It is only needed on the machine
+that collects reports, not on the machines being protected.
+
+The service (ac_server) is installed disabled: set its keys in
+/etc/anticheat/ac_server.env first. It has no TLS of its own and listens
+on localhost, so put a reverse proxy in front of it.
 
 %prep
 %autosetup -n anticheat_x86-64-%{version}
@@ -90,6 +106,14 @@ install -Dm644 /dev/stdin \
 # pre-create the (empty, private) directory so that has somewhere to
 # write regardless of install order.
 install -dm700 %{buildroot}%{_localstatedir}/lib/anticheat/mok
+install -Dm755 scripts/dkms-helper.sh %{buildroot}%{_prefix}/lib/hypranticheat/dkms-helper.sh
+
+install -Dm755 server/ac_server.py %{buildroot}%{_prefix}/lib/hypranticheat-server/ac_server.py
+install -dm755 %{buildroot}%{_unitdir}
+sh packaging/server/gen-unit.sh > %{buildroot}%{_unitdir}/ac_server.service
+install -Dm644 packaging/server/sysusers.conf %{buildroot}%{_sysusersdir}/hypranticheat-server.conf
+install -dm750 %{buildroot}%{_sysconfdir}/anticheat
+install -m600 packaging/server/ac_server.env %{buildroot}%{_sysconfdir}/anticheat/ac_server.env
 
 %files
 %license LICENSE-MIT LICENSE-GPL
@@ -107,12 +131,27 @@ install -dm700 %{buildroot}%{_localstatedir}/lib/anticheat/mok
 %{_usrsrc}/anticheat-%{version}/src
 %config(noreplace) %{_sysconfdir}/dkms/framework.conf.d/anticheat.conf
 %dir %attr(0700,root,root) %{_localstatedir}/lib/anticheat/mok
+%{_prefix}/lib/hypranticheat
 
-# DKMS's own exit code for "kernel headers for this kernel cannot be found"
-# is 21 (see prepare_kernel() in dkms itself) -- stable, documented in
-# dkms's own source, and distinct from every other failure class. Only
-# that specific code is a "this will build itself later via AUTOINSTALL"
-# situation (see dkms.conf); every other nonzero exit is a real failure.
+%files server
+%license LICENSE-MIT LICENSE-GPL
+%doc README.md
+%{_prefix}/lib/hypranticheat-server
+%{_unitdir}/ac_server.service
+%{_sysusersdir}/hypranticheat-server.conf
+%dir %attr(0750,root,root) %{_sysconfdir}/anticheat
+# Holds the bearer keys; systemd reads it as root.
+%config(noreplace) %attr(0600,root,root) %{_sysconfdir}/anticheat/ac_server.env
+
+%post server
+%systemd_post ac_server.service
+
+%preun server
+%systemd_preun ac_server.service
+
+%postun server
+%systemd_postun_with_restart ac_server.service
+
 %post dkms
 # Remove any previously-registered anticheat DKMS version other than this
 # one, so an upgrade doesn't leave a stale build registered alongside the
@@ -141,57 +180,11 @@ done
 # reasoning as the AUR package's post_upgrade hook, which passes --force
 # here for exactly this case.
 dkms add -m anticheat -v %{version} >/dev/null 2>&1 || true
-dkms install --force -m anticheat -v %{version}
+%{_prefix}/lib/hypranticheat/dkms-helper.sh install %{version} --force
 rc=$?
-case "$rc" in
-    0)
-        ;;
-    21)
-        echo "==> dkms install deferred -- no matching kernel headers yet;"
-        echo "==> it will build automatically the next time a kernel with"
-        echo "==> headers installed is booted (AUTOINSTALL, see dkms.conf)."
-        echo "==> note: the Secure Boot signing key also won't exist until"
-        echo "==> that later build actually happens -- once it has (check"
-        echo "==> 'dkms status -m anticheat'), re-run:"
-        echo "==>   sudo mokutil --import /var/lib/anticheat/mok/mok.der"
-        echo "==> if Secure Boot is on, to pick up enrollment."
-        rc=0
-        ;;
-    *)
-        echo "==> dkms install FAILED (exit $rc, not the missing-headers" >&2
-        echo "==> case above) -- see the dkms output above for the real" >&2
-        echo "==> error, and 'sudo dkms status -m anticheat' /" >&2
-        echo "==> /var/lib/dkms/anticheat/%{version}/*/log/make.log for detail." >&2
-        ;;
-esac
+# Fedora packaging guidelines require scriptlets to never be interactive.
+%{_prefix}/lib/hypranticheat/dkms-helper.sh enroll-mok --no-prompt
 
-# Fedora packaging guidelines require scriptlets to never be interactive
-# (rpm-scriptlets(7); a %post can run with both stdin/stdout attached to a
-# real terminal during an interactive `dnf install`, unlike Debian's more
-# permissive-when-a-tty's-present policy -- see the tty-gated version of
-# this in packaging/debian/hypranticheat-dkms.postinst), so unlike that
-# script, this one never calls `mokutil --import` itself at all -- only
-# ever prints the manual command (also documented in %description dkms).
-cert=/var/lib/anticheat/mok/mok.der
-if [ -e "$cert" ]; then
-    if ! command -v mokutil >/dev/null 2>&1; then
-        echo "==> mokutil not found -- if Secure Boot is on, install it and run:"
-        echo "==>   sudo mokutil --import $cert"
-    elif mokutil --sb-state 2>/dev/null | grep -qi enabled; then
-        if mokutil --test-key "$cert" 2>/dev/null | grep -qi "already enrolled"; then
-            :
-        else
-            echo "==> Secure Boot is ON and hypranticheat's signing key is not yet trusted."
-            echo "==> Enroll it manually (this scriptlet won't prompt for you):"
-            echo "==>   sudo mokutil --import $cert"
-            echo "==> then REBOOT and approve it in the blue 'MOK Management' screen"
-            echo "==> (Enroll MOK -> Continue -> enter the password -> Reboot). Until you"
-            echo "==> do this, the signed module will still fail to load."
-        fi
-    fi
-fi
-
-[ "$rc" -eq 0 ] && echo "==> load it with: sudo modprobe anticheat"
 exit "$rc"
 
 %preun dkms
@@ -209,3 +202,4 @@ exit 0
 - Initial Fedora packaging: hypranticheat (daemon/CLI) and
   hypranticheat-dkms (kernel module via DKMS + Secure Boot MOK signing,
   same setup as scripts/dkms-install.sh and the AUR package).
+- Add hypranticheat-server, the ban-pipeline report server.
