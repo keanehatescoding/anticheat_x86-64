@@ -543,8 +543,9 @@ variable up only for a manifest with exactly one layer and no other object
 beside it. The members it uses (`layer` or `layers`, `name`, `library_path`,
 `disable_environment`) may not be repeated or spelled in another case, no
 member name may contain JSON escapes, and the values it uses may not contain
-escapes or be longer than 255 bytes. In any other manifest the layer is
-reported even if the process has disabled it, marked as unconfirmed.
+escapes or be longer than 255 bytes. In any other manifest that
+declares the variable, the layer is reported as unconfirmed, even if the
+process has disabled it.
 
 Some manifests that the loader accepts still give a missing or wrong entry.
 When a manifest breaks the rules above, `name` and `library_path` are each
@@ -1028,8 +1029,7 @@ it won't create one. Run the `sqlite3` line as the `anticheat` user (or
 root) from cron/a systemd timer
 once the directory's in place; WAL mode (already enabled — see
 `Store._connect()`) means this doesn't block concurrent reads/writes
-while it runs. In a crontab, write the date as
-`$(date +\%F)`: cron ends the command at a `%` without a backslash.
+while it runs.
 
 `server/test_server.sh` exercises the full server (report → review → ban
 → query → unban → query) with no root and no kernel module, and CI runs
