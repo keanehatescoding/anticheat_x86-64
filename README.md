@@ -507,9 +507,16 @@ the same directory don't crash or hang the check, they're just skipped.
 layer from the report, so a manifest could be written to make the daemon see
 a different variable than the Vulkan loader does. The daemon looks the
 variable up only for a manifest with exactly one layer and no other object
-beside it, where none of the fields is repeated, spelled in another case,
-written with JSON escapes or longer than 255 bytes. In any other manifest the
-layer is reported even if the process has disabled it, marked as unconfirmed.
+beside it. The members it uses (`layer` or `layers`, `name`, `library_path`,
+`disable_environment`) may not be repeated or spelled in another case, no
+member name may contain JSON escapes, and the values it uses may not contain
+escapes or be longer than 255 bytes. In any other manifest the layer is
+reported even if the process has disabled it, marked as unconfirmed.
+
+Two kinds of manifest still keep a layer out of the report, although the
+loader accepts them: one whose `name` or `library_path` member is escaped or
+spelled in another case (`"Name"`) is skipped, and of several layers in one
+file only the first is reported.
 
 **Manifest parsing runs in a short-lived sandboxed worker (#34).** The
 one-shot `scan --check-implicit-layers` path no longer parses manifest

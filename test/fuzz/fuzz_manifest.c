@@ -53,7 +53,9 @@
  * from Vulkan-Loader v1.4.326: whitespace is every byte up to 0x20, member
  * names are decoded and compared without case, the first match wins, and
  * what follows the root value is ignored.  It accepts some input the loader
- * rejects (such as odd numbers), which only makes the checks stricter. */
+ * rejects (such as odd numbers), and takes objects after "layer" for layers
+ * in every file, not only in format 1.0.0 as the loader does.  Both only make
+ * the checks stricter. */
 struct model {
     const char *p, *end;
     unsigned int layers;                /* objects taken for a layer */
@@ -174,6 +176,8 @@ static int model_value(struct model *m, enum model_ctx ctx, int depth)
                    !(seen & 2U)) {
             seen |= 2U;
             sub = IN_LAYERS;
+        } else if (ctx == IN_ROOT && (seen & 1U)) {
+            sub = IN_LAYER;
         } else if (ctx == IN_LAYER &&
                    !strcasecmp(name, "disable_environment") && !(seen & 4U)) {
             seen |= 4U;

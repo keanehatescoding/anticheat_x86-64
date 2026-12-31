@@ -1,0 +1,5 @@
+{"file_format_version": "1.0.0",
+ "layer": {"name": "VK_LAYER_a", "library_path": "/a.so",
+           "disable_environment": {"OFF": "1"}},
+ "x": {"name": "VK_LAYER_b", "library_path": "/b.so",
+       "disable_environment": {"REAL": "1"}}}
