@@ -22,9 +22,10 @@ jobs:
       matrix:
         include:
           - { distro: debian, image: "debian:trixie" }
-          # Oldest DKMS the packages meet in practice (3.0.10), which
-          # reports missing kernel headers differently.
-          - { distro: debian, image: "debian:bookworm" }
+          # Oldest supported DKMS (3.0.11), which reports missing kernel
+          # headers differently.
+          - { distro: debian, image: "ubuntu:24.04" }
+          - { distro: debian, image: "ubuntu:26.04" }
           - { distro: fedora, image: "fedora:latest" }
           - { distro: arch, image: "archlinux:base-devel" }
     steps:

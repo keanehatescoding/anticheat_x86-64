@@ -54,16 +54,22 @@ equivalent of what `packaging/aur/PKGBUILD` gives Arch users.
 `scripts/packaging-smoke.sh debian` builds, lints, installs, exercises and
 removes these packages in a throwaway container (the command is at the top
 of the script). `.github/workflows/packaging.yml` runs it on every pull
-request. DKMS really builds and signs the module there, against Debian's
-kernel headers.
+request. DKMS really builds and signs the module there, against the
+distribution's kernel headers.
 
 Not covered, because a container can't: loading the module, enrolling a
 key in real Secure Boot firmware (a stand-in `mokutil` checks when it is
 called), and running the report server under systemd.
 
-## Debian 12
+## Supported releases
 
-The module needs kernel 6.12 or later, and Debian 12's own kernel is 6.1.
-Use the kernel and headers from `bookworm-backports`. While
-`hypranticheat-dkms` is installed, Debian 12's DKMS (3.0.10) treats a
-too-old kernel as an error, so installing headers for 6.1 fails.
+Debian 13 or later, and the Ubuntu LTS releases that have a new enough
+kernel (the module needs 6.12 or later):
+
+- **Ubuntu 26.04**: works with its default kernel.
+- **Ubuntu 24.04**: needs the HWE kernel and headers
+  (`linux-generic-hwe-24.04`); its original kernel is 6.8. While
+  `hypranticheat-dkms` is installed, 24.04's DKMS (3.0.11) treats a too-old
+  kernel as an error, so installing headers for 6.8 fails.
+- **Ubuntu 22.04**: not supported. Its newest kernel is 6.8 and its DKMS is
+  older than 3.0.

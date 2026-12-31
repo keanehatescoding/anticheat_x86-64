@@ -1202,7 +1202,8 @@ MOK setup as `scripts/dkms-install.sh`, wired into `pacman`'s own
 `post_install`/`post_upgrade`/`pre_remove` hooks instead of a manual
 script run — see `packaging/aur/README.md`.
 
-**Debian / Ubuntu:** `packaging/debian/` is a `debian/` control directory
+**Debian 13+ / Ubuntu LTS (24.04 with the HWE kernel, 26.04):**
+`packaging/debian/` is a `debian/` control directory
 (stage it as `debian/` at the repo root to build — see
 `packaging/debian/README.md`) producing the same `hypranticheat`/
 `hypranticheat-dkms` split, with the DKMS + MOK setup wired into
