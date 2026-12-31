@@ -56,21 +56,7 @@ cleanup() {
 trap cleanup EXIT
 
 echo "== fetching linux-$KVER =="
-# Download to a file with retries rather than piping straight into tar:
-# a real HTTP/2 PROTOCOL_ERROR from cdn.kernel.org has been observed
-# mid-transfer in practice, and curl's default retry logic doesn't cover
-# it (only clear-cut connect/timeout failures). Piping a retried request
-# into a live pipe is also a correctness risk on its own -- a retry
-# re-emits the full file from byte 0, landing after whatever partial
-# bytes the failed first attempt already wrote, corrupting the archive
-# instead of just failing loudly.
-curl -fsSL --retry 5 --retry-delay 3 --retry-all-errors \
-    -o "$WORKDIR/linux-$KVER.tar.xz" \
-    "https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-$KVER.tar.xz"
-curl -fsSL -o "$WORKDIR/sha256sums.asc" \
-    "https://cdn.kernel.org/pub/linux/kernel/v6.x/sha256sums.asc"
-grep "linux-$KVER.tar.xz" "$WORKDIR/sha256sums.asc" | (cd "$WORKDIR" && sha256sum -c -)
-tar -xJf "$WORKDIR/linux-$KVER.tar.xz" -C "$WORKDIR"
+./scripts/fetch-kernel-source.sh "$KVER" "$WORKDIR"
 
 # Pick the compiler for the test kernel. linux-6.12.0 predates GCC 15 and does
 # not build with it: GCC 15 defaults to -std=gnu23 (the x86 EFI stub and boot
