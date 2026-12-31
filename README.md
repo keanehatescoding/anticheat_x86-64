@@ -546,10 +546,12 @@ member name may contain JSON escapes, and the values it uses may not contain
 escapes or be longer than 255 bytes. In any other manifest the layer is
 reported even if the process has disabled it, marked as unconfirmed.
 
-Two kinds of manifest still keep a layer out of the report, although the
-loader accepts them: one whose `name` or `library_path` member is escaped or
-spelled in another case (`"Name"`) is skipped, and of several layers in one
-file only the first is reported.
+Some manifests that the loader accepts still give a missing or wrong entry.
+When a manifest breaks the rules above, `name` and `library_path` are each
+taken from the first place in the file that has that exact spelling. If either
+is only there escaped or in another case (`"Name"`), the manifest is skipped.
+Of several layers in one file only one is reported, and its name and path can
+come from different layers.
 
 **Manifest parsing runs in a short-lived sandboxed worker (#34).** The
 one-shot `scan --check-implicit-layers` path no longer parses manifest
@@ -1026,7 +1028,8 @@ it won't create one. Run the `sqlite3` line as the `anticheat` user (or
 root) from cron/a systemd timer
 once the directory's in place; WAL mode (already enabled — see
 `Store._connect()`) means this doesn't block concurrent reads/writes
-while it runs.
+while it runs. In a crontab, write the date as
+`$(date +\%F)`: cron ends the command at a `%` without a backslash.
 
 `server/test_server.sh` exercises the full server (report → review → ban
 → query → unban → query) with no root and no kernel module, and CI runs

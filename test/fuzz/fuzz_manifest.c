@@ -79,35 +79,40 @@ static int model_eat(struct model *m, char c)
 }
 
 /* Decodes a string into out, which holds outsz bytes, cutting it to fit.
- * A code point above 0x7f becomes a byte that is in no name of interest. */
+ * A code point above 0x7f becomes a byte that is in no name of interest.  \u
+ * with a malformed digit is a NUL, and still takes up four characters. */
 static int model_string(struct model *m, char *out, size_t outsz)
 {
+    const char *q;              /* the closing quote */
     size_t n = 0;
 
     if (!model_eat(m, '"'))
         return 0;
-    while (m->p < m->end && *m->p != '"') {
+    for (q = m->p; q < m->end && *q != '"'; q++)
+        if (*q == '\\')
+            q++;
+    if (q >= m->end)
+        return 0;
+    while (m->p < q) {
         char c = *m->p++;
 
         if (c == '\\') {
             static const char from[] = "\"\\/bfnrt", to[] = "\"\\/\b\f\n\r\t";
             const char *k;
 
-            if (m->p >= m->end)
-                return 0;
             c = *m->p++;
             if (c == 'u') {
                 unsigned int v = 0;
                 int i;
 
-                for (i = 0; i < 4; i++, m->p++) {
-                    if (m->p >= m->end || !isxdigit((unsigned char)*m->p))
-                        return 0;
-                    v = v * 16 + (unsigned int)(isdigit((unsigned char)*m->p) ?
-                        *m->p - '0' : tolower((unsigned char)*m->p) - 'a' + 10);
-                }
-                if (v == 0)
+                if (q - m->p < 4)
                     return 0;
+                for (i = 0; i < 4 && isxdigit((unsigned char)m->p[i]); i++)
+                    v = v * 16 + (unsigned int)(isdigit((unsigned char)m->p[i]) ?
+                        m->p[i] - '0' : tolower((unsigned char)m->p[i]) - 'a' + 10);
+                if (i < 4)
+                    v = 0;
+                m->p += 4;
                 c = v > 0x7f ? (char)0xff : (char)v;
             } else {
                 k = c ? strchr(from, c) : NULL;

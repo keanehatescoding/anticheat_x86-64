@@ -4100,9 +4100,10 @@ struct json_span {
 
 /* Compare the contents of a JSON string literal (without quotes) to
  * target after decoding JSON escapes, ignoring case as the loader does.
- * Only ASCII target strings are needed here ("disable_environment"); a
- * non-ASCII code point or an invalid escape cannot equal one and fails
- * closed.  Bounded by len; never reads past the terminator. */
+ * Only ASCII target strings are needed here ("disable_environment"), so a
+ * non-ASCII code point cannot equal one, nor can a string the loader rejects.
+ * The loader reads \u with a malformed digit as \u0000, and compares names
+ * only up to a NUL.  Bounded by len; never reads past the terminator. */
 static int json_string_decodes_to(const char *s, size_t len,
                                   const char *target)
 {
@@ -4141,10 +4142,14 @@ static int json_string_decodes_to(const char *s, size_t len,
                         d = h - 'a' + 10;
                     else if (h >= 'A' && h <= 'F')
                         d = h - 'A' + 10;
-                    else
-                        return 0;
+                    else {
+                        v = 0;
+                        break;
+                    }
                     v = (v << 4) | (unsigned int)d;
                 }
+                if (v == 0)
+                    return ti == tlen;
                 if (v > 0x7f)
                     return 0;
                 c = v;

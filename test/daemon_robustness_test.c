@@ -315,6 +315,11 @@ static void test_disable_variable(void)
         { "an escaped member name", "{\"layer\":{" T_LAYER ","
           "\"disable\\u005fenvironment\":{\"OFF\":\"1\"}," T_DIS("SET") "}}",
           NULL },
+        /* To the loader, a NUL ends the name and a bad \u escape is one. */
+        { "a member name with a NUL escape", "{\"layer\":{" T_LAYER ","
+          "\"disable_environment\\u0000x\":{\"OFF\":\"1\"}}}", NULL },
+        { "a member name with a malformed \\u escape", "{\"layer\":{" T_LAYER
+          ",\"disable_environment\\u00zz\":{\"OFF\":\"1\"}}}", NULL },
         { "one in an object before the layer", "{\"x\":{" T_DIS("SET") "},"
           "\"layer\":{" T_LAYER "," T_DIS("OFF") "}}", NULL },
         { "one in an object after the layer", "{\"layer\":{" T_LAYER "},"
