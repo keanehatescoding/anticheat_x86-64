@@ -30,14 +30,15 @@ normal reason kernel-module AUR packages are structured this way.
 `git+#tag=` source would force. This only resolves once that version is
 actually tagged (see `RELEASING.md`); `sha256sums` is a placeholder until
 then. To test mechanically before a real tag exists: build a local
-tarball with the same layout GitHub's archive produces —
+tarball with the same layout GitHub's archive produces,
+from the root of the repository —
 
 ```sh
 git archive --format=tar --prefix=anticheat_x86-64-<pkgver>/ HEAD \
     | gzip > hypranticheat-<pkgver>.tar.gz
 ```
 
-— point `source=` at it with a `file://` URL, run `updpkgsums` (computes
+— point `source=` at it with a `file://` URL (the tarball's absolute path), run `updpkgsums` (computes
 a real checksum against the local file, same as it will against the real
 release tarball), build, and revert both `source=`/`sha256sums` before
 committing — do not commit anything pointing anywhere other than the

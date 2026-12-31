@@ -929,6 +929,26 @@ Its script is `/usr/lib/hypranticheat-server/ac_server.py` and its database
 is in `/var/lib/hypranticheat-server/`; use those paths in an `ExecStart=`
 override, e.g. to add `--trust-proxy`.
 
+To move from a manual install to the package, install the package, then run
+the commands below before you start its service. The old unit in
+`/etc/systemd/system` would otherwise be used instead of the package's, and
+the package starts with an empty database. Your keys in
+`/etc/anticheat/ac_server.env` still apply: if the package manager asks, keep
+your version.
+
+```sh
+sudo systemctl disable --now ac_server
+sudo install -d -m 0700 -o anticheat -g anticheat /var/lib/hypranticheat-server
+sudo sqlite3 /var/lib/anticheat/ac_server.db ".backup /var/lib/hypranticheat-server/ac_server.db"
+sudo chown anticheat:anticheat /var/lib/hypranticheat-server/ac_server.db
+sudo rm /etc/systemd/system/ac_server.service
+sudo systemctl daemon-reload
+```
+
+If you have overrides in `/etc/systemd/system/ac_server.service.d/`, change
+the old `/opt/anticheat/server` and `/var/lib/anticheat` paths in them. Then
+run `sudo systemctl enable --now ac_server`.
+
 **TLS.** There's no TLS in `ac_server.py` itself (see "No TLS" above) —
 put a reverse proxy in front for anything beyond localhost/LAN and pass
 `--trust-proxy` with `--trusted-proxy-cidr` covering that proxy, so rate
@@ -1011,7 +1031,8 @@ it won't create one. Run the `sqlite3` line as the `anticheat` user (or
 root) from cron/a systemd timer
 once the directory's in place; WAL mode (already enabled — see
 `Store._connect()`) means this doesn't block concurrent reads/writes
-while it runs.
+while it runs. In a crontab, write the date as
+`$(date +\%F)`: cron ends the command at a `%` without a backslash.
 
 `server/test_server.sh` exercises the full server (report → review → ban
 → query → unban → query) with no root and no kernel module, and CI runs
