@@ -1014,6 +1014,38 @@ static void test_hung_worker(void)
     close(sock);
 }
 
+/* Any other process of the worker's uid can stop it, and then its alarm
+ * can't end it. */
+static void test_stopped_worker(void)
+{
+    int i, sock = -1, tracked = 0;
+    pid_t pid = spawn_blocked_worker(&sock);
+    struct timespec t0, t1;
+    siginfo_t info;
+
+    CHECK(pid > 0, "spawn a worker to stop");
+    if (pid <= 0)
+        return;
+    CHECK(kill(pid, SIGSTOP) == 0 &&
+          waitid(P_PID, (id_t)pid, &info, WSTOPPED | WNOWAIT) == 0 &&
+          info.si_code == CLD_STOPPED, "the worker is stopped");
+    close(sock);
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    ac_worker_reap(pid, AC_VKLAYER_WORKER_CMD);
+    clock_gettime(CLOCK_MONOTONIC, &t1);
+    for (i = 0; i < AC_WORKER_STALE_SLOTS; i++)
+        tracked |= g_ac_worker_stale_pids[i] == pid;
+    CHECK(!tracked, "a stopped worker doesn't take a slot in the stale table");
+    CHECK(waitpid(pid, NULL, WNOHANG) == -1 && errno == ECHILD,
+          "a stopped worker is killed and reaped");
+    CHECK(elapsed_ms(&t0, &t1) < 1000, "within the bounded wait");
+    if (tracked) {
+        kill(pid, SIGKILL);
+        waitpid(pid, NULL, 0);
+        ac_worker_reap_stale();
+    }
+}
+
 /* Monolithic result for one manifest, through the same helper the
  * legacy in-process branch uses. */
 static int monolithic_layer(const char *json, size_t len,
@@ -2329,6 +2361,7 @@ int main(int argc, char **argv)
 #endif
     test_worker_entry_refusal();
     test_hung_worker();
+    test_stopped_worker();
     test_round_trips();
     test_oneshot_truncated_dir();
     test_batch_periodic();
