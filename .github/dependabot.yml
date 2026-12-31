@@ -4,8 +4,8 @@
 # manifest, so the only useful ecosystem is GitHub Actions itself
 # (keep checkout/upload-artifact tags current).
 #
-# The linux-6.12 kernel tarball pinned in ci.yml is a plain URL and is NOT
-# tracked by Dependabot — bump it manually when updating the CI baseline.
+# The linux-6.12 kernel tarball pinned in scripts/fetch-kernel-source.sh is
+# NOT tracked by Dependabot — bump it manually when updating the CI baseline.
 
 version: 2
 updates:

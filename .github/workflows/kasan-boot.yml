@@ -34,7 +34,7 @@ jobs:
       # persist-credentials: false -- no later step needs authenticated
       # git access, so there's no reason to leave the checkout token
       # configured in local git config for the rest of the job.
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
 
@@ -93,7 +93,7 @@ jobs:
         # and would otherwise skip this step precisely when the partial
         # console log is most useful for diagnosing where it hung.
         if: ${{ failure() || cancelled() }}
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: kasan-boot-failure
           path: |
@@ -103,7 +103,7 @@ jobs:
 
       - name: Upload discarded-boot logs (retry evidence)
         if: always()
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: kasan-boot-noise-logs
           path: kasan-console.boot-noise-*.log
