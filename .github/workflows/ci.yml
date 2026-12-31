@@ -130,6 +130,14 @@ jobs:
           # excluded -- it is a Makefile (#!/usr/bin/make -f), not shell.
           git ls-files '*.sh' '*.postinst' '*.prerm' | xargs shellcheck
 
+      # A tag can be moved to different code after review; a commit SHA
+      # cannot. Dependabot keeps the pins (and their comments) current.
+      - name: Actions are pinned to commit SHAs
+        run: |
+          python3 -c 'import yaml' 2>/dev/null || \
+            { sudo apt-get update -qq && sudo apt-get install -y -qq python3-yaml; }
+          python3 scripts/check-action-pins.py
+
       # packaging/aur/PKGBUILD carries sha256sums=('SKIP') as a deliberate
       # placeholder: its source= is a tag-pinned release tarball that does
       # not exist until v<pkgver> is tagged, so there is genuinely nothing
@@ -231,7 +239,7 @@ jobs:
       # "Triaging a crash" in test/fuzz/README.md), not uploaded here.
       - name: Upload crashing inputs on failure (PR runs only)
         if: ${{ (failure() || cancelled()) && github.event_name == 'pull_request' }}
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: parser-fuzz-crashes
           path: ${{ runner.temp }}/fuzz-crashes/
@@ -251,90 +259,12 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
-      - name: Install toolchain
-        run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq bc flex bison libelf-dev libssl-dev dwarves
-
-      - name: Fetch and prepare kernel headers (6.12 LTS, x86_64)
-        run: |
-          # --retry-all-errors: a plain `curl -fsSL | tar -xJ` pipe seen
-          # failing in practice with a mid-stream HTTP/2 PROTOCOL_ERROR
-          # from cdn.kernel.org, which curl's default retry logic doesn't
-          # cover (it only retries clear-cut connect/timeout failures).
-          # Downloading to a file first, rather than piping straight into
-          # tar, also avoids a real correctness risk of retrying into a
-          # live pipe: a retried request re-emits the full file from byte
-          # 0, and tar would receive that appended after whatever partial
-          # bytes the first, failed attempt already wrote -- a corrupt
-          # archive that looks like a retry succeeded when it didn't.
-          curl -fsSL --retry 5 --retry-delay 3 --retry-all-errors \
-            -o linux-6.12.tar.xz \
-            https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-6.12.tar.xz
-          curl -fsSL -o sha256sums.asc \
-            https://cdn.kernel.org/pub/linux/kernel/v6.x/sha256sums.asc
-          grep "linux-6.12.tar.xz" sha256sums.asc | sha256sum -c -
-          tar -xJf linux-6.12.tar.xz
-          rm -f linux-6.12.tar.xz
-          make -C linux-6.12 ARCH=x86_64 defconfig
-          # defconfig alone leaves module signing off, so modules_prepare
-          # below never builds scripts/sign-file -- the DKMS build +
-          # signing smoke test step further down needs that tool; without
-          # it DKMS silently skips signing and that step's own
-          # `grep -q sig_id` assertion fails.
-          #
-          # MODULE_SIG_HASH has no prompt of its own -- it's a plain
-          # `string` symbol whose value is derived entirely from which
-          # MODULE_SIG_SHA* boolean choice is enabled (see kernel/module/
-          # Kconfig). Setting it directly via --set-val looked like it
-          # worked, but olddefconfig recomputes it from the choice on the
-          # next line and silently discards the forced value -- verified
-          # against a real build: it landed on sha1 (this kernel's
-          # apparent choice default), not sha256, even though the .config
-          # line briefly said otherwise. Enable the actual choice symbol
-          # instead so the derived value is stable under olddefconfig.
-          ./linux-6.12/scripts/config --file linux-6.12/.config \
-            --enable MODULE_SIG \
-            --enable MODULE_SIG_SHA256
-          make -C linux-6.12 ARCH=x86_64 olddefconfig
-          grep -qx 'CONFIG_MODULE_SIG_SHA256=y' linux-6.12/.config
-          grep -qx 'CONFIG_MODULE_SIG_HASH="sha256"' linux-6.12/.config
-          make -C linux-6.12 ARCH=x86_64 scripts
-          make -C linux-6.12 ARCH=x86_64 modules_prepare
-
-      - name: Build the LKM
-        run: |
-          # First pass compiles the module; the final modpost link fails only
-          # because the prepared tree has no Module.symvers.  Synthesize one
-          # from the objects' undefined symbols so the link (a compile smoke
-          # test) succeeds.  Real load-time symbol resolution is validated on
-          # a live kernel (see diag.sh).
-          #
-          # Read the object list from the Makefile's own anticheat-objs
-          # rather than hardcoding it here a second time -- src/sha256.o
-          # (added for #63) calling memcpy() is exactly the kind of
-          # newly-linked-in undefined symbol a hardcoded, stale list here
-          # would silently drop from ksymvers and fail modpost on.
-          #
-          # nm printing more than one file at once inserts a "path:"
-          # header line per file into the stream; NF==2 keeps only real
-          # "U symbolname" lines (2 whitespace-separated fields) and
-          # drops those headers (1 field) and the blank separator lines
-          # nm puts around them, which the plain `{print $2}` used when
-          # there was only ever one object here happily let through as a
-          # symbol-less entry -- and modpost's dump-file parser rejects
-          # that outright with "parse error in symbol dump file".
-          make KDIR="$PWD/linux-6.12" module 2>&1 | tail -3 || true
-          objs="$(grep '^anticheat-objs' Makefile | cut -d= -f2)"
-          nm -u $objs | awk 'NF==2 {print $2}' | sort -u | \
-            awk '{printf "0x00000000\t%s\tvmlinux\tEXPORT_SYMBOL\t\n", $1}' \
-            > "$PWD/ksymvers"
-          make KDIR="$PWD/linux-6.12" KBUILD_EXTRA_SYMBOLS="$PWD/ksymvers" module
-          test -s anticheat.ko
-          modinfo ./anticheat.ko | head -6
+      # Leaves ./linux-6.12 and ./ksymvers for the steps below.
+      - name: Prepare the 6.12 tree and build the LKM
+        uses: ./.github/actions/build-module
 
       - name: Upload module artifact
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: anticheat-ko
           path: anticheat.ko
@@ -378,7 +308,7 @@ jobs:
         # outcome, only skipping on a cancelled workflow (where the log
         # may never have been written at all).
         if: ${{ !cancelled() }}
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: sparse-log
           path: sparse.log
@@ -451,15 +381,15 @@ jobs:
     name: detect kernel module changes
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
     outputs:
       module: ${{ steps.filter.outputs.module }}
     steps:
-      # fetch-depth: 0 -- paths-filter needs real git history to diff
-      # against (push events default to comparing HEAD^1..HEAD, pull_request
-      # events compare against the PR base); the default shallow (depth 1)
-      # checkout has neither, which would force it into the GitHub REST API
-      # fallback path (needing broader permissions this workflow doesn't
-      # otherwise grant) or fail outright on a push event.
+      # fetch-depth: 0 -- for push events, where paths-filter diffs the git
+      # history. For pull_request events it asks the REST API for the
+      # changed files instead, which is what pull-requests: read is for.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           fetch-depth: 0
@@ -476,6 +406,7 @@ jobs:
               - 'dkms.conf'
               - 'test/ioctl_fuzz.c'
               - 'src/sha256.*'
+              - 'scripts/fetch-kernel-source.sh'
               - 'scripts/kasan_boot_test.sh'
 
   # --- real-module fuzz seed: short KASAN run against the actual module ---
@@ -571,7 +502,7 @@ jobs:
         # otherwise skip this step precisely when the partial console log
         # is most useful for diagnosing where it hung.
         if: ${{ failure() || cancelled() }}
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: kasan-fuzz-seed-failure
           path: |
@@ -581,7 +512,7 @@ jobs:
 
       - name: Upload discarded-boot logs (retry evidence)
         if: always()
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: kasan-boot-noise-logs
           path: kasan-console.boot-noise-*.log
