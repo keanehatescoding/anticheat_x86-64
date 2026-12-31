@@ -248,9 +248,28 @@ expect "no headers for the running kernel yet" \
 expect "DKMS build was deferred" grep -q "module build deferred" "$WORK/install.log"
 expect "module is registered with DKMS" \
     grep -q anticheat <(dkms status -m anticheat -v "$VERSION")
+# A stand-in dkms whose module is built but can't be installed.
+mkdir "$WORK/fakebin"
+cat > "$WORK/fakebin/dkms" <<SH
+#!/bin/sh
+[ "\$1" = status ] && { echo "anticheat/$VERSION, $(uname -r), $(uname -m): built"; exit 0; }
+exit 6
+SH
+chmod 755 "$WORK/fakebin/dkms"
+rc=0
+PATH="$WORK/fakebin:$PATH" "$HELPER" install "$VERSION" >"$WORK/built.log" 2>&1 || rc=$?
+expect "failing to install a built module is an error, not a deferral" test "$rc" -eq 6
 expect "daemon runs" anticheat --help >/dev/null
 expect_mode /usr/bin/anticheat "711 root:root"
 expect_mode /var/lib/anticheat/mok "700 root:root"
+
+if [ "$DISTRO" = debian ]; then
+    info=/var/lib/dpkg/info/hypranticheat-server
+    expect "a running server is restarted on upgrade" \
+        grep -q '_dh_action=restart' "$info.postinst"
+    expect "the server is stopped on removal" \
+        grep -q "deb-systemd-invoke stop 'ac_server.service'" "$info.prerm"
+fi
 
 step "Report server"
 check_server

@@ -41,6 +41,12 @@ is_registered() {
     [ -n "$(dkms status -m "$NAME" -v "$1" 2>/dev/null)" ]
 }
 
+# Already built for the running kernel, so installing it needs no headers.
+is_built() {
+    dkms status -m "$NAME" -v "$1" -k "$(uname -r)" 2>/dev/null |
+        grep -qE ': (built|installed)'
+}
+
 cmd_install() {
     ver="$1"
     # Nothing else is passed on: with e.g. -k, the check for the running
@@ -59,8 +65,9 @@ cmd_install() {
     fi
 
     # An unregistered module is never built later, so that is a failure
-    # whether or not there are headers.
-    if ! have_headers && is_registered "$ver"; then
+    # whether or not there are headers. If the module is already built, the
+    # missing headers are not what went wrong.
+    if ! have_headers && is_registered "$ver" && ! is_built "$ver"; then
         say "module build deferred: no headers installed for kernel $(uname -r)." \
             "DKMS will build it automatically once a kernel and its headers" \
             "are installed; check with: sudo dkms status -m $NAME" \

@@ -956,16 +956,25 @@ matters operationally (`reports` is useful history but not
 authoritative). SQLite's own online backup handles this without stopping
 the server, using the external `sqlite3` CLI (a separate package on most
 distros — it's not a Python dependency and isn't installed just because
-`ac_server.py` imports the stdlib `sqlite3` module):
+`ac_server.py` imports the stdlib `sqlite3` module). For a manual install:
 
 ```sh
 sudo install -d -m 0700 -o anticheat -g anticheat /var/lib/anticheat/backups
-sqlite3 /var/lib/anticheat/ac_server.db ".backup /var/lib/anticheat/backups/ac_server-$(date +%F).db"
+sudo -u anticheat sqlite3 /var/lib/anticheat/ac_server.db ".backup /var/lib/anticheat/backups/ac_server-$(date +%F).db"
+```
+
+For the `hypranticheat-server` package (the backups are outside its state
+directory because purging the Debian package deletes that):
+
+```sh
+sudo install -d -m 0700 -o anticheat -g anticheat /var/backups/hypranticheat-server
+sudo -u anticheat sqlite3 /var/lib/hypranticheat-server/ac_server.db ".backup /var/backups/hypranticheat-server/ac_server-$(date +%F).db"
 ```
 
 The backup directory must exist before the first run — `.backup` fails
 with "unable to open database file" if its parent directory is missing,
-it won't create one. Run the `sqlite3` line from cron/a systemd timer
+it won't create one. Run the `sqlite3` line as the `anticheat` user (or
+root) from cron/a systemd timer
 once the directory's in place; WAL mode (already enabled — see
 `Store._connect()`) means this doesn't block concurrent reads/writes
 while it runs.

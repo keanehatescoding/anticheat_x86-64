@@ -53,10 +53,12 @@ override_dh_auto_install:
 	sh packaging/server/gen-unit.sh > debian/hypranticheat-server.ac_server.service
 	cp packaging/server/sysusers.conf debian/hypranticheat-server.sysusers
 
-# Not enabled or started on install, unlike Debian's default: it can't run
-# until the admin has set its keys.
+# Not enabled (and so not started) on install, unlike Debian's default: it
+# can't run until the admin has set its keys. Don't add --no-start: it leaves
+# a running server stopped after an upgrade, and running after the package is
+# removed.
 override_dh_installsystemd:
-	dh_installsystemd --name=ac_server --no-enable --no-start
+	dh_installsystemd --name=ac_server --no-enable
 
 # Not part of the compat 13 sequence. The user has to exist before the
 # service can be started.
