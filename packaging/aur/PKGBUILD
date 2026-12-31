@@ -103,7 +103,8 @@ package_hypranticheat-dkms() {
 package_hypranticheat-server() {
     pkgdesc="Ban-pipeline report server for a kernel-mode anticheat"
     arch=('any')
-    depends=('python')
+    # Python's sqlite3 module needs it; Arch's python only suggests it.
+    depends=('python' 'sqlite')
     backup=('etc/anticheat/ac_server.env')
 
     cd "$_srcname-$pkgver"

@@ -8,7 +8,8 @@
 # Usage (as root):
 #   dkms-helper.sh install VERSION [--force]
 #       Build and install the already-registered module (`dkms add` first) for
-#       the running kernel. --force rebuilds one that is already installed.
+#       the running kernel. --force rebuilds one that is already built, as
+#       its source may have changed (without headers, the old build is kept).
 #       Succeeds without building if the running kernel's headers are not
 #       installed: DKMS builds it later (AUTOINSTALL, see dkms.conf).
 #   dkms-helper.sh enroll-mok [--no-prompt]
@@ -31,7 +32,7 @@ SELF="$(readlink -f "$0")"
 
 # The same test DKMS itself makes before a build. DKMS's exit status can't
 # be used for this: "headers not found" is 21 only since DKMS 3.1.5. Before
-# that (Debian 12 and Ubuntu 24.04 ship 3.0.x) it is 1, the same as many
+# that (Ubuntu 24.04 ships 3.0.11) it is 1, the same as many
 # unrelated failures.
 have_headers() {
     [ -e "/lib/modules/$(uname -r)/build/include" ]
@@ -57,7 +58,27 @@ cmd_install() {
     esac
     [ "$#" -le 2 ] || usage
     rc=0
-    dkms install -m "$NAME" -v "$ver" ${2:+"$2"} || rc=$?
+    stale=
+    # `dkms install --force` alone installs the existing build again. Rebuild
+    # over it rather than removing it first: if that fails, the installed
+    # module stays in place. Not only if is_built: a failed rebuild clears
+    # that, and `dkms install` then refuses because of the installed module.
+    if [ -n "${2-}" ]; then
+        if have_headers; then
+            dkms build -m "$NAME" -v "$ver" --force || rc=$?
+        elif is_built "$ver"; then
+            stale=1
+        fi
+    fi
+    if [ "$rc" -eq 0 ]; then
+        dkms install -m "$NAME" -v "$ver" ${2:+"$2"} || rc=$?
+    fi
+    if [ "$rc" -eq 0 ] && [ -n "$stale" ]; then
+        say "module NOT rebuilt: no headers installed for kernel $(uname -r)." \
+            "The existing build was kept. Install the headers, then run:" \
+            "sudo $SELF install $ver --force"
+        return 0
+    fi
     if [ "$rc" -eq 0 ]; then
         say "module installed. Load it with: sudo modprobe $NAME" \
             "(if an older build is loaded, unload that first: sudo rmmod $NAME)"

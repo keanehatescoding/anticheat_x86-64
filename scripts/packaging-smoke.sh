@@ -4,6 +4,7 @@
 # installs kernel headers, so it only runs in a throwaway container, as root:
 #
 #   docker run --rm -v "$PWD:/src:ro" debian:trixie       /src/scripts/packaging-smoke.sh debian
+#   docker run --rm -v "$PWD:/src:ro" ubuntu:26.04        /src/scripts/packaging-smoke.sh debian
 #   docker run --rm -v "$PWD:/src:ro" fedora:latest       /src/scripts/packaging-smoke.sh fedora
 #   docker run --rm -v "$PWD:/src:ro" archlinux:base-devel /src/scripts/packaging-smoke.sh arch
 #
@@ -58,23 +59,23 @@ debian_build() {
     cp -a packaging/debian debian
     dpkg-buildpackage -us -uc -b
     cp ../*.deb "$WORK/out/"
-    lintian --allow-root --fail-on error --info ../*.changes
+    # Ubuntu's lintian wants an Ubuntu release name in the changelog, which
+    # only matters for an upload to its archive.
+    lintian --allow-root --fail-on error --info \
+        --suppress-tags bad-distribution-in-changes-file ../*.changes
 }
 debian_install_pkgs() { apt-get install -y --no-install-recommends "$WORK"/out/*.deb; }
 debian_reinstall_dkms() {
     apt-get install -y --reinstall "$WORK"/out/hypranticheat-dkms_*.deb
 }
 debian_install_headers() {
-    local suite=()
-    # Debian 12's own kernel (6.1) is older than the module supports.
-    if grep -q '^VERSION_CODENAME=bookworm$' /etc/os-release; then
-        echo "deb http://deb.debian.org/debian bookworm-backports main" \
-            > /etc/apt/sources.list.d/backports.list
-        apt-get update -qq
-        suite=(-t bookworm-backports)
-    fi
-    apt-get install -y -qq --no-install-recommends "${suite[@]}" \
-        linux-headers-amd64 >/dev/null
+    local pkg
+    # Ubuntu 24.04's original kernel (6.8) is older than the module supports.
+    # shellcheck source=/dev/null
+    pkg="$(. /etc/os-release
+        [ "$ID" = ubuntu ] && echo "linux-headers-generic-hwe-$VERSION_ID" ||
+            echo linux-headers-amd64)"
+    apt-get install -y -qq --no-install-recommends "$pkg" >/dev/null
 }
 debian_remove_pkgs() {
     apt-get purge -y hypranticheat hypranticheat-dkms hypranticheat-server
@@ -303,7 +304,31 @@ expect "module is not reported as deferred" \
     sh -c "! grep -q 'module build deferred' '$WORK/reinstall.log'"
 expect "signing key was created" test -s "$CERT"
 ko="$(find "/lib/modules/$KVER" -name 'anticheat.ko*' | head -1)"
+expect "module file is installed" test -n "$ko"
 expect "module is signed" test -n "$(modinfo -F signer "$ko")"
+
+step "Reinstalling over an existing build"
+src="/usr/src/anticheat-$VERSION/src/anticheat_module.c"
+echo 'MODULE_INFO(smoke, "one");' >> "$src"
+"$HELPER" install "$VERSION" --force
+expect "--force rebuilds from changed source" \
+    test "$(modinfo -F smoke "$ko")" = one
+sed -i 's/smoke, "one"/smoke, "two"/' "$src"
+mv "/lib/modules/$KVER/build" "/lib/modules/$KVER/build.off"
+"$HELPER" install "$VERSION" --force | tee "$WORK/rebuild.log"
+mv "/lib/modules/$KVER/build.off" "/lib/modules/$KVER/build"
+expect "without headers, says the module was not rebuilt" \
+    grep -q "module NOT rebuilt" "$WORK/rebuild.log"
+expect "without headers, the old build is kept" \
+    test "$(modinfo -F smoke "$ko")" = one
+echo '#error smoke' >> "$src"
+expect "a failed rebuild is an error" \
+    sh -c "! '$HELPER' install '$VERSION' --force >/dev/null 2>&1"
+expect "a failed rebuild leaves the installed module" \
+    test "$(modinfo -F smoke "$ko")" = one
+sed -i '/^#error smoke$/d' "$src"
+"$HELPER" install "$VERSION" --force >/dev/null
+expect "the next rebuild succeeds" test "$(modinfo -F smoke "$ko")" = two
 
 step "Secure Boot enrollment"
 check_mok
@@ -311,6 +336,8 @@ check_mok
 step "Removing"
 "${DISTRO}_remove_pkgs"
 expect "module is no longer registered" test -z "$(dkms status -m anticheat)"
+# DKMS also reports nothing if the source is gone but the module is not.
+expect "module file is gone" test ! -e "$ko"
 for f in /usr/bin/anticheat "$HELPER" /usr/lib/hypranticheat-server/ac_server.py \
          /usr/lib/systemd/system/ac_server.service; do
     expect "$f is gone" test ! -e "$f"
