@@ -4082,6 +4082,331 @@ static const char *json_find_member_colon(const char *json, size_t json_len,
     return NULL;
 }
 
+static int json_ascii_ieq(char a, char b)
+{
+    if (a >= 'A' && a <= 'Z') a = (char)(a - 'A' + 'a');
+    if (b >= 'A' && b <= 'Z') b = (char)(b - 'A' + 'a');
+    return a == b;
+}
+
+/* Case-insensitive ASCII decode-match for a JSON string literal.  The
+ * Vulkan loader matches disable_environment case-insensitively; we only
+ * need ASCII here because the target names are ASCII. */
+static int json_string_decodes_to_ci(const char *s, size_t len,
+                                     const char *target)
+{
+    size_t ti = 0, tlen = strlen(target);
+    const char *p = s, *end = s + len;
+
+    while (p < end) {
+        unsigned int c;
+
+        if (*p == '\\') {
+            p++;
+            if (p >= end)
+                return 0;
+            switch (*p) {
+            case '"': c = '"'; break;
+            case '\\': c = '\\'; break;
+            case '/': c = '/'; break;
+            case 'b': c = '\b'; break;
+            case 'f': c = '\f'; break;
+            case 'n': c = '\n'; break;
+            case 'r': c = '\r'; break;
+            case 't': c = '\t'; break;
+            case 'u': {
+                unsigned int v = 0;
+                int k;
+
+                if (end - p < 5)
+                    return 0;
+                for (k = 1; k <= 4; k++) {
+                    char h = p[k];
+                    int d;
+
+                    if (h >= '0' && h <= '9')
+                        d = h - '0';
+                    else if (h >= 'a' && h <= 'f')
+                        d = h - 'a' + 10;
+                    else if (h >= 'A' && h <= 'F')
+                        d = h - 'A' + 10;
+                    else
+                        return 0;
+                    v = (v << 4) | (unsigned int)d;
+                }
+                if (v > 0x7f)
+                    return 0;
+                c = v;
+                p += 4;
+                break;
+            }
+            default:
+                return 0;
+            }
+        } else {
+            c = (unsigned char)*p;
+        }
+        if (ti >= tlen || c > 0x7f ||
+            !json_ascii_ieq((char)c, target[ti]))
+            return 0;
+        ti++;
+        p++;
+    }
+    return ti == tlen;
+}
+
+/* Count member-name matches (case-insensitive decoded) in [json, end). */
+static int json_count_member_name_ci(const char *json, const char *end,
+                                     const char *name)
+{
+    const char *p = json;
+    int count = 0;
+
+    while (p < end) {
+        const char *start, *q, *r;
+
+        if (*p != '"') {
+            p++;
+            continue;
+        }
+        start = ++p;
+        while (p < end && *p != '"') {
+            if (*p == '\\') {
+                if (p + 1 < end)
+                    p++;
+            }
+            p++;
+        }
+        if (p >= end)
+            break;
+        q = p + 1;
+        r = q;
+        while (r < end && isspace((unsigned char)*r))
+            r++;
+        if (r < end && *r == ':' &&
+            json_string_decodes_to_ci(start, (size_t)(p - start), name))
+            count++;
+        p = q;
+    }
+    return count;
+}
+
+static int json_count_member_name_ci_depth1(const char *json, const char *end,
+                                            const char *name)
+{
+    const char *p = json;
+    int count = 0;
+    int depth = 0;
+    int in_str = 0, esc = 0;
+
+    while (p < end) {
+        unsigned char c = (unsigned char)*p;
+
+        if (in_str) {
+            if (esc) { esc = 0; p++; continue; }
+            if (c == '\\') { esc = 1; p++; continue; }
+            if (c == '"') in_str = 0;
+            p++;
+            continue;
+        }
+        if (c == '"') {
+            const char *start = p + 1;
+            const char *q = start;
+
+            while (q < end && *q != '"') {
+                if (*q == '\\') {
+                    if (q + 1 < end)
+                        q++;
+                }
+                q++;
+            }
+            if (q >= end)
+                break;
+            {
+                const char *r = q + 1;
+
+                while (r < end && isspace((unsigned char)*r))
+                    r++;
+                if (depth == 1 && r < end && *r == ':' &&
+                    json_string_decodes_to_ci(start, (size_t)(q - start), name))
+                    count++;
+            }
+            p = q + 1;
+            continue;
+        }
+        if (c == '{' || c == '[') { depth++; p++; continue; }
+        if (c == '}' || c == ']') { if (depth > 0) depth--; p++; continue; }
+        p++;
+    }
+    return count;
+}
+
+static const char *json_find_member_colon_depth1(const char *json, size_t json_len,
+                                                 const char *name, int *escaped)
+{
+    const char *p = json, *end = json + json_len;
+    int depth = 0;
+    int in_str = 0, esc = 0;
+
+    if (escaped)
+        *escaped = 0;
+    while (p < end) {
+        unsigned char c = (unsigned char)*p;
+
+        if (in_str) {
+            if (esc) { esc = 0; p++; continue; }
+            if (c == '\\') { esc = 1; p++; continue; }
+            if (c == '"') in_str = 0;
+            p++;
+            continue;
+        }
+        if (c == '"') {
+            const char *start = p + 1;
+            const char *q = start;
+            int had_escape = 0;
+
+            while (q < end && *q != '"') {
+                if (*q == '\\') {
+                    had_escape = 1;
+                    if (q + 1 < end)
+                        q++;
+                }
+                q++;
+            }
+            if (q >= end)
+                return NULL;
+            {
+                const char *r = q + 1;
+
+                while (r < end && isspace((unsigned char)*r))
+                    r++;
+                if (depth == 1 && r < end && *r == ':' &&
+                    json_string_decodes_to(start, (size_t)(q - start), name)) {
+                    if (escaped)
+                        *escaped = had_escape;
+                    return r;
+                }
+            }
+            p = q + 1;
+            continue;
+        }
+        if (c == '{' || c == '[') { depth++; p++; continue; }
+        if (c == '}' || c == ']') { if (depth > 0) depth--; p++; continue; }
+        p++;
+    }
+    return NULL;
+}
+
+static int json_object_span(const char *obj, const char *end,
+                            const char **out_end)
+{
+    int depth = 0;
+    const char *p = obj;
+    int in_str = 0, esc = 0;
+
+    if (p >= end || *p != '{')
+        return 0;
+    while (p < end) {
+        unsigned char c = (unsigned char)*p++;
+
+        if (in_str) {
+            if (esc) {
+                esc = 0;
+                continue;
+            }
+            if (c == '\\') {
+                esc = 1;
+                continue;
+            }
+            if (c == '"')
+                in_str = 0;
+            continue;
+        }
+        if (c == '"') {
+            in_str = 1;
+            continue;
+        }
+        if (c == '{' || c == '[') {
+            depth++;
+            continue;
+        }
+        if (c == '}' || c == ']') {
+            depth--;
+            if (depth == 0) {
+                *out_end = p;
+                return 1;
+            }
+            if (depth < 0)
+                return 0;
+        }
+    }
+    return 0;
+}
+
+/* Find the JSON object value of the "layer" member.  Only succeeds when
+ * the manifest can be read in exactly one way: a single "layer" member
+ * whose value is a complete object, no "layers" member, and no escaped
+ * "layer" name.  This keeps disable_environment lookup scoped to the
+ * layer object the loader uses. */
+static const char *json_find_layer_object(const char *json, size_t json_len,
+                                          const char **obj_end)
+{
+    const char *end = json + json_len;
+    const char *p = json;
+    const char *found = NULL;
+    const char *found_end = NULL;
+    int count = 0;
+
+    /* "layers" (plural) makes the structure ambiguous for this path. */
+    if (json_count_member_name_ci(json, end, "layers") != 0)
+        return NULL;
+
+    while (p < end) {
+        const char *start, *q, *r;
+        int had_escape = 0;
+
+        if (*p != '"') {
+            p++;
+            continue;
+        }
+        start = ++p;
+        while (p < end && *p != '"') {
+            if (*p == '\\') {
+                had_escape = 1;
+                if (p + 1 < end)
+                    p++;
+            }
+            p++;
+        }
+        if (p >= end)
+            break;
+        q = p + 1;
+        r = q;
+        while (r < end && isspace((unsigned char)*r))
+            r++;
+        if (r < end && *r == ':' &&
+            json_string_decodes_to(start, (size_t)(p - start), "layer")) {
+            const char *val = r + 1;
+            const char *oe = NULL;
+
+            if (had_escape)
+                return NULL;
+            while (val < end && isspace((unsigned char)*val))
+                val++;
+            if (val >= end || *val != '{' || !json_object_span(val, end, &oe))
+                return NULL;
+            count++;
+            found = val;
+            found_end = oe;
+        }
+        p = q;
+    }
+    if (count != 1)
+        return NULL;
+    *obj_end = found_end;
+    return found;
+}
+
 /* Same idea as json_extract_string(), but "disable_environment"'s JSON
  * value is an object whose single key is the variable name -- e.g.
  * "disable_environment": { "DISABLE_MANGOHUD": "1" } -- so this needs
@@ -4105,10 +4430,14 @@ static int json_extract_disable_env_ex(const char *json, size_t json_len,
                                        int *saw_closing_quote,
                                        int *overflowed, int *escaped)
 {
-    const char *hit, *end = json + json_len;
+    const char *end = json + json_len;
+    const char *layer;
+    const char *layer_end = NULL;
+    const char *hit;
     const char *q;
     size_t oi;
     int member_escaped = 0;
+    int total;
 
     if (saw_closing_quote)
         *saw_closing_quote = 0;
@@ -4116,33 +4445,84 @@ static int json_extract_disable_env_ex(const char *json, size_t json_len,
         *overflowed = 0;
     if (escaped)
         *escaped = 0;
-    hit = json_find_member_colon(json, json_len, "disable_environment",
-                                 &member_escaped);
-    if (!hit)
+    if (outsz)
+        out[0] = '\0';
+
+    /* The Vulkan loader reads disable_environment only from inside the
+     * layer object and matches the member name case-insensitively.  If
+     * the manifest cannot be read in exactly one way (decoy outside the
+     * layer, duplicate/case-variant member, ambiguous "layers" shape,
+     * or no single layer object), treat the key as declared but
+     * unproven: never use it for an environment lookup. */
+    total = json_count_member_name_ci(json, end, "disable_environment");
+    if (total == 0)
         return 0;
+    if (total != 1) {
+        if (escaped)
+            *escaped = 1;
+        return 1;
+    }
+
+    layer = json_find_layer_object(json, json_len, &layer_end);
+    if (layer) {
+        /* The single disable_environment in the whole manifest must be the
+         * one inside the layer object; a decoy elsewhere, or a copy nested
+         * deeper inside the layer, is ambiguous. */
+        int in_layer = json_count_member_name_ci_depth1(layer, layer_end,
+                                                        "disable_environment");
+        if (in_layer != 1) {
+            if (escaped)
+                *escaped = 1;
+            return 1;
+        }
+        hit = json_find_member_colon_depth1(layer, (size_t)(layer_end - layer),
+                                            "disable_environment",
+                                            &member_escaped);
+    } else {
+        /* No unambiguous singular "layer" object.  If the manifest uses
+         * "layers" or contains any "layer" member in an ambiguous form,
+         * we cannot prove which object the loader will read. */
+        if (json_count_member_name_ci(json, end, "layers") != 0 ||
+            json_count_member_name_ci(json, end, "layer") != 0) {
+            if (escaped)
+                *escaped = 1;
+            return 1;
+        }
+        /* Flat/legacy manifest with a single disable_environment and no
+         * layer/layers structure: read it in the only way possible. */
+        layer_end = end;
+        hit = json_find_member_colon(json, json_len, "disable_environment",
+                                     &member_escaped);
+    }
+    if (!hit) {
+        /* Case-variant name (e.g. Disable_Environment): the loader may
+         * match it case-insensitively, but we cannot read it as the
+         * exact same member in one way. */
+        if (escaped)
+            *escaped = 1;
+        return 1;
+    }
     if (member_escaped) {
         /* The member name decodes to disable_environment only because
          * of escapes and we do not decode it for lookup: treat the key
          * as declared but unusable/unproven rather than as absent. */
         if (escaped)
             *escaped = 1;
-        if (outsz)
-            out[0] = '\0';
         return 1;
     }
     q = hit + 1;
-    while (q < end && isspace((unsigned char)*q))
+    while (q < layer_end && isspace((unsigned char)*q))
         q++;
-    if (q >= end || *q != '{')
+    if (q >= layer_end || *q != '{')
         return 0;
     q++;
-    while (q < end && isspace((unsigned char)*q))
+    while (q < layer_end && isspace((unsigned char)*q))
         q++;
-    if (q >= end || *q != '"')
+    if (q >= layer_end || *q != '"')
         return 0;
     q++;
     oi = 0;
-    while (q < end && *q != '"') {
+    while (q < layer_end && *q != '"') {
         if (*q == '\\') {
             /* We do not decode JSON escapes, so an escaped key's bytes
              * are not the loader's real variable name (e.g. "X\u0041"
@@ -4151,7 +4531,7 @@ static int json_extract_disable_env_ex(const char *json, size_t json_len,
              * rather than letting it suppress an active layer. */
             if (escaped)
                 *escaped = 1;
-            if (q + 1 < end)
+            if (q + 1 < layer_end)
                 q++;
         }
         if (oi + 1 < outsz)
@@ -4161,7 +4541,7 @@ static int json_extract_disable_env_ex(const char *json, size_t json_len,
         q++;
     }
     if (saw_closing_quote)
-        *saw_closing_quote = (q < end && *q == '"') ? 1 : 0;
+        *saw_closing_quote = (q < layer_end && *q == '"') ? 1 : 0;
     out[oi < outsz ? oi : outsz - 1] = '\0';
     return 1;
 }

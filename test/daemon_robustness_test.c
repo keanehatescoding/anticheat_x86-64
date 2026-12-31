@@ -637,6 +637,49 @@ static void test_vklayer_worker(void)
               "(monolithic)");
     }
     {
+        /* #172: a disable_environment outside the layer object is a decoy
+         * and must never suppress the real layer. */
+        static const char decoy_json[] =
+            "{\"x\":{\"disable_environment\":{\"DECOY\":\"1\"}},"
+            "\"layer\":{\"name\":\"VK_LAYER_x\",\"library_path\":\"/tmp/x.so\"}}";
+        struct ac_implicit_layer mlayer;
+
+        ac_vklayer_worker_handle(decoy_json, sizeof(decoy_json) - 1, 0, &out);
+        CHECK(out.status == 1 && out.disable_environment == 1 &&
+              !out.disable_env_len &&
+              (out.reserved & AC_VKLAYER_FLAG_DISABLE_ENV_UNTRUSTED) &&
+              ac_vklayer_output_valid(&out, 0),
+              "decoy disable_environment outside layer flagged untrusted "
+              "(worker)");
+        CHECK(ac_layer_from_manifest_monolithic(
+                  decoy_json, sizeof(decoy_json) - 1, &mlayer) == 1 &&
+              mlayer.disable_env[0] == '\0' &&
+              (mlayer.flags & AC_LAYER_DISABLE_UNPROVEN),
+              "decoy disable_environment outside layer marked unproven "
+              "(monolithic)");
+    }
+    {
+        /* Repeated disable_environment members make the manifest
+         * ambiguous; never use either for suppression. */
+        static const char dup_json[] =
+            "{\"layer\":{\"name\":\"VK_LAYER_x\",\"library_path\":\"/tmp/x.so\","
+            "\"disable_environment\":{\"A\":\"1\"},"
+            "\"disable_environment\":{\"B\":\"1\"}}}";
+        struct ac_implicit_layer mlayer;
+
+        ac_vklayer_worker_handle(dup_json, sizeof(dup_json) - 1, 0, &out);
+        CHECK(out.status == 1 && out.disable_environment == 1 &&
+              !out.disable_env_len &&
+              (out.reserved & AC_VKLAYER_FLAG_DISABLE_ENV_UNTRUSTED) &&
+              ac_vklayer_output_valid(&out, 0),
+              "duplicate disable_environment flagged untrusted (worker)");
+        CHECK(ac_layer_from_manifest_monolithic(
+                  dup_json, sizeof(dup_json) - 1, &mlayer) == 1 &&
+              mlayer.disable_env[0] == '\0' &&
+              (mlayer.flags & AC_LAYER_DISABLE_UNPROVEN),
+              "duplicate disable_environment marked unproven (monolithic)");
+    }
+    {
         /* Escaped layer name: the extractor copies "\f" as "f" without
          * decoding it, so the visible name matches the allowlist while
          * the loader sees a different name.  Keep listing it, but mark
