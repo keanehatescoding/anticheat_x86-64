@@ -963,8 +963,9 @@ sudo install -d -m 0700 -o anticheat -g anticheat /var/lib/anticheat/backups
 sudo -u anticheat sqlite3 /var/lib/anticheat/ac_server.db ".backup /var/lib/anticheat/backups/ac_server-$(date +%F).db"
 ```
 
-For the `hypranticheat-server` package (the backups are outside its state
-directory because purging the Debian package deletes that):
+For the `hypranticheat-server` package (removing or purging it leaves
+`/var/lib/hypranticheat-server` in place, bans and reports included; delete
+that directory yourself if you no longer need the data):
 
 ```sh
 sudo install -d -m 0700 -o anticheat -g anticheat /var/backups/hypranticheat-server
