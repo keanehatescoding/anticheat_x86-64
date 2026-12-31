@@ -22,7 +22,7 @@ jobs:
     name: tag matches declared version
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - name: Compare tag to dkms.conf / MODULE_VERSION
         run: |
           TAG="${GITHUB_REF_NAME#v}"
@@ -42,7 +42,7 @@ jobs:
     needs: check-version
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - name: Build with warnings-as-errors
         run: make CFLAGS="-O2 -Wall -Wextra -Werror" daemon
       - name: Archive with the executable bit preserved
@@ -53,78 +53,30 @@ jobs:
         # Named after its final release-asset name now so the release
         # job below can publish it verbatim, no renaming needed.
         run: tar -czf "anticheat-${GITHUB_REF_NAME}-x86_64.tar.gz" anticheat
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-daemon
           path: anticheat-${{ github.ref_name }}-x86_64.tar.gz
           if-no-files-found: error
 
-  # Same linux-6.12-headers compile-smoke-test build ci.yml's module job
-  # already does on every push -- see that job's own comments for why
-  # each step is there (MODULE_SIG_SHA256 vs. olddefconfig, the
-  # synthesized Module.symvers workaround). Kept in sync with ci.yml by
-  # hand rather than factored into a shared reusable workflow, since
-  # ci.yml's module job also runs a DKMS+signing smoke test this release
-  # build doesn't need (that's already verified by the time a commit is
-  # tag-worthy) -- duplicating the small compile-only subset is more
-  # legible than threading conditionals through the shared one.
+  # The same compile smoke test ci.yml's module job runs on every push,
+  # through the same composite action. ci.yml's sparse and DKMS+signing
+  # steps are not repeated: they already ran on this commit.
   build-module:
     name: kernel module build (linux-6.12 headers)
     needs: check-version
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
-      - name: Install toolchain
-        run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq bc flex bison libelf-dev libssl-dev dwarves
-
-      - name: Fetch and prepare kernel headers (6.12 LTS, x86_64)
-        run: |
-          # See ci.yml's own module job for why this downloads to a file
-          # with retries rather than piping straight into tar (a real
-          # HTTP/2 PROTOCOL_ERROR from cdn.kernel.org observed in
-          # practice, and piping a retried request risks corrupting the
-          # archive rather than just failing loudly).
-          curl -fsSL --retry 5 --retry-delay 3 --retry-all-errors \
-            -o linux-6.12.tar.xz \
-            https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-6.12.tar.xz
-          tar -xJf linux-6.12.tar.xz
-          rm -f linux-6.12.tar.xz
-          make -C linux-6.12 ARCH=x86_64 defconfig
-          ./linux-6.12/scripts/config --file linux-6.12/.config \
-            --enable MODULE_SIG \
-            --enable MODULE_SIG_SHA256
-          make -C linux-6.12 ARCH=x86_64 olddefconfig
-          grep -qx 'CONFIG_MODULE_SIG_SHA256=y' linux-6.12/.config
-          grep -qx 'CONFIG_MODULE_SIG_HASH="sha256"' linux-6.12/.config
-          make -C linux-6.12 ARCH=x86_64 scripts
-          make -C linux-6.12 ARCH=x86_64 modules_prepare
-
-      - name: Build the LKM
-        run: |
-          # See ci.yml's own module job for why the object list is read
-          # from the Makefile's anticheat-objs rather than hardcoded here
-          # a second time (a hardcoded, stale list silently drops a newly
-          # linked-in object's undefined symbols from ksymvers), and why
-          # NF==2 filters nm's multi-file "path:" header lines out of the
-          # symbol list instead of the plain `{print $2}` this used when
-          # there was only ever one object to nm here.
-          make KDIR="$PWD/linux-6.12" module 2>&1 | tail -3 || true
-          objs="$(grep '^anticheat-objs' Makefile | cut -d= -f2)"
-          nm -u $objs | awk 'NF==2 {print $2}' | sort -u | \
-            awk '{printf "0x00000000\t%s\tvmlinux\tEXPORT_SYMBOL\t\n", $1}' \
-            > "$PWD/ksymvers"
-          make KDIR="$PWD/linux-6.12" KBUILD_EXTRA_SYMBOLS="$PWD/ksymvers" module
-          test -s anticheat.ko
-          modinfo ./anticheat.ko | head -6
+      - name: Prepare the 6.12 tree and build the LKM
+        uses: ./.github/actions/build-module
 
       # Ephemeral CI artifact only (same 90-day default as ci.yml's own
       # module-build artifact) -- deliberately NOT published as a
       # Release asset below. This .ko is linked against a *synthesized*
-      # Module.symvers (see the step above) purely to get modpost to
+      # Module.symvers (see the build-module action) purely to get modpost to
       # complete; it is a compile smoke test, not a module verified to
       # actually load on any real machine's exact running kernel
       # (vermagic and, if the target enables CONFIG_MODVERSIONS, symbol
@@ -135,7 +87,7 @@ jobs:
       # Release ships source + the daemon, and points at DKMS/the AUR
       # package/`make module` for an actually-loadable module built
       # against the installing machine's own kernel.
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-module-ko
           path: anticheat.ko
@@ -168,7 +120,7 @@ jobs:
       - name: Create the release
         # Same reasoning as the pin above -- verified against the real
         # v2 tag.
-        uses: softprops/action-gh-release@b8fc24e13ab96efed5a0dd7ec0e96411a26065e3 # v3.1.0
+        uses: softprops/action-gh-release@4b16ca36ffa01f3b44351ceb81325d21f48602d5 # v3.1.1
         with:
           files: release/*
           generate_release_notes: true
