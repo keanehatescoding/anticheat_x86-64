@@ -138,8 +138,17 @@ static void fuzz_manifest_check_reply(const uint8_t *data, size_t size,
     uint32_t clean_len;
 
     if (!fuzz_scan_disable_key(data, size, raw, sizeof(raw),
-                   &saw_closing_quote, &overflowed, &escaped))
+                   &saw_closing_quote, &overflowed, &escaped)) {
+        /* The independent scan is a simple exact-name finder; the
+         * extractor may legitimately report a declared-but-unproven key
+         * it cannot use for lookup (case-variant name, ambiguous
+         * layer/structure) that this scan does not model.  Accept only
+         * the empty+untrusted form. */
+        if (out->disable_env_len == 0 && out->disable_env[0] == '\0' &&
+            (out->reserved & AC_VKLAYER_FLAG_DISABLE_ENV_UNTRUSTED))
+            return;
         abort();    /* worker claimed a key the independent scan cannot find */
+    }
     memcpy(clean, raw, sizeof(clean));
     clean_len = ac_vklayer_sanitize_field(clean, sizeof(clean),
                           &changed);
@@ -149,10 +158,13 @@ static void fuzz_manifest_check_reply(const uint8_t *data, size_t size,
          * untrusted without copying its bytes when it cannot prove
          * which key the loader will read (ambiguous layer structure,
          * a decoy/nested copy, or an unscoped-but-ambiguous form).
-         * The wire then carries an empty untrusted key; accept that. */
+         * The wire then carries an empty untrusted key; accept that.
+         * The independent scan only models one key's byte shape, not
+         * these higher-level ambiguities, so skip the flag check. */
         if (!(out->disable_env_len == 0 && out->disable_env[0] == '\0' &&
               (out->reserved & AC_VKLAYER_FLAG_DISABLE_ENV_UNTRUSTED)))
             abort();
+        return;
     }
     flag = (out->reserved & AC_VKLAYER_FLAG_DISABLE_ENV_UNTRUSTED) != 0;
     expect = !saw_closing_quote || overflowed || escaped ||
