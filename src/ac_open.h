@@ -16,7 +16,10 @@
  *       (e.g. Vulkan-layer manifest scan parity with the loader, #97),
  *       but magic links (/proc/<pid>/fd, /proc/<pid>/root, /proc/.../exe,
  *       /proc/.../map_files, ...) cannot redirect the open. FIFOs,
- *       sockets and devices are still rejected.
+ *       sockets and devices are rejected without ever being opened:
+ *       the file is located with O_PATH, checked, and only then reopened
+ *       through /proc/self/fd. Files in procfs and tracefs are refused
+ *       with EACCES, since reading some of them blocks or consumes data.
  *
  * Both modes add O_CLOEXEC | O_NONBLOCK (so a FIFO with no writer cannot
  * hang a privileged open, then O_NONBLOCK is cleared on the returned fd)
@@ -34,8 +37,7 @@
  * single-component names opened under a proc dirfd.) Header
  * compatibility: the openat2 syscall is invoked
  * directly via syscall(SYS_openat2, ...) with a local `struct open_how`
- * if <linux/openat2.h>/the syscall number is missing. openat2 is used
- * ONLY; there is no O_PATH -> reopen-via-/proc/self/fd fallback.
+ * if <linux/openat2.h>/the syscall number is missing.
  *
  * Deliberately NOT routed through ac_open_regular (leave these alone):
  * the intentional procfs magic links /proc/<pid>/exe, /proc/<pid>/root,
