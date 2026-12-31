@@ -347,6 +347,9 @@ static void test_disable_variable(void)
     /* The loader's whitespace includes bytes that isspace() doesn't. */
     static const char ctrl[] = "{\"layer\"\001:\002{" T_LAYER ","
         "\"disable_environment\"\003:{\"OFF\"\004:\"1\"}}}";
+    /* The same around the fields of a manifest that isn't plain. */
+    static const char ctrl_odd[] = "{\"layer\":{\"name\"\001:\002\"VK_LAYER_T\","
+        "\"library_path\"\003:\004\"/t.so\"," T_DIS("X\\u0041") "}}";
     static const char nul[] = "{\"layer\":{" T_LAYER "," T_DIS("SET") "}}";
     static const char none[] = "{\"layers\":[{" T_LAYER "},{" T_LAYER "}]}";
     static const char quote[] = "{\"layer\":{\"q\\\""
@@ -359,6 +362,8 @@ static void test_disable_variable(void)
                                t[i].honoured);
     check_disable_variable("control characters between tokens", ctrl,
                            sizeof(ctrl) - 1, "OFF");
+    check_disable_variable("control characters in a manifest with an escape",
+                           ctrl_odd, sizeof(ctrl_odd) - 1, NULL);
     check_disable_variable("a NUL byte", nul, sizeof(nul), NULL);
     CHECK(ac_layer_from_manifest_monolithic(none, sizeof(none) - 1, &l) == 1 &&
           !l.flags, "an unusual manifest with no disable variable is proven");

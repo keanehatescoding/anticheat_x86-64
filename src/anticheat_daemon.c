@@ -3888,6 +3888,15 @@ static int ac_layer_counts_known(const struct ac_implicit_layer *layer)
            ac_layer_name_known(layer->name);
 }
 
+/* The loader's JSON parser skips every byte up to 0x20, not just those
+ * isspace() accepts. */
+static size_t json_skip_ws(const char *json, size_t len, size_t i)
+{
+    while (i < len && (unsigned char)json[i] <= ' ')
+        i++;
+    return i;
+}
+
 /* Finds "key" as a JSON object key (a targeted extractor for the small,
  * well-defined Vulkan layer manifest schema, not a general JSON parser)
  * followed by ':' and a quoted string, and copies the string's content
@@ -3926,15 +3935,13 @@ static int json_extract_string_ex(const char *json, size_t json_len,
         if (!hit)
             return 0;
         q = hit + needle_len;
-        while (q < end && isspace((unsigned char)*q))
-            q++;
+        q = json + json_skip_ws(json, json_len, (size_t)(q - json));
         if (q >= end || *q != ':') {
             p = hit + 1;
             continue;
         }
         q++;
-        while (q < end && isspace((unsigned char)*q))
-            q++;
+        q = json + json_skip_ws(json, json_len, (size_t)(q - json));
         if (q >= end || *q != '"') {
             p = hit + 1;
             continue;
@@ -3976,15 +3983,6 @@ struct json_span {
     size_t len;
     int escaped;                /* has escapes, which nothing here decodes */
 };
-
-/* The loader's JSON parser skips every byte up to 0x20, not just those
- * isspace() accepts. */
-static size_t json_skip_ws(const char *json, size_t len, size_t i)
-{
-    while (i < len && (unsigned char)json[i] <= ' ')
-        i++;
-    return i;
-}
 
 /* Compare the contents of a JSON string literal (without quotes) to
  * target after decoding JSON escapes, ignoring case as the loader does.
