@@ -493,15 +493,23 @@ own `$HOME`, which would silently miss the entire per-user vector.
 
 **Manifests are parsed, never executed, and never trusted as well-formed.**
 This is exactly the kind of file the check exists to be suspicious of, so
-`json_extract_string()`/`json_extract_disable_env()` are a small, targeted
-extractor for the specific fields this schema needs (`name`,
-`library_path`, and the single key inside `disable_environment`'s nested
-object) — not a general JSON parser, bounded and defensive throughout, the
-same posture as `elf_find_symbol_offset()` in the render-hook check.
+`ac_extract_layer()` is a small, targeted extractor for the specific fields
+this schema needs (`name`, `library_path`, and the first key inside
+`disable_environment`'s nested object) — not a general JSON parser, bounded
+and defensive throughout, the same posture as `elf_find_symbol_offset()` in
+the render-hook check.
 Nothing from a discovered layer's `library_path` is ever opened or loaded,
 only reported. Verified directly, not just reasoned about: a truncated,
 syntactically-broken manifest and 500 bytes of raw random data dropped in
 the same directory don't crash or hang the check, they're just skipped.
+
+**A `disable_environment` only counts if it can't be misread.** It hides a
+layer from the report, so a manifest could be written to make the daemon see
+a different variable than the Vulkan loader does. The daemon looks the
+variable up only for a manifest with exactly one layer and no other object
+beside it, where none of the fields is repeated, spelled in another case,
+written with JSON escapes or longer than 255 bytes. In any other manifest the
+layer is reported even if the process has disabled it, marked as unconfirmed.
 
 **Manifest parsing runs in a short-lived sandboxed worker (#34).** The
 one-shot `scan --check-implicit-layers` path no longer parses manifest

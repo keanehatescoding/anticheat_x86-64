@@ -326,8 +326,8 @@ static int recv_reply_deadline(int sock, struct ac_vklayer_wire_out *out,
 static void test_blocked_worker_status(void)
 {
     static const char valid_json[] =
-        "{\"name\":\"VK_LAYER_mock\",\"library_path\":\"/tmp/fake.so\","
-        "\"disable_environment\":{\"DISABLE_MOCK\":\"1\"}}";
+        "{\"layer\":{\"name\":\"VK_LAYER_mock\",\"library_path\":\"/tmp/fake.so\","
+        "\"disable_environment\":{\"DISABLE_MOCK\":\"1\"}}}";
     char status[8192];
     char self_status[8192];
     unsigned long long v = 1, baseline_filters = 0;
@@ -1052,8 +1052,8 @@ static void check_round_trip(const char *json, size_t len, int truncated,
 static void test_round_trips(void)
 {
     static const char normal[] =
-        "{\"name\":\"VK_LAYER_normal\",\"library_path\":\"/tmp/normal.so\","
-        "\"disable_environment\":{\"DISABLE_NORMAL\":\"1\"}}";
+        "{\"layer\":{\"name\":\"VK_LAYER_normal\",\"library_path\":\"/tmp/normal.so\","
+        "\"disable_environment\":{\"DISABLE_NORMAL\":\"1\"}}}";
     static const char incomplete[] = "{\"name\":\"VK_LAYER_x\"}";
     static const char garbage[] = "not json at all {{{";
     static const char quoted[] =
@@ -1118,8 +1118,8 @@ static void test_round_trips(void)
          * test_disable_env_lookup() below. */
         {
             static const char invalid_disable[] =
-                "{\"name\":\"VK_LAYER_invd\",\"library_path\":\"/tmp/x.so\","
-                "\"disable_environment\":{\"DISABLE_\xff\":\"1\"}}";
+                "{\"layer\":{\"name\":\"VK_LAYER_invd\",\"library_path\":\"/tmp/x.so\","
+                "\"disable_environment\":{\"DISABLE_\xff\":\"1\"}}}";
             char long_disable[512];
             int long_len;
 
@@ -1132,14 +1132,14 @@ static void test_round_trips(void)
                   "invalid-byte disable key discarded, layer still listed");
 
             long_len = snprintf(long_disable, sizeof(long_disable),
-                                "{\"name\":\"VK_LAYER_longd\","
+                                "{\"layer\":{\"name\":\"VK_LAYER_longd\","
                                 "\"library_path\":\"/tmp/x.so\","
                                 "\"disable_environment\":{\"");
             memset(long_disable + long_len, 'A', 300);
             long_len += 300;
             long_len += snprintf(long_disable + long_len,
                                  sizeof(long_disable) - (size_t)long_len,
-                                 "\":\"1\"}}");
+                                 "\":\"1\"}}}");
             memset(&layer, 0, sizeof(layer));
             rc = ac_vklayer_worker_scan(long_disable, (size_t)long_len, 0,
                                         &layer);
@@ -1316,13 +1316,13 @@ static void disable_lookup_case(const struct ac_implicit_layer *found_layer,
 static void test_disable_env_lookup(void)
 {
     static const char invalid_manifest[] =
-        "{\"name\":\"VK_LAYER_ACPRIVSEP_INVALID\","
+        "{\"layer\":{\"name\":\"VK_LAYER_ACPRIVSEP_INVALID\","
         "\"library_path\":\"/tmp/x.so\","
-        "\"disable_environment\":{\"DISABLE_\xff\":\"1\"}}";
+        "\"disable_environment\":{\"DISABLE_\xff\":\"1\"}}}";
     static const char ascii_manifest[] =
-        "{\"name\":\"VK_LAYER_ACPRIVSEP_ASCII\","
+        "{\"layer\":{\"name\":\"VK_LAYER_ACPRIVSEP_ASCII\","
         "\"library_path\":\"/tmp/x.so\","
-        "\"disable_environment\":{\"DISABLE_PROBE_ASCII\":\"1\"}}";
+        "\"disable_environment\":{\"DISABLE_PROBE_ASCII\":\"1\"}}}";
     static char cut_manifest[AC_MANIFEST_MAX_BYTES + 1];
     static const char cut_suffix[] =
         "\"disable_environment\":{\"DISABLE_CUTPREFIX";
@@ -1347,14 +1347,14 @@ static void test_disable_env_lookup(void)
                         "worker invalid-byte key, DISABLE_?=1 in environ");
 
     long_len = snprintf(long_manifest, sizeof(long_manifest),
-                        "{\"name\":\"VK_LAYER_ACPRIVSEP_LONG\","
+                        "{\"layer\":{\"name\":\"VK_LAYER_ACPRIVSEP_LONG\","
                         "\"library_path\":\"/tmp/x.so\","
                         "\"disable_environment\":{\"");
     memset(long_manifest + long_len, 'A', 300);
     long_len += 300;
     long_len += snprintf(long_manifest + long_len,
                          sizeof(long_manifest) - (size_t)long_len,
-                         "\":\"1\"}}");
+                         "\":\"1\"}}}");
     memset(long_needle, 'A', 255);
     long_needle[255] = '\0';
     long_env = malloc(258);
@@ -1377,7 +1377,7 @@ static void test_disable_env_lookup(void)
     /* Manifest capped at exactly 64 KiB inside the disable key: the
      * extracted prefix is short valid ASCII with no closing quote. */
     n = snprintf(cut_manifest, sizeof(cut_manifest),
-                 "{\"name\":\"VK_LAYER_ACPRIVSEP_CUT\","
+                 "{\"layer\":{\"name\":\"VK_LAYER_ACPRIVSEP_CUT\","
                  "\"library_path\":\"/tmp/x.so\",");
     memset(cut_manifest + n, ' ',
            AC_MANIFEST_MAX_BYTES - (size_t)n - (sizeof(cut_suffix) - 1));
@@ -1625,8 +1625,8 @@ static void reap_fake_peer(pid_t pid)
 static void test_batch_periodic(void)
 {
     static const char normal[] =
-        "{\"name\":\"VK_LAYER_batch\",\"library_path\":\"/tmp/batch.so\","
-        "\"disable_environment\":{\"DISABLE_BATCH\":\"1\"}}";
+        "{\"layer\":{\"name\":\"VK_LAYER_batch\",\"library_path\":\"/tmp/batch.so\","
+        "\"disable_environment\":{\"DISABLE_BATCH\":\"1\"}}}";
     static const char incomplete[] = "{\"name\":\"VK_LAYER_x\"}";
     static const char bad_known_name[] =
         "{\"name\":\"VK_LAYER_MANGOHUD\xff\",\"library_path\":\"/tmp/x.so\"}";

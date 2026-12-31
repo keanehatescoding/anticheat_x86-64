@@ -26,14 +26,11 @@
  *     make a worker reply invalid/inconclusive, only sandbox or
  *     transport failures may;
  *   - worker and monolithic paths agree on match vs no-match;
- *   - the untrusted-disable-key flag is set exactly when the raw
- *     disable key was substituted by sanitization, overflowed the field
- *     (closing quote seen but bytes discarded), or was unterminated
- *     (closing quote never seen, including an empty unclosed
- *     declaration); a complete key that exactly fills the field stays
- *     trusted. In particular the flag is never clear for a substituted,
- *     overflowed, or unterminated key, which is the case that must
- *     never reach an environment lookup.
+ *   - a disable variable the daemon would look up is the one the Vulkan
+ *     loader uses, for the only layer in the manifest; and when it reports
+ *     none at all, the loader finds none either.  What the loader does is
+ *     modelled below by a separate parser, sharing no code with the daemon;
+ *   - both paths agree on that variable and on whether it is proven.
  * A violated property abort()s, which libFuzzer reports as a crash
  * with the offending input saved -- triage it like any sanitizer bug.
  *
@@ -52,105 +49,195 @@
 
 #include <stdlib.h> /* abort() for violated properties */
 
-/* Re-scan the declared disable key independently of the extractor, so
- * the oracle below cannot inherit a bug in the flags it is judging.
- * Same rules as production (member name via json_find_member_colon,
- * optional whitespace, '{', optional whitespace, opening quote; a
- * backslash marks the key escaped and skips the byte after it), but the
- * flags are derived here from the input bytes.  Returns 0 when the
- * worker claimed a key this scan cannot find. */
-static int fuzz_scan_disable_key(const uint8_t *data, size_t size,
-                                char *raw, size_t rawsz,
-                                int *saw_closing_quote, int *overflowed,
-                                int *escaped)
-{
-    const char *json = (const char *)data, *end = json + size;
-    const char *hit, *q;
-    size_t oi = 0;
-    int member_escaped = 0;
+/* A model of the loader's JSON parser (cJSON) and of how it finds layers,
+ * from Vulkan-Loader v1.4.326: whitespace is every byte up to 0x20, member
+ * names are decoded and compared without case, the first match wins, and
+ * what follows the root value is ignored.  It accepts some input the loader
+ * rejects (such as odd numbers), which only makes the checks stricter. */
+struct model {
+    const char *p, *end;
+    unsigned int layers;                /* objects taken for a layer */
+    int has_disable;                    /* any of them has a variable */
+    char disable[AC_MANIFEST_MAX_BYTES + 1];    /* the last one's, decoded */
+};
 
-    *saw_closing_quote = 0;
-    *overflowed = 0;
-    *escaped = 0;
-    raw[0] = '\0';
-    hit = json_find_member_colon(json, size, "disable_environment",
-                                &member_escaped);
-    if (!hit)
+static void model_ws(struct model *m)
+{
+    while (m->p < m->end && (unsigned char)*m->p <= ' ')
+        m->p++;
+}
+
+static int model_eat(struct model *m, char c)
+{
+    model_ws(m);
+    if (m->p >= m->end || *m->p != c)
         return 0;
-    if (member_escaped) {
-        *escaped = 1;
-        return 1;
-    }
-    q = hit + 1;
-    while (q < end && isspace((unsigned char)*q))
-        q++;
-    if (q >= end || *q != '{')
-        return 0;
-    q++;
-    while (q < end && isspace((unsigned char)*q))
-        q++;
-    if (q >= end || *q != '"')
-        return 0;
-    q++;
-    while (q < end && *q != '"') {
-        if (*q == '\\') {
-            *escaped = 1;
-            if (q + 1 < end)
-                q++;
-        }
-        if (oi + 1 < rawsz)
-            raw[oi++] = *q;
-        else
-            *overflowed = 1;
-        q++;
-    }
-    *saw_closing_quote = (q < end && *q == '"') ? 1 : 0;
-    raw[oi < rawsz ? oi : rawsz - 1] = '\0';
+    m->p++;
     return 1;
 }
 
-/* Assert the #141-review properties for one honest worker reply
- * against the monolithic result on the same bytes. */
-static void fuzz_manifest_check_reply(const uint8_t *data, size_t size,
-                      const struct ac_vklayer_wire_out *out,
-                      int truncated, int mono_match)
+/* Decodes a string into out, which holds outsz bytes, cutting it to fit.
+ * A code point above 0x7f becomes a byte that is in no name of interest. */
+static int model_string(struct model *m, char *out, size_t outsz)
 {
-    /* Property 1: the honest worker's reply must pass the parent's
-     * strict validator (the truncated bit must echo the input we
-     * handed the handler). */
+    size_t n = 0;
+
+    if (!model_eat(m, '"'))
+        return 0;
+    while (m->p < m->end && *m->p != '"') {
+        char c = *m->p++;
+
+        if (c == '\\') {
+            static const char from[] = "\"\\/bfnrt", to[] = "\"\\/\b\f\n\r\t";
+            const char *k;
+
+            if (m->p >= m->end)
+                return 0;
+            c = *m->p++;
+            if (c == 'u') {
+                unsigned int v = 0;
+                int i;
+
+                for (i = 0; i < 4; i++, m->p++) {
+                    if (m->p >= m->end || !isxdigit((unsigned char)*m->p))
+                        return 0;
+                    v = v * 16 + (unsigned int)(isdigit((unsigned char)*m->p) ?
+                        *m->p - '0' : tolower((unsigned char)*m->p) - 'a' + 10);
+                }
+                if (v == 0)
+                    return 0;
+                c = v > 0x7f ? (char)0xff : (char)v;
+            } else {
+                k = c ? strchr(from, c) : NULL;
+                if (!k)
+                    return 0;
+                c = to[k - from];
+            }
+        }
+        if (n + 1 < outsz)
+            out[n++] = c;
+    }
+    out[n] = '\0';
+    return model_eat(m, '"');
+}
+
+enum model_ctx { IN_OTHER, IN_ROOT, IN_LAYERS, IN_LAYER, IN_DISABLE };
+
+static int model_value(struct model *m, enum model_ctx ctx, int depth)
+{
+    unsigned int seen = 0;      /* first match wins */
+    int first = 1, object;
+    char name[32], close;
+
+    model_ws(m);
+    if (m->p >= m->end || depth > 1000)
+        return 0;
+    if (*m->p == '"')
+        return model_string(m, name, sizeof(name));
+    if (*m->p != '{' && *m->p != '[') {         /* number, true, ... */
+        const char *start = m->p;
+
+        while (m->p < m->end && (isalnum((unsigned char)*m->p) ||
+                                 strchr("+-.", *m->p)) && *m->p)
+            m->p++;
+        return m->p > start;
+    }
+    object = *m->p++ == '{';
+    close = object ? '}' : ']';
+    if (ctx == IN_LAYER)
+        m->layers++;
+    if (model_eat(m, close))
+        return 1;
+    do {
+        enum model_ctx sub = IN_OTHER;
+
+        name[0] = '\0';
+        if (object) {
+            if (ctx == IN_DISABLE && first) {
+                if (!model_string(m, m->disable, sizeof(m->disable)))
+                    return 0;
+                m->has_disable = 1;
+            } else if (!model_string(m, name, sizeof(name))) {
+                return 0;
+            }
+            if (!model_eat(m, ':'))
+                return 0;
+        }
+        first = 0;
+        if (ctx == IN_LAYERS) {
+            sub = IN_LAYER;
+        } else if (ctx == IN_ROOT && !strcasecmp(name, "layer") &&
+                   !(seen & 1U)) {
+            seen |= 1U;
+            sub = IN_LAYER;
+        } else if (ctx == IN_ROOT && !strcasecmp(name, "layers") &&
+                   !(seen & 2U)) {
+            seen |= 2U;
+            sub = IN_LAYERS;
+        } else if (ctx == IN_LAYER &&
+                   !strcasecmp(name, "disable_environment") && !(seen & 4U)) {
+            seen |= 4U;
+            sub = IN_DISABLE;
+        }
+        model_ws(m);
+        /* Only an object can be a layer or hold a variable. */
+        if ((sub == IN_LAYER || sub == IN_DISABLE) && m->p < m->end &&
+            *m->p != '{')
+            sub = IN_OTHER;
+        if (!model_value(m, sub, depth + 1))
+            return 0;
+    } while (model_eat(m, ','));
+    return model_eat(m, close);
+}
+
+/* Assert the properties for one honest worker reply against the
+ * monolithic result and the loader model on the same bytes. */
+static void fuzz_manifest_check_reply(const uint8_t *data, size_t size,
+                                      const struct ac_vklayer_wire_out *out,
+                                      int truncated, int mono_match,
+                                      const struct ac_implicit_layer *mono)
+{
+    static struct model m;
+    const char *nul = memchr(data, '\0', size);
+    int unproven;
+
+    /* The honest worker's reply must pass the parent's strict validator
+     * (the truncated bit must echo the input we handed the handler). */
     if (!ac_vklayer_output_valid(out, truncated))
-    abort();
-
-    /* Property 2: worker and monolithic agree on match vs no-match. */
+        abort();
     if ((out->status == 1) != mono_match)
-    abort();
-
-    /* Property 3: untrusted-flag exactness for a present disable key
-     * on a match. Re-extract the raw key and re-derive, independently
-     * of the handler, whether it was substituted, overflowed the field,
-     * or was unterminated; the sanitized copy must also be
-     * byte-identical to the worker's field. */
-    if (out->status == 1 && out->disable_environment) {
-    char raw[AC_MANIFEST_STR_LEN];
-    char clean[AC_MANIFEST_STR_LEN];
-    int saw_closing_quote = 0, overflowed = 0, escaped = 0, changed = 0;
-    int flag, expect;
-    uint32_t clean_len;
-
-    if (!fuzz_scan_disable_key(data, size, raw, sizeof(raw),
-                   &saw_closing_quote, &overflowed, &escaped))
-        abort();    /* worker claimed a key the independent scan cannot find */
-    memcpy(clean, raw, sizeof(clean));
-    clean_len = ac_vklayer_sanitize_field(clean, sizeof(clean),
-                          &changed);
-    if (clean_len != out->disable_env_len ||
-        memcmp(clean, out->disable_env, clean_len) != 0)
         abort();
-    flag = (out->reserved & AC_VKLAYER_FLAG_DISABLE_ENV_UNTRUSTED) != 0;
-    expect = !saw_closing_quote || overflowed || escaped ||
-         (out->disable_env_len > 0 && changed);
-    if (flag != expect)
+    if (!mono_match)
+        return;
+
+    /* Both paths reach the same verdict on the disable variable. */
+    unproven = (out->reserved & AC_VKLAYER_FLAG_DISABLE_ENV_UNTRUSTED) != 0;
+    if (unproven != ((mono->flags & AC_LAYER_DISABLE_UNPROVEN) != 0))
         abort();
+    if (unproven) {
+        if (mono->disable_env[0])
+            abort();
+        return;
+    }
+    if (strcmp(mono->disable_env, out->disable_env) != 0)
+        abort();
+
+    /* The loader ignores a manifest that isn't valid JSON, and reads it
+     * only up to a NUL. */
+    m.p = (const char *)data;
+    m.end = nul ? nul : m.p + size;
+    m.layers = 0;
+    m.has_disable = 0;
+    m.disable[0] = '\0';
+    model_ws(&m);
+    if (m.p >= m.end || *m.p != '{' || !model_value(&m, IN_ROOT, 0))
+        return;
+    if (!out->disable_environment) {
+        if (m.has_disable)
+            abort();            /* missed one */
+    } else if (m.layers != 1 || !m.has_disable ||
+               strcmp(m.disable, out->disable_env) != 0) {
+        abort();                /* would look up the wrong one */
     }
 }
 
@@ -159,7 +246,6 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
     struct ac_implicit_layer layer;
     struct ac_vklayer_wire_out out;
     char scratch[AC_MANIFEST_STR_LEN];
-    int saw_closing_quote = 0;
     int mono_match;
 
     if (size == 0 || size > AC_MANIFEST_MAX_BYTES)
@@ -173,9 +259,9 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
     /* Worker path, truncated and untruncated: the two inputs differ
      * only in the wire reply's truncated bit, so exercise both. */
     ac_vklayer_worker_handle((const char *)data, size, 0, &out);
-    fuzz_manifest_check_reply(data, size, &out, 0, mono_match);
+    fuzz_manifest_check_reply(data, size, &out, 0, mono_match, &layer);
     ac_vklayer_worker_handle((const char *)data, size, 1, &out);
-    fuzz_manifest_check_reply(data, size, &out, 1, mono_match);
+    fuzz_manifest_check_reply(data, size, &out, 1, mono_match, &layer);
 
     /* The raw extractors, including keys production never asks for
      * with a plain string value ("disable_environment" is an object):
@@ -187,9 +273,8 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
     (void)json_extract_string((const char *)data, size,
                   "disable_environment",
                   scratch, sizeof(scratch));
-    (void)json_extract_disable_env_ex((const char *)data, size,
-                      scratch, sizeof(scratch),
-                      &saw_closing_quote, NULL, NULL);
+    (void)json_extract_disable_env((const char *)data, size,
+                                   scratch, sizeof(scratch));
 
     /* Sanitizer over fuzzer bytes copied into a field-shaped buffer:
      * production only ever hands it extractor output capped at
