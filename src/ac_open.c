@@ -11,6 +11,8 @@
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/types.h>
+#include <sys/vfs.h>
+#include <linux/magic.h>
 #include <unistd.h>
 #include <string.h>
 
@@ -79,11 +81,52 @@ int ac_openat2_probe(void)
     return 1;
 }
 
+/* Second half of an AC_OPEN_FOLLOW open: `pathfd` is an O_PATH descriptor,
+ * which only locates the file. Checks what it is, then really opens that
+ * same file, whatever its path leads to by now. Consumes pathfd. */
+static int ac_reopen_regular(int pathfd, int flags)
+{
+    char self[64];
+    struct stat st;
+    struct statfs sfs;
+    int fd, e;
+
+    if (fstat(pathfd, &st) != 0 || fstatfs(pathfd, &sfs) != 0) {
+        e = errno;
+        close(pathfd);
+        errno = e;
+        return -1;
+    }
+    if (!S_ISREG(st.st_mode)) {
+        close(pathfd);
+        errno = EINVAL; /* not a regular file */
+        return -1;
+    }
+    /* These count as regular files, but reading one can block for good and
+     * take data from its real reader (/proc/kmsg, trace_pipe). */
+    if (sfs.f_type == PROC_SUPER_MAGIC || sfs.f_type == TRACEFS_MAGIC) {
+        close(pathfd);
+        errno = EACCES;
+        return -1;
+    }
+    snprintf(self, sizeof(self), "/proc/self/fd/%d", pathfd);
+    fd = open(self, flags);
+    e = errno;
+    close(pathfd);
+    /* The file does exist, so don't let a failure here (no /proc, say)
+     * look like a missing path or one of the refusals above. */
+    if (fd < 0)
+        errno = (e == ENOENT || e == ENOTDIR || e == ELOOP || e == EINVAL)
+                ? EIO : e;
+    return fd;
+}
+
 int ac_open_regular(int dirfd, const char *path, int flags,
                     enum ac_open_mode mode)
 {
     int fd;
     int cflags;
+    int first_flags;
     int fallback_flags;
     unsigned long long resolve;
     struct open_how how;
@@ -95,11 +138,15 @@ int ac_open_regular(int dirfd, const char *path, int flags,
     }
 
     cflags = flags | O_CLOEXEC | O_NONBLOCK;
+    /* A FOLLOW path is chosen by the scanned process, and opening a device
+     * can be enough to act on it: /dev/watchdog starts a countdown to a
+     * reset. So only locate the file first; see ac_reopen_regular(). */
+    first_flags = mode == AC_OPEN_FOLLOW ? O_PATH | O_CLOEXEC : cflags;
     /* On the openat2-less fallback, STRICT loses RESOLVE_*; recover
      * no-symlinks for the FINAL component with O_NOFOLLOW. Intermediate
      * symlinks are NOT blocked (not full RESOLVE_NO_SYMLINKS parity).
      * FOLLOW (Vulkan parity) must still follow normal symlinks. */
-    fallback_flags = cflags | (mode == AC_OPEN_STRICT ? O_NOFOLLOW : 0);
+    fallback_flags = first_flags | (mode == AC_OPEN_STRICT ? O_NOFOLLOW : 0);
 
     /* RESOLVE_NO_MAGICLINKS is always on. STRICT adds BENEATH +
      * NO_SYMLINKS; FOLLOW (e.g. Vulkan loader parity) leaves normal
@@ -108,7 +155,7 @@ int ac_open_regular(int dirfd, const char *path, int flags,
     if (mode == AC_OPEN_STRICT)
         resolve |= RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS;
 
-    how.flags = (unsigned long long)(unsigned int)cflags;
+    how.flags = (unsigned long long)(unsigned int)first_flags;
     how.mode = 0;
     how.resolve = resolve;
 
@@ -138,6 +185,11 @@ int ac_open_regular(int dirfd, const char *path, int flags,
     }
     if (fd < 0)
         return -1;
+    if (mode == AC_OPEN_FOLLOW) {
+        fd = ac_reopen_regular(fd, cflags);
+        if (fd < 0)
+            return -1;
+    }
 
     if (fstat(fd, &st) != 0) {
         int e = errno;
