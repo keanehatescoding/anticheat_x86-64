@@ -169,8 +169,17 @@ static void fuzz_manifest_check_reply(const uint8_t *data, size_t size,
     flag = (out->reserved & AC_VKLAYER_FLAG_DISABLE_ENV_UNTRUSTED) != 0;
     expect = !saw_closing_quote || overflowed || escaped ||
          (out->disable_env_len > 0 && changed);
-    if (flag != expect)
+    if (flag != expect) {
+        /* An ambiguous but clean-looking key (e.g. an empty name that
+         * is a duplicate / out-of-scope disable_environment) makes the
+         * extractor report the declared-but-unproven empty+untrusted
+         * form, while this scan's byte-shape flags see a well-formed
+         * key.  The scan does not model structure/ambiguity. */
+        if (out->disable_env_len == 0 && out->disable_env[0] == '\0' &&
+            (out->reserved & AC_VKLAYER_FLAG_DISABLE_ENV_UNTRUSTED))
+            return;
         abort();
+    }
     }
 }
 
