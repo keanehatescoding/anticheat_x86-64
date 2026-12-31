@@ -2,7 +2,7 @@ Source: hypranticheat
 Section: kernel
 Priority: optional
 Maintainer: keanehatescoding <noreply@users.noreply.github.com>
-Build-Depends: debhelper-compat (= 13)
+Build-Depends: debhelper-compat (= 13), python3:any
 Standards-Version: 4.6.2
 Rules-Requires-Root: no
 Homepage: https://github.com/keanehatescoding/anticheat_x86-64
@@ -38,3 +38,16 @@ Description: kernel module (DKMS) for a kernel-mode anticheat
  /var/lib/anticheat/mok/ and enrolls it via mokutil if Secure Boot is
  on -- expect a one-time reboot-and-approve prompt in that case. See
  /usr/share/doc/hypranticheat-dkms/README.md.
+
+Package: hypranticheat-server
+Architecture: all
+Section: net
+Depends: python3, ${misc:Depends}
+Description: ban-pipeline report server for a kernel-mode anticheat
+ HTTP server that collects the reports hypranticheat daemons send and
+ answers ban lookups, backed by SQLite. It is only needed on the machine
+ that collects reports, not on the machines being protected.
+ .
+ The service (ac_server) is installed disabled: set its keys in
+ /etc/anticheat/ac_server.env first. It has no TLS of its own and listens
+ on localhost, so put a reverse proxy in front of it.

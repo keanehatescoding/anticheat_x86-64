@@ -6,6 +6,7 @@ pkgbase = hypranticheat
 	arch = x86_64
 	license = MIT OR GPL-2.0-only
 	makedepends = dkms
+	makedepends = python
 	source = hypranticheat-1.0.0.tar.gz::https://github.com/keanehatescoding/anticheat_x86-64/archive/refs/tags/v1.0.0.tar.gz
 	sha256sums = SKIP
 
@@ -20,3 +21,10 @@ pkgname = hypranticheat-dkms
 	depends = dkms
 	provides = anticheat-dkms
 	backup = etc/dkms/framework.conf.d/anticheat.conf
+
+pkgname = hypranticheat-server
+	pkgdesc = Ban-pipeline report server for a kernel-mode anticheat
+	arch = any
+	depends = python
+	depends = sqlite
+	backup = etc/anticheat/ac_server.env

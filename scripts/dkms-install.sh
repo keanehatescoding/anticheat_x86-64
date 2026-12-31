@@ -63,23 +63,5 @@ dkms install -m "$NAME" -v "$VERSION"
 echo
 echo "done. load it with: sudo modprobe anticheat"
 
-# The build above generates and uses the MOK; it does not enroll it. UEFI
-# has no supported way to trust a new key without a physical/console
-# confirmation (otherwise malware could self-enroll one too), so this part
-# can't be automated past this point.
-if ! command -v mokutil >/dev/null 2>&1; then
-    echo "mokutil not found — if Secure Boot is on, install it and run:"
-    echo "  sudo mokutil --import ${MOK_CERT}"
-elif ! mokutil --sb-state 2>/dev/null | grep -qi enabled; then
-    : # Secure Boot off (or no UEFI at all) — nothing further needed.
-elif mokutil --test-key "$MOK_CERT" 2>/dev/null | grep -qi "already enrolled"; then
-    echo "signing key already trusted — module should load as-is."
-else
-    echo "Secure Boot is ON and this signing key is not yet trusted."
-    echo "Enrolling it now — you will be prompted to set a one-time password."
-    echo "REBOOT after this and approve the request in the blue 'MOK Management'"
-    echo "screen (Enroll MOK -> Continue -> enter the password -> Reboot)."
-    echo "Until you do this, the signed module will still fail to load."
-    mokutil --import "$MOK_CERT" || \
-        echo "mokutil --import failed; enroll manually: sudo mokutil --import ${MOK_CERT}"
-fi
+# The build above generates and uses the MOK; it does not enroll it.
+"${SRC_DIR}/scripts/dkms-helper.sh" enroll-mok || true
