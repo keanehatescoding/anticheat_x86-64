@@ -2021,10 +2021,12 @@ static int render_lib_name_matches(const char *base, const char *soname,
         return 0;
     if (len == soname_len)
         return 1;
-    if (base[soname_len] != '.' || len == soname_len + 1)
+    if (base[soname_len] != '.')
         return 0;
-    for (i = soname_len + 1; i < len; i++)
-        if (!isdigit((unsigned char)base[i]) && base[i] != '.')
+    for (i = soname_len; i < len; i++)          /* a digit after every dot */
+        if (!isdigit((unsigned char)base[i]) &&
+            (base[i] != '.' || i + 1 == len ||
+             !isdigit((unsigned char)base[i + 1])))
             return 0;
     return 1;
 }
