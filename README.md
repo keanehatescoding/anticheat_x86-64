@@ -954,8 +954,19 @@ the package starts with an empty database. Your keys in
 `/etc/anticheat/ac_server.env` still apply: if the package manager asks, keep
 your version. You need the `sqlite3` CLI. Look up the `--db` path the old
 service uses with `systemctl cat ac_server`, and if it isn't
-`/var/lib/anticheat/ac_server.db`, change that path in the commands. They are
-chained so that a failed copy leaves the old unit in place:
+`/var/lib/anticheat/ac_server.db`, change that path in the commands. Write a
+relative path as an absolute one: it starts at the unit's `WorkingDirectory`,
+which is `/var/lib/anticheat` in the unit from this repository.
+
+The copy replaces any database the package already has. Removing the package
+doesn't delete its database, so if you used the package before, check for one
+and save it first, to look up bans that are only in there:
+
+```sh
+sudo sqlite3 /var/lib/hypranticheat-server/ac_server.db ".backup /var/lib/hypranticheat-server/ac_server.before-move.db"
+```
+
+The commands are chained so that a failed copy leaves the old unit in place:
 
 ```sh
 sudo test -f /var/lib/anticheat/ac_server.db &&
