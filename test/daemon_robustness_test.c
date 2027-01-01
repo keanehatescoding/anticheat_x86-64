@@ -552,6 +552,10 @@ static void test_manifest_layers(void)
         { "members after \"layer\"", "{" T_V("1.0.0") "\"layer\":"
           T_LD("A", "X") ",\"x\":" T_L("B") ",\"layer\":" T_L("C") "}",
           "A:? B C " },
+        { "a member before \"layer\"", "{" T_V("1.0.0") "\"x\":" T_L("A")
+          ",\"LAYER\":" T_LD("B", "X") ",\"y\":" T_L("C") "}", "B:? C " },
+        { "members beside \"layers\"", "{\"x\":" T_L("A") ",\"layers\":["
+          T_LD("B", "X") "],\"y\":" T_L("C") "}", "B:? " },
         { "\"layers\" that is an object", "{\"layers\":{\"x\":" T_L("A")
           ",\"y\":" T_L("B") "}}", "A B " },
         { "\"Layers\" and \"LAYER\"", "{\"Layers\":[" T_L("A") "],\"LAYER\":"
@@ -587,6 +591,8 @@ static void test_manifest_layers(void)
         { "one more that isn't a layer", "{\"layers\":[" T_L8 ",{}]}",
           "1 2 3 4 5 6 7 8 " },
         { "none at the root", T_L("A"), "" },
+        { "none without \"layer\" or \"layers\"", "{" T_V("1.0.0")
+          "\"metadata\":{\"NAME\":\"A\",\"LIBRARY_PATH\":\"/A.so\"}}", "" },
         { "none in a driver's manifest", "{\"ICD\":{\"library_path\":"
           "\"/d.so\",\"api_version\":\"1.4.0\"}}", "" },
         { "none in other files", "[1, \"name\", {}]", "" },

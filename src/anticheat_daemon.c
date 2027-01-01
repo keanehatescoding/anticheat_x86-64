@@ -4393,9 +4393,9 @@ static void ac_manifest_add_layer(struct ac_manifest_layers *out,
  * It finds the layers that the loader (checked in v1.4.326) would: the objects
  * in "layers", or else "layer" and, in a file of version 1.0.0, the members
  * after it. Which of these applies isn't worked out: an object in any of those
- * places is reported. Member names are compared as the loader does, decoded
- * and without regard to case, and the first match counts. `unread` says that
- * there are more layers than fit.
+ * places is reported, and no other. Member names are compared as the loader
+ * does, decoded and without regard to case, and the first match counts.
+ * `unread` says that there are more layers than fit.
  *
  * AC_LAYER_NAME_UNTRUSTED marks a name that may not be the loader's: it has
  * escapes (copied without decoding) or invalid UTF-8, doesn't fit, or is cut
@@ -4464,6 +4464,8 @@ static void ac_parse_layer_manifest(const char *json, size_t len,
             if (depth == 2 && member == LAYERS) {
                 in_layers = 1;  /* the loader takes its members for layers */
                 odd = 1;
+            } else if (depth == 2 && !(root_seen & (1U << LAYER))) {
+                odd = 1;        /* not a layer, as no "layer" precedes it */
             } else if (depth == 2 || (depth == 3 && in_layers)) {
                 if (depth == 2 && member != LAYER)
                     odd = 1;
