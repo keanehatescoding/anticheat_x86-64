@@ -1300,7 +1300,9 @@ module and real Secure Boot enrollment are not tested there.
 
 If the kernel headers were missing at install time, DKMS builds the module
 later, and with it the signing key. To enroll the key after that, run
-`sudo /usr/lib/hypranticheat/dkms-helper.sh enroll-mok`.
+`sudo /usr/lib/hypranticheat/dkms-helper.sh enroll-mok`. A kernel built
+without module signing gets an unsigned module: no key is created, and the
+command does nothing.
 
 ### SteamOS / Steam Deck / other immutable distros
 
