@@ -968,11 +968,11 @@ doesn't delete its database, so if you used the package before, check for one
 and save it first, to look up bans that are only in there:
 
 ```sh
-if sudo test -e /root/ac_server.before-move.db; then
-  echo "Not saved, so don't go on: rename /root/ac_server.before-move.db, then run this again" >&2
-  false
-else
+if sudo test ! -e /root/ac_server.before-move.db; then
   sudo sqlite3 /var/lib/hypranticheat-server/ac_server.db ".backup /root/ac_server.before-move.db"
+else
+  echo "Not saved, so don't go on: if /root/ac_server.before-move.db exists, rename it, then run this again" >&2
+  false
 fi
 ```
 
