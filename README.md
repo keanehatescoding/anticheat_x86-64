@@ -398,9 +398,13 @@ A mismatch only counts as a hook once the address it was read from is
 confirmed to belong to the library load: either a mapping of the same
 file at the same load offset (the text itself, patched in place), or a
 hole inside the library's mapped span bounded on both sides by its own
-mappings (a page swapped for an anonymous copy). A stray mapping of one
-later page of the library elsewhere predicts the symbol in unrelated
-memory; that prediction is ignored rather than reported as a hook.
+mappings (a page swapped for an anonymous copy), each where the file's
+program headers put it in that load. A stray mapping of one later page of
+the library elsewhere predicts the symbol in unrelated memory; that
+prediction is ignored rather than reported as a hook, also with a separate
+copy of the library next to that memory. A library that is mapped but
+nowhere executable makes the check inconclusive.
+`test/daemon_robustness_test.c` covers these cases without the module.
 
 `scan --check-hooks` is the on-demand, human-facing form; the same
 detection also runs automatically every 30 s against every protected
