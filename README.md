@@ -934,14 +934,15 @@ the commands below before you start its service. The old unit in
 `/etc/systemd/system` would otherwise be used instead of the package's, and
 the package starts with an empty database. Your keys in
 `/etc/anticheat/ac_server.env` still apply: if the package manager asks, keep
-your version.
+your version. You need the `sqlite3` CLI. The commands are chained so that a
+failed copy leaves the old unit in place:
 
 ```sh
-sudo systemctl disable --now ac_server
-sudo install -d -m 0700 -o anticheat -g anticheat /var/lib/hypranticheat-server
-sudo sqlite3 /var/lib/anticheat/ac_server.db ".backup /var/lib/hypranticheat-server/ac_server.db"
-sudo chown anticheat:anticheat /var/lib/hypranticheat-server/ac_server.db
-sudo rm /etc/systemd/system/ac_server.service
+sudo systemctl disable --now ac_server &&
+sudo install -d -m 0700 -o anticheat -g anticheat /var/lib/hypranticheat-server &&
+sudo sqlite3 /var/lib/anticheat/ac_server.db ".backup /var/lib/hypranticheat-server/ac_server.db" &&
+sudo chown anticheat:anticheat /var/lib/hypranticheat-server/ac_server.db &&
+sudo rm /etc/systemd/system/ac_server.service &&
 sudo systemctl daemon-reload
 ```
 
