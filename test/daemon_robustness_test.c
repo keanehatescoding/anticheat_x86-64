@@ -5986,23 +5986,31 @@ static struct ac_vma_info hook_vmas[HOOK_MAX_VMAS];
 static unsigned int hook_n_vmas;
 static int hook_truncated;              /* report a cut-off snapshot */
 static unsigned int hook_get_fails_at;  /* a SCAN_GET index, or 0 */
+static char hook_sub[160] = "";         /* where the libraries are, in hook_dir:
+                                         * nothing, or a name and a slash */
+static const char *hook_lib = "libEGL.so.1";    /* the library's file name */
+static int hook_no_long_links;          /* long paths can't be read */
 
 /* map_files needs CAP_SYS_ADMIN, which this test doesn't have. A directory of
  * links in its form stands in for it. The library is linked by descriptor, as
- * its path may name another file by now. */
-static void hook_link(int pid, const struct ac_vma_info *vi)
+ * its path may name another file by now, unless its path is too long for the
+ * module, when the daemon needs it. */
+static void hook_link(int pid, const struct ac_vma_info *vi, const char *path)
 {
-    char link[PATH_MAX + 128], target[AC_VMA_PATH + 32];
+    char link[PATH_MAX + 128], target[PATH_MAX + 32];
+    int is_long = strlen(path) >= AC_VMA_PATH;
     struct stat st;
 
-    if (hook_lib_fd >= 0 && fstat(hook_lib_fd, &st) == 0 &&
+    if (!is_long && hook_lib_fd >= 0 && fstat(hook_lib_fd, &st) == 0 &&
         st.st_ino == vi->inode)
         snprintf(target, sizeof(target), "/proc/self/fd/%d", hook_lib_fd);
     else
-        snprintf(target, sizeof(target), "%s", vi->path);
+        snprintf(target, sizeof(target), "%s", path);
     snprintf(link, sizeof(link), "%s/%d/map_files/%llx-%llx", hook_dir, pid,
              vi->start, vi->end);
     unlink(link);
+    if (is_long && hook_no_long_links)
+        return;
     if (symlink(target, link) != 0)
         perror("symlink");
 }
@@ -6042,7 +6050,7 @@ static int hook_snapshot(int pid)
             vi->is_file = 1;
             snprintf(vi->path, sizeof(vi->path), "%.*s",
                      (int)sizeof(vi->path) - 1, line + at);
-            hook_link(pid, vi);
+            hook_link(pid, vi, line + at);
         }
     }
     fclose(f);
@@ -6194,7 +6202,7 @@ static int hook_child_setup(int what, int fd, int evil_fd)
 static int hook_library(const char *name, int patched)
 {
     unsigned char *text = malloc(ELF_TEXT_LEN);
-    char path[PATH_MAX + 32];
+    char path[PATH_MAX + 256];
     struct tiny_elf e;
     size_t i;
     int fd, ok;
@@ -6206,7 +6214,7 @@ static int hook_library(const char *name, int patched)
     if (patched)
         text[ELF_SYM_TEXT + 4] ^= 0xff;
     tiny_elf_init(&e);
-    snprintf(path, sizeof(path), "%s/%s", hook_dir, name);
+    snprintf(path, sizeof(path), "%s/%s%s", hook_dir, hook_sub, name);
     unlink(path);
     fd = open(path, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0700);
     ok = fd >= 0 && write(fd, &e, sizeof(e)) == (ssize_t)sizeof(e) &&
@@ -6224,11 +6232,11 @@ static int hook_status(int what)
 {
     int statuses[AC_RENDER_APIS_COUNT], i, p[2], evil_fd, rc = -100;
     char libpaths[AC_RENDER_APIS_COUNT][AC_VMA_PATH];
-    char path[PATH_MAX + 32];
+    char path[PATH_MAX + 256];
     char byte;
     pid_t pid;
 
-    hook_lib_fd = hook_library("libEGL.so.1", 0);
+    hook_lib_fd = hook_library(hook_lib, 0);
     evil_fd = hook_library("libEGL.so.evil", 0);
     if (hook_lib_fd < 0 || evil_fd < 0 || pipe2(p, O_CLOEXEC) != 0)
         return -100;
@@ -6242,11 +6250,11 @@ static int hook_status(int what)
     }
     close(p[1]);
     if (pid > 0 && read(p[0], &byte, 1) == 1) {
-        snprintf(path, sizeof(path), "%s/libEGL.so.1", hook_dir);
+        snprintf(path, sizeof(path), "%s/%s%s", hook_dir, hook_sub, hook_lib);
         if (what & HOOK_DELETED)
             unlink(path);
         if (what & HOOK_REPLACED)
-            close(hook_library("libEGL.so.1", 1));
+            close(hook_library(hook_lib, 1));
         render_hook_statuses_for(pid, 0, statuses, libpaths);
         for (i = 0; i < (int)AC_RENDER_APIS_COUNT; i++)
             if (strcmp(AC_RENDER_APIS[i].symbol, ELF_SYMBOL) == 0)
@@ -6301,6 +6309,42 @@ static void test_render_lib_names(void)
         CHECK(render_lib_name_matches(t[i].name, "libEGL.so",
                                       strlen("libEGL.so")) == t[i].want, msg);
     }
+}
+
+/* Puts the libraries where the module's copy of their path ends after `keep`
+ * bytes of the name. Returns 0 if that worked. */
+static int hook_long_dir(size_t keep)
+{
+    char path[PATH_MAX + 256];
+    size_t pad = AC_VMA_PATH - 1 - keep - strlen(hook_dir) - 2;
+
+    memset(hook_sub, 'd', pad);
+    hook_sub[pad] = '\0';
+    snprintf(path, sizeof(path), "%s/%s", hook_dir, hook_sub);
+    strcat(hook_sub, "/");
+    return mkdir(path, 0700);
+}
+
+/* Libraries whose path is too long for the module. */
+static void test_hooks_long_paths(void)
+{
+    CHECK(hook_long_dir(0) == 0 && hook_status(0) == 0 &&
+          hook_status(HOOK_PATCH) == 1,
+          "a library is checked if its name is cut off");
+    CHECK(hook_status(HOOK_NO_LIB | HOOK_DECOY_EVIL) == -2,
+          "and another file isn't taken for it");
+    hook_no_long_links = 1;
+    CHECK(hook_status(0) == -1, "a name that can't be read is inconclusive");
+    hook_no_long_links = 0;
+    hook_lib = "libEGL.so.1.2";
+    CHECK(hook_long_dir(strlen("libEGL.so.1.")) == 0 && hook_status(0) == 0 &&
+          hook_status(HOOK_PATCH) == 1,
+          "a library is checked if its name is cut after a dot");
+    hook_lib = "libEGL.so.1evil";
+    CHECK(hook_long_dir(strlen("libEGL.so.1")) == 0 && hook_status(0) == -2,
+          "a file isn't the library if only the cut name is");
+    hook_lib = "libEGL.so.1";
+    hook_sub[0] = '\0';
 }
 
 static void test_elf_hooks(void)
@@ -6369,6 +6413,7 @@ static void test_elf_hooks(void)
     CHECK(hook_status(HOOK_NO_LIB) == -1,
           "and so is one that can't be read to the end");
     hook_get_fails_at = 0;
+    test_hooks_long_paths();
 
     g_test_ioctl = NULL;
     g_elf_worker_find_fn = ac_elf_worker_find_symbol;
