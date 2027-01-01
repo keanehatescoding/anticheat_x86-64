@@ -198,7 +198,8 @@ static int model_value(struct model *m, enum model_ctx ctx,
                    !(seen & 2U)) {
             seen |= 2U;
             sub = IN_LAYERS;
-        } else if (ctx == IN_ROOT && (seen & 1U)) {
+        } else if (ctx == IN_ROOT && (seen & 1U) &&
+                   strcasecmp(name, "layers") != 0) {
             sub = IN_LAYER;
         } else if (ctx == IN_LAYER &&
                    !strcasecmp(name, "disable_environment") && !(seen & 4U)) {
