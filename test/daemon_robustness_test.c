@@ -396,33 +396,46 @@ static void test_resolve_pid_home(void)
 #define T_K50     "KKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKK"
 #define T_K255    T_K50 T_K50 T_K50 T_K50 T_K50 "KKKKK"
 
-/* One manifest, through both parse paths.  honoured is the variable that must
- * be looked up.  When it is NULL a variable is declared but must be unproven,
+/* Parses a manifest in-process and as the worker does.  Both must find the
+ * same, and the parent must accept the worker's reply. */
+static const struct ac_manifest_layers *parse_both(const char *what,
+                                                   const char *json,
+                                                   size_t len, int truncated)
+{
+    static struct ac_manifest_layers m;
+    struct ac_vklayer_wire_out out;
+    char msg[200];
+
+    memset(&m, 0xff, sizeof(m));
+    memset(&out, 0xff, sizeof(out));
+    ac_parse_layer_manifest(json, len, &m);
+    ac_vklayer_worker_handle(json, len, truncated, &out);
+    snprintf(msg, sizeof(msg), "worker and in-process parsing agree: %s",
+             what);
+    CHECK(memcmp(&m, &out.found, sizeof(m)) == 0 &&
+          out.status == (m.count ? 1 : 0), msg);
+    snprintf(msg, sizeof(msg), "the worker's reply is valid: %s", what);
+    CHECK(ac_vklayer_output_valid(&out, AC_VKLAYER_WORKER_VERSION,
+                                  AC_VKLAYER_WORKER_KIND, 0, truncated), msg);
+    return &m;
+}
+
+/* honoured is the variable that must be looked up for the last layer, "" if it
+ * declares none.  When it is NULL a variable is declared but must be unproven,
  * so that the layer stays listed. */
 static void check_disable_variable(const char *what, const char *json,
                                    size_t len, const char *honoured)
 {
-    struct ac_implicit_layer l;
-    struct ac_vklayer_wire_out out;
+    const struct ac_manifest_layers *m = parse_both(what, json, len, 0);
+    const struct ac_implicit_layer *l = &m->layer[m->count ? m->count - 1 : 0];
     char msg[160];
 
-    snprintf(msg, sizeof(msg), "disable variable %s (monolithic): %s",
-             honoured ? "honoured" : "unproven", what);
-    CHECK(ac_layer_from_manifest_monolithic(json, len, &l) == 1 &&
-          strcmp(l.disable_env, honoured ? honoured : "") == 0 &&
-          !(l.flags & AC_LAYER_DISABLE_UNPROVEN) == (honoured != NULL), msg);
-    ac_vklayer_worker_handle(json, len, 0, &out);
-    snprintf(msg, sizeof(msg), "disable variable %s (worker): %s",
-             honoured ? "honoured" : "unproven", what);
-    CHECK(out.status == 1 && out.disable_environment == 1 &&
-          (!honoured || strcmp(out.disable_env, honoured) == 0) &&
-          !(out.reserved & AC_VKLAYER_FLAG_DISABLE_ENV_UNTRUSTED) ==
-              (honoured != NULL) &&
-          ac_vklayer_output_valid(&out, 0), msg);
+    snprintf(msg, sizeof(msg), "disable variable %s: %s",
+             !honoured ? "unproven" : *honoured ? "honoured" : "absent", what);
+    CHECK(m->count && strcmp(l->disable_env, honoured ? honoured : "") == 0 &&
+          !(l->flags & AC_LAYER_DISABLE_UNPROVEN) == (honoured != NULL), msg);
 }
 
-/* A manifest can't make the daemon look up another disable variable than the
- * loader does, which would hide its layer. */
 static void test_disable_variable(void)
 {
     static const struct {
@@ -456,19 +469,19 @@ static void test_disable_variable(void)
         { "one in an object before the layer", "{\"x\":{" T_DIS("SET") "},"
           "\"layer\":{" T_LAYER "," T_DIS("OFF") "}}", NULL },
         { "one in an object after the layer", "{\"layer\":{" T_LAYER "},"
-          "\"x\":{" T_DIS("SET") "}}", NULL },
+          "\"x\":{" T_DIS("SET") "}}", "" },
         { "one deeper in the layer", "{\"layer\":{\"x\":{" T_DIS("SET") "},"
-          T_LAYER "}}", NULL },
+          T_LAYER "}}", "" },
         { "one outside the layer", "{" T_DIS("SET") ",\"layer\":{" T_LAYER "}}",
-          NULL },
+          "" },
         { "a repeated one", "{\"layer\":{" T_LAYER "," T_DIS("OFF") ","
           T_DIS("SET") "}}", NULL },
         { "one repeated in another case", "{\"layer\":{" T_LAYER ","
           "\"Disable_Environment\":{\"OFF\":\"1\"}," T_DIS("SET") "}}", NULL },
         { "a second layer in the array", "{\"layers\":[{" T_LAYER "},{"
-          T_LAYER "," T_DIS("SET") "}]}", NULL },
+          T_LAYER "," T_DIS("SET") "}]}", "SET" },
         { "a repeated \"layer\"", "{\"layer\":{" T_LAYER "},\"layer\":{"
-          T_DIS("SET") "}}", NULL },
+          T_DIS("SET") "}}", "" },
         { "\"layers\" that is an object", "{\"layers\":{\"a\":{" T_LAYER ","
           T_DIS("SET") "}}}", NULL },
         { "both \"layer\" and \"layers\"", "{\"layer\":{" T_LAYER ","
@@ -492,7 +505,7 @@ static void test_disable_variable(void)
     static const char none[] = "{\"layers\":[{" T_LAYER "},{" T_LAYER "}]}";
     static const char quote[] = "{\"layer\":{\"q\\\""
         "disable_environment\":{\"SET\":\"1\"}," T_LAYER "}}";
-    struct ac_implicit_layer l;
+    const struct ac_manifest_layers *m;
     size_t i;
 
     for (i = 0; i < sizeof(t) / sizeof(t[0]); i++)
@@ -503,500 +516,323 @@ static void test_disable_variable(void)
     check_disable_variable("control characters in a manifest with an escape",
                            ctrl_odd, sizeof(ctrl_odd) - 1, NULL);
     check_disable_variable("a NUL byte", nul, sizeof(nul), NULL);
-    CHECK(ac_layer_from_manifest_monolithic(none, sizeof(none) - 1, &l) == 1 &&
-          !l.flags, "an unusual manifest with no disable variable is proven");
+    m = parse_both("no disable variable", none, sizeof(none) - 1, 0);
+    CHECK(m->count == 2 && !m->layer[0].flags && !m->layer[1].flags,
+          "an unusual manifest with no disable variable is proven");
     /* This member's name is q"disable_environment, not the one we want. */
-    CHECK(ac_layer_from_manifest_monolithic(quote, sizeof(quote) - 1,
-                                            &l) == 1 &&
-          !l.flags && !l.disable_env[0],
+    m = parse_both("another member", quote, sizeof(quote) - 1, 0);
+    CHECK(m->count == 1 && !m->layer[0].flags && !m->layer[0].disable_env[0],
           "a member name that only ends in disable_environment is ignored");
 }
 
+#define T_L(n)       "{\"name\":\"" n "\",\"library_path\":\"/" n ".so\"}"
+#define T_LD(n, v)   "{\"name\":\"" n "\",\"library_path\":\"/" n ".so\"," \
+                     T_DIS(v) "}"
+#define T_V(v)       "\"file_format_version\":\"" v "\","
+#define T_L8         T_L("1") "," T_L("2") "," T_L("3") "," T_L("4") "," \
+                     T_L("5") "," T_L("6") "," T_L("7") "," T_L("8")
+
+/* `want` is each layer's name, then "~" if it may not be the loader's, ":" and
+ * its disable variable if that counts, or ":?" if it is unproven.  "?" at the
+ * end says that there are more layers. */
+static void test_manifest_layers(void)
+{
+    static const struct {
+        const char *what, *json, *want;
+    } t[] = {
+        { "two in an array", "{" T_V("1.0.1") "\"layers\":[" T_L("A") ","
+          T_L("B") "]}", "A B " },
+        { "each with its own disable variable", "{" T_V("1.0.1") "\"layers\":["
+          T_LD("A", "X") "," T_L("B") "," T_LD("C", "Y") "]}", "A:X B C:Y " },
+        { "an odd one among them", "{\"layers\":[" T_LD("A", "X") ",{\"NAME\":"
+          "\"B\",\"library_path\":\"/B.so\"}]}", "A:? B " },
+        { "one with a value that isn't exact among them", "{\"layers\":["
+          T_LD("A", "X") "," T_LD("B", "\\u0059") "]}", "A:X B:? " },
+        { "members after \"layer\"", "{" T_V("1.0.0") "\"layer\":"
+          T_LD("A", "X") ",\"x\":" T_L("B") ",\"layer\":" T_L("C") "}",
+          "A:? B C " },
+        { "\"layers\" that is an object", "{\"layers\":{\"x\":" T_L("A")
+          ",\"y\":" T_L("B") "}}", "A B " },
+        { "\"Layers\" and \"LAYER\"", "{\"Layers\":[" T_L("A") "],\"LAYER\":"
+          T_L("B") "}", "A B " },
+        { "members in another case", "{\"layer\":{\"NAME\":\"A\","
+          "\"Library_Path\":\"/A.so\"}}", "A " },
+        { "the first of repeated members", "{\"layer\":{\"Name\":\"A\",\"name\":"
+          "\"B\",\"LIBRARY_PATH\":\"/A.so\",\"library_path\":\"/B.so\"}}",
+          "A " },
+        { "names and paths from the same layer", "{\"layers\":[{\"name\":\"A\"},"
+          "{\"library_path\":\"/B.so\"}," T_L("C") "]}", "C " },
+        { "names outside the layer", "{\"name\":\"A\",\"layer\":{\"functions\":"
+          "{\"name\":\"B\",\"library_path\":\"/B.so\"},\"name\":\"C\","
+          "\"library_path\":\"/C.so\"}}", "C " },
+        { "after a byte order mark", "\xEF\xBB\xBF{\"layer\":"
+          T_LD("A", "X") "}", "A:X " },
+        { "an escaped \"name\"", "{\"layer\":{\"n\\u0061me\":\"A\","
+          "\"library_path\":\"/A.so\"}}", "A " },
+        { "an escaped \"library_path\"", "{\"layers\":[" T_L("A") ",{\"name\":"
+          "\"B\",\"librar\\u0079_path\":\"/B.so\"}]}", "A B " },
+        { "an escaped \"layers\"", "{\"l\\u0061yers\":[" T_LD("A", "X") "]}",
+          "A:? " },
+        { "an escaped name", "{\"layer\":{\"name\":\"\\A\",\"library_path\":"
+          "\"/A.so\"}}", "A~ " },
+        { "an escape elsewhere", "{\"layer\":{\"functions\":{\"\\u0061\":\"b\"},"
+          "\"description\":\"\\u0061\",\"name\":\"A\",\"library_path\":"
+          "\"/A.so\"}}", "A " },
+        { "one cut short after another", "{\"layers\":[" T_LD("A", "X")
+          ",{\"library_path\":\"/B.so\",\"name\":\"B", "A:? B~ " },
+        { "as many as fit", "{\"layers\":[" T_L8 "]}", "1 2 3 4 5 6 7 8 " },
+        { "one more", "{\"layers\":[" T_L8 "," T_L("9") "]}",
+          "1 2 3 4 5 6 7 8 ?" },
+        { "one more that isn't a layer", "{\"layers\":[" T_L8 ",{}]}",
+          "1 2 3 4 5 6 7 8 " },
+        { "none at the root", T_L("A"), "" },
+        { "none in a driver's manifest", "{\"ICD\":{\"library_path\":"
+          "\"/d.so\",\"api_version\":\"1.4.0\"}}", "" },
+        { "none in other files", "[1, \"name\", {}]", "" },
+        { "none in garbage", "not json at all {{{", "" },
+    };
+    char got[AC_MANIFEST_MAX_LAYERS * 64 + 2], msg[128], lib[64];
+    size_t i, j, off;
+    int libs;
+
+    for (i = 0; i < sizeof(t) / sizeof(t[0]); i++) {
+        const struct ac_manifest_layers *m =
+            parse_both(t[i].what, t[i].json, strlen(t[i].json), 0);
+
+        got[0] = '\0';
+        for (j = 0, off = 0, libs = 1; j < m->count; j++) {
+            const struct ac_implicit_layer *l = &m->layer[j];
+            int unproven = (l->flags & AC_LAYER_DISABLE_UNPROVEN) != 0;
+            int len = snprintf(got + off, sizeof(got) - off, "%.20s%s%s%.20s%s ",
+                               l->name,
+                               l->flags & AC_LAYER_NAME_UNTRUSTED ? "~" : "",
+                               l->disable_env[0] || unproven ? ":" : "",
+                               l->disable_env, unproven ? "?" : "");
+
+            if (len < 0 || (size_t)len >= sizeof(got) - off)
+                break;
+            off += (size_t)len;
+            snprintf(lib, sizeof(lib), "/%.20s.so", l->name);
+            libs &= strcmp(l->library_path, lib) == 0;
+        }
+        if (m->unread)
+            snprintf(got + off, sizeof(got) - off, "?");
+        snprintf(msg, sizeof(msg), "layers in a manifest: %s", t[i].what);
+        CHECK(libs && strcmp(got, t[i].want) == 0, msg);
+    }
+}
+
+/* `n` times `c` between `head` and `tail`, into a static buffer. */
+static const char *padded(const char *head, char c, size_t n, const char *tail,
+                          size_t *len)
+{
+    static char buf[AC_MANIFEST_MAX_BYTES + 1];
+    size_t h = strlen(head), t = strlen(tail);
+
+    if (h + n + t >= sizeof(buf))
+        abort();
+    memcpy(buf, head, h);
+    memset(buf + h, c, n);
+    memcpy(buf + h + n, tail, t + 1);
+    *len = h + n + t;
+    return buf;
+}
+
+/* Values that the reply can't carry exactly: they are changed or cut for
+ * display, and say so, but never cost us the layer. */
+static void test_manifest_values(void)
+{
+    static const char lib[] = "\",\"library_path\":\"/x.so\"}}";
+    static const char dis[] = "{\"layer\":{" T_LAYER
+                              ",\"disable_environment\":{\"";
+    static const char open_layer[] = "{\"layer\":{" T_LAYER ",";
+    static const char *const at_limit[] = {
+        "\"disable_environment\":{\"SE", T_DIS("SET") "}}"
+    };
+    static const char known[] = "{\"layer\":{\"name\":\"VK_LAYER_MANGOHUD_";
+    static const char *const empty[] = {
+        "{\"layer\":{" T_LAYER ",\"disable_environment\":{}}}",
+        "{\"layer\":{" T_LAYER "," T_DIS("") "}}",
+    };
+    const struct ac_manifest_layers *m;
+    const struct ac_implicit_layer *l;
+    const char *json;
+    char nul[512];
+    size_t i, len, n;
+
+    json = "{\"layer\":{\"name\":\"VK_LAYER_MANGOHUD\xff" "\","
+           "\"library_path\":\"/x.so\"}}";
+    m = parse_both("a name with an invalid byte", json, strlen(json), 0);
+    l = m->layer;
+    CHECK(m->count == 1 && strcmp(l->name, "VK_LAYER_MANGOHUD?") == 0 &&
+          l->flags == AC_LAYER_NAME_UNTRUSTED && !ac_layer_counts_known(l),
+          "an invalid byte in a name becomes '?', which never counts as known");
+
+    json = "{\"layer\":{\"name\":\"VK_LAYER_VALVE_steam_\\fossilize\","
+           "\"library_path\":\"/x.so\"}}";
+    m = parse_both("a known name with an escape", json, strlen(json), 0);
+    CHECK(m->count == 1 &&
+          strcmp(m->layer[0].name, "VK_LAYER_VALVE_steam_fossilize") == 0 &&
+          m->layer[0].flags == AC_LAYER_NAME_UNTRUSTED &&
+          !ac_layer_counts_known(&m->layer[0]),
+          "a name with an escape is listed but never counts as known");
+
+    json = "{\"layer\":{\"name\":\"\",\"library_path\":\"/x.so\"}}";
+    m = parse_both("an empty name", json, strlen(json), 0);
+    CHECK(m->count == 1 && !m->layer[0].name[0] && !m->layer[0].flags &&
+          strcmp(m->layer[0].library_path, "/x.so") == 0,
+          "a layer with an empty name is listed");
+
+    /* 18 bytes of it are in `known`. */
+    json = padded(known, 'N', 255 - 18, lib, &len);
+    m = parse_both("a name of 255 bytes", json, len, 0);
+    CHECK(m->count == 1 && strlen(m->layer[0].name) == 255 &&
+          !m->layer[0].flags && ac_layer_counts_known(&m->layer[0]),
+          "a name that just fits is trusted");
+    json = padded(known, 'N', 256 - 18, lib, &len);
+    m = parse_both("a name of 256 bytes", json, len, 0);
+    CHECK(m->count == 1 && strlen(m->layer[0].name) == 255 &&
+          m->layer[0].flags == AC_LAYER_NAME_UNTRUSTED &&
+          !ac_layer_counts_known(&m->layer[0]),
+          "a name that doesn't fit never counts as known");
+
+    json = "{\"layer\":{\"library_path\":\"/x.so\","
+           "\"name\":\"VK_LAYER_MANGOHUD_overlay";
+    m = parse_both("a name cut short", json, strlen(json), 1);
+    CHECK(m->count == 1 && m->layer[0].flags == AC_LAYER_NAME_UNTRUSTED &&
+          !ac_layer_counts_known(&m->layer[0]),
+          "a name that is cut short never counts as known");
+    json = "{\"layer\":{\"library_path\":\"/x.so\","
+           "\"name\":\"VK_LAYER_MANGOHUD_overlay\"";
+    m = parse_both("a file cut after the name", json, strlen(json), 1);
+    CHECK(m->count == 1 && !m->layer[0].flags &&
+          ac_layer_counts_known(&m->layer[0]),
+          "a complete name is trusted even if the file is cut after it");
+
+    json = padded("{\"layer\":{\"name\":\"n\",\"library_path\":\"", 'a', 254,
+                  "\xC3\xA9\"}}", &len);
+    m = parse_both("a character cut at the end of the field", json, len, 0);
+    CHECK(m->count == 1 && strlen(m->layer[0].library_path) == 255 &&
+          m->layer[0].library_path[254] == '?',
+          "a character cut at the end of the field becomes '?'");
+
+    /* A name looked up in the environment must be the loader's: with
+     * "DISABLE_?" for "DISABLE_\xff" a process could hide the layer. */
+    json = "{\"layer\":{" T_LAYER "," T_DIS("DISABLE_\xff") "}}";
+    check_disable_variable("an invalid byte", json, strlen(json), NULL);
+    json = padded(dis, 'A', 300, "\":\"1\"}}}", &len);
+    check_disable_variable("300 bytes", json, len, NULL);
+    check_disable_variable("cut after its opening quote", dis,
+                           sizeof(dis) - 1, NULL);
+    memcpy(nul, dis, sizeof(dis));
+    n = sizeof(dis);            /* leaves its NUL in */
+    n += (size_t)snprintf(nul + n, sizeof(nul) - n, "%s", "A\":\"1\"}}}");
+    check_disable_variable("a NUL byte in front", nul, n, NULL);
+
+    /* Cut in the variable's name by the 64 KiB limit, and ending there. */
+    for (i = 0; i < 2; i++) {
+        json = padded(open_layer, ' ', AC_MANIFEST_MAX_BYTES -
+                      strlen(open_layer) - strlen(at_limit[i]), at_limit[i],
+                      &len);
+        check_disable_variable(i ? "ending at the size limit"
+                                 : "cut by the size limit", json, len,
+                               i ? "SET" : NULL);
+    }
+
+    for (i = 0; i < 2; i++) {
+        m = parse_both("an empty disable variable", empty[i],
+                       strlen(empty[i]), 0);
+        CHECK(m->count == 1 && !m->layer[0].flags &&
+              !m->layer[0].disable_env[0],
+              "an empty disable variable is no variable");
+    }
+    json = "{\"layer\":{" T_LAYER ",\"note\":"
+           "\"\\\"disable\\u005fenvironment\\\":{}\"}}";
+    m = parse_both("a value that looks like a member", json, strlen(json), 0);
+    CHECK(m->count == 1 && !m->layer[0].flags,
+          "a disable variable inside a string is ignored");
+}
+
+static int reply_valid(const struct ac_vklayer_wire_out *out)
+{
+    return ac_vklayer_output_valid(out, AC_VKLAYER_WORKER_VERSION,
+                                   AC_VKLAYER_WORKER_KIND, 0, 0);
+}
+
+/* The parent's checks of a reply, whatever the worker may have sent. */
 static void test_vklayer_worker(void)
 {
-    static const char valid_json[] =
-        "{\"layer\":{\"name\":\"VK_LAYER_mock\",\"library_path\":\"/tmp/fake.so\","
-        "\"disable_environment\":{\"DISABLE_MOCK\":\"1\"}}}";
-    struct ac_vklayer_wire_out out;
+    static const char two[] = "{\"layers\":[" T_LD("A", "X") "," T_L("B") "]}";
+    static const char eight[] = "{\"layers\":[" T_L8 "," T_L("9") "]}";
+    struct ac_vklayer_wire_out good, full, none, out;
+    struct ac_implicit_layer *l = out.found.layer;
 
-    memset(&out, 0, sizeof(out));
-    ac_vklayer_worker_handle(valid_json, sizeof(valid_json) - 1, 1, &out);
-    CHECK(out.version == AC_VKLAYER_WORKER_VERSION &&
-          out.kind == AC_VKLAYER_WORKER_KIND, "worker version + kind");
-    CHECK(out.status == 1 && out.errno_ == 0, "worker status + errno");
-    CHECK(strcmp(out.name, "VK_LAYER_mock") == 0, "worker name");
-    CHECK(strcmp(out.library_path, "/tmp/fake.so") == 0, "worker library_path");
-    CHECK(out.disable_environment == 1 &&
-          strcmp(out.disable_env, "DISABLE_MOCK") == 0,
-          "worker disable_environment + disable_env");
-    CHECK(out.truncated == 1, "worker truncated");
-    CHECK(out.name_len == strlen(out.name) &&
-          out.library_path_len == strlen(out.library_path) &&
-          out.disable_env_len == strlen(out.disable_env), "worker lengths");
-    CHECK(!out.reserved,
-          "ordinary ASCII disable key is trusted (no untrusted flag)");
+    ac_vklayer_worker_handle(two, sizeof(two) - 1, 1, &good);
+    CHECK(good.version == AC_VKLAYER_WORKER_VERSION &&
+          good.kind == AC_VKLAYER_WORKER_KIND && good.status == 1 &&
+          good.errno_ == 0 && good.truncated == 1 && good.found.count == 2,
+          "worker reply header");
+    CHECK(!reply_valid(&good), "a reply for a truncated manifest is refused");
+    ac_vklayer_worker_handle(two, sizeof(two) - 1, 0, &good);
+    ac_vklayer_worker_handle(eight, sizeof(eight) - 1, 0, &full);
+    ac_vklayer_worker_handle("{}", 2, 0, &none);
+    CHECK(reply_valid(&good) && reply_valid(&full) && reply_valid(&none) &&
+          full.found.unread == 1 && none.status == 0,
+          "replies with layers, too many, and none are accepted");
 
-    memset(&out, 0, sizeof(out));
-    ac_vklayer_worker_handle("{\"name\":\"x\"}", 12, 0, &out);
-    CHECK(out.status == 0 && !out.name_len && !out.library_path_len &&
-          !out.disable_env_len && !out.disable_environment,
-          "incomplete manifest is a valid no-match, not inconclusive");
-    /* The partial "name" extraction above must not leak into the
-     * reply: a no-match field is zeroed, so strict parent validation
-     * accepts it (first NUL at length 0). */
-    CHECK(out.name[0] == '\0' && out.library_path[0] == '\0' &&
-          ac_vklayer_output_valid(&out, 0),
-          "no-match reply fields are zeroed and pass validation");
+#define REFUSED(from, change, what) do {                        \
+        out = (from);                                           \
+        change;                                                 \
+        CHECK(!reply_valid(&out), "refused reply: " what);      \
+    } while (0)
+    REFUSED(good, out.version++, "another version");
+    REFUSED(good, out.kind++, "another kind");
+    REFUSED(good, out.index++, "another index");
+    REFUSED(good, out.truncated = 2, "an unknown truncated value");
+    REFUSED(good, out.errno_ = EPERM, "a match with an errno");
+    REFUSED(good, out.status = 2, "an unknown status");
+    REFUSED(good, out.status = 0, "no match but layers");
+    REFUSED(none, out.status = 1, "a match but no layers");
+    REFUSED(none, out.errno_ = EPERM, "no match with an errno");
+    REFUSED(none, out.status = -1, "a failure without an errno");
+    REFUSED(full, out.found.count++, "more layers than fit");
+    REFUSED(full, out.found.unread = 2, "an unknown unread value");
+    REFUSED(good, out.found.unread = 1, "unread layers that would fit");
+    REFUSED(good, out.found.count = 1, "a layer past the count");
+    REFUSED(none, l[0].flags = AC_LAYER_DISABLE_UNPROVEN,
+            "flags of a layer past the count");
+    REFUSED(good, l[1].flags = AC_LAYER_OBSERVATION_PARTIAL,
+            "a flag that only the parent sets");
+    REFUSED(good, l[1].flags = 1U << 31, "an unknown flag");
+    REFUSED(good, l[0].flags = AC_LAYER_DISABLE_UNPROVEN,
+            "an unproven disable variable");
+    REFUSED(good, l[1].name[5] = 'x', "bytes after the end of a name");
+    REFUSED(good, l[1].library_path[200] = 'x', "bytes after a path");
+    REFUSED(good, l[1].disable_env[1] = 'x', "bytes after a variable");
+    REFUSED(good, memset(l[1].name, 'x', sizeof(l[1].name)),
+            "an unterminated name");
+    REFUSED(good, memset(l[1].library_path, 'x', sizeof(l[1].library_path)),
+            "an unterminated path");
+    REFUSED(good, memset(l[1].disable_env, 'x', sizeof(l[1].disable_env)),
+            "an unterminated variable");
+    REFUSED(good, l[1].name[0] = '\xff', "invalid UTF-8");
+#undef REFUSED
 
-    /* Content can never make the reply inconclusive: invalid bytes
-     * are sanitized to '?' by the worker, empty fields stay a match,
-     * and a multi-byte character cut at the field limit becomes '?'
-     * at the boundary -- the parent's strict validation accepts all
-     * three (the legacy scan listed these layers). */
-    {
-        static const char invalid_json[] =
-            "{\"name\":\"VK\xff\",\"library_path\":\"/tmp/x.so\"}";
-        static const char empty_name_json[] =
-            "{\"name\":\"\",\"library_path\":\"/x.so\"}";
-        char boundary_json[600];
-        int boundary_len;
-
-        ac_vklayer_worker_handle(invalid_json, sizeof(invalid_json) - 1,
-                                 0, &out);
-        CHECK(out.status == 1 && strcmp(out.name, "VK?") == 0 &&
-              ac_vklayer_output_valid(&out, 0),
-              "invalid UTF-8 byte in name sanitized to '?', still a match");
-
-        ac_vklayer_worker_handle(empty_name_json,
-                                 sizeof(empty_name_json) - 1, 0, &out);
-        CHECK(out.status == 1 && out.name_len == 0 &&
-              strcmp(out.library_path, "/x.so") == 0 &&
-              ac_vklayer_output_valid(&out, 0),
-              "empty name is a valid match, never inconclusive");
-
-        boundary_len = snprintf(boundary_json, sizeof(boundary_json),
-                                "{\"name\":\"n\",\"library_path\":\"");
-        memset(boundary_json + boundary_len, 'a', 254);
-        boundary_len += 254;
-        boundary_json[boundary_len++] = (char)0xC3;  /* first byte of é */
-        boundary_json[boundary_len++] = (char)0xA9;  /* second byte */
-        boundary_json[boundary_len++] = '"';
-        boundary_json[boundary_len++] = '}';
-        boundary_json[boundary_len] = '\0';
-        ac_vklayer_worker_handle(boundary_json, (size_t)boundary_len,
-                                 0, &out);
-        CHECK(out.status == 1 && out.library_path_len == 255 &&
-              out.library_path[254] == '?' &&
-              ac_vklayer_output_valid(&out, 0),
-              "UTF-8 cut at the field limit sanitized at the boundary");
-
-        /* The disable key is lookup identity, not display text: a
-         * sanitized or truncated key must be flagged untrusted so the
-         * parent never looks it up (DISABLE_\xff -> DISABLE_? would
-         * otherwise suppress a layer the real loader leaves active),
-         * while the reply itself stays a valid listed match. */
-        {
-            static const char invalid_disable_json[] =
-                "{\"layer\":{\"name\":\"VK_LAYER_x\",\"library_path\":\"/tmp/x.so\","
-                "\"disable_environment\":{\"DISABLE_\xff\":\"1\"}}}";
-            static const char empty_disable_json[] =
-                "{\"layer\":{\"name\":\"VK_LAYER_x\",\"library_path\":\"/tmp/x.so\","
-                "\"disable_environment\":{\"\":\"1\"}}}";
-            char long_disable_json[512];
-            int long_len;
-
-            ac_vklayer_worker_handle(invalid_disable_json,
-                                     sizeof(invalid_disable_json) - 1,
-                                     0, &out);
-            CHECK(out.status == 1 &&
-                  strcmp(out.disable_env, "DISABLE_?") == 0 &&
-                  (out.reserved &
-                   AC_VKLAYER_FLAG_DISABLE_ENV_UNTRUSTED) &&
-                  ac_vklayer_output_valid(&out, 0),
-                  "invalid-byte disable key flagged untrusted, still a match");
-
-            long_len = snprintf(long_disable_json,
-                                sizeof(long_disable_json),
-                                "{\"layer\":{\"name\":\"n\",\"library_path\":\"/tmp/x.so\","
-                                "\"disable_environment\":{\"");
-            memset(long_disable_json + long_len, 'A', 300);
-            long_len += 300;
-            long_len += snprintf(long_disable_json + long_len,
-                                 sizeof(long_disable_json) - (size_t)long_len,
-                                 "\":\"1\"}}}");
-            ac_vklayer_worker_handle(long_disable_json, (size_t)long_len,
-                                     0, &out);
-            CHECK(out.status == 1 && out.disable_env_len == 255 &&
-                  (out.reserved &
-                   AC_VKLAYER_FLAG_DISABLE_ENV_UNTRUSTED) &&
-                  ac_vklayer_output_valid(&out, 0),
-                  "300-byte disable key truncated at cap-1 flagged untrusted");
-            {
-                struct ac_implicit_layer mlayer;
-
-                CHECK(ac_layer_from_manifest_monolithic(
-                          long_disable_json, (size_t)long_len,
-                          &mlayer) == 1 &&
-                      mlayer.disable_env[0] == '\0' &&
-                      (mlayer.flags & AC_LAYER_DISABLE_UNPROVEN),
-                      "overflowing disable key discarded and marked "
-                      "unproven (monolithic)");
-            }
-
-            /* EOF immediately after the opening quote: a declared but
-             * unusable key with an empty prefix.  The worker must flag
-             * it (so it is not mistaken for "no key") and the parent
-             * must accept that flag; the monolithic path discards it
-             * and marks the observation unproven. */
-            {
-                static const char unclosed_empty_json[] =
-                    "{\"name\":\"VK_LAYER_e\",\"library_path\":\"/tmp/x.so\","
-                    "\"disable_environment\":{\"";
-                struct ac_implicit_layer mlayer;
-
-                ac_vklayer_worker_handle(unclosed_empty_json,
-                                         sizeof(unclosed_empty_json) - 1,
-                                         1, &out);
-                CHECK(out.status == 1 && out.disable_environment == 1 &&
-                      !out.disable_env_len &&
-                      (out.reserved &
-                       AC_VKLAYER_FLAG_DISABLE_ENV_UNTRUSTED) &&
-                      ac_vklayer_output_valid(&out, 1),
-                      "empty unclosed disable key flagged untrusted (worker)");
-                CHECK(ac_layer_from_manifest_monolithic(
-                          unclosed_empty_json,
-                          sizeof(unclosed_empty_json) - 1, &mlayer) == 1 &&
-                      mlayer.disable_env[0] == '\0' &&
-                      (mlayer.flags & AC_LAYER_DISABLE_UNPROVEN),
-                      "empty unclosed disable key marked unproven "
-                      "(monolithic)");
-            }
-
-            /* A complete key that exactly fills the field (255 bytes,
-             * closing quote seen, no discarded bytes) is not truncated
-             * and must stay trusted in both paths -- unlike the
-             * overflowing key above. */
-            {
-                char exact_json[600];
-                struct ac_implicit_layer mlayer;
-                int n;
-
-                n = snprintf(exact_json, sizeof(exact_json),
-                             "{\"layer\":{\"name\":\"n\",\"library_path\":\"/tmp/x.so\","
-                             "\"disable_environment\":{\"");
-                memset(exact_json + n, 'B', 255);
-                n += 255;
-                n += snprintf(exact_json + n, sizeof(exact_json) - (size_t)n,
-                              "\":\"1\"}}}");
-                ac_vklayer_worker_handle(exact_json, (size_t)n, 0, &out);
-                CHECK(out.status == 1 && out.disable_env_len == 255 &&
-                      out.disable_env[254] == 'B' && !out.reserved &&
-                      ac_vklayer_output_valid(&out, 0),
-                      "exactly 255-byte complete disable key stays trusted "
-                      "(worker)");
-                CHECK(ac_layer_from_manifest_monolithic(exact_json,
-                                                        (size_t)n,
-                                                        &mlayer) == 1 &&
-                      strlen(mlayer.disable_env) == 255 &&
-                      !(mlayer.flags & AC_LAYER_DISABLE_UNPROVEN),
-                      "exactly 255-byte complete disable key stays trusted "
-                      "(monolithic)");
-            }
-
-            /* One byte past the field cap with its closing quote seen:
-             * the first discarded byte must flip the key untrusted, so
-             * the 255/256/300 boundary is pinned independently of the
-             * extractor's own overflow flag. */
-            {
-                char over_json[600];
-                struct ac_implicit_layer mlayer;
-                int n;
-
-                n = snprintf(over_json, sizeof(over_json),
-                             "{\"layer\":{\"name\":\"n\",\"library_path\":\"/tmp/x.so\","
-                             "\"disable_environment\":{\"");
-                memset(over_json + n, 'C', 256);
-                n += 256;
-                n += snprintf(over_json + n, sizeof(over_json) - (size_t)n,
-                              "\":\"1\"}}}");
-                ac_vklayer_worker_handle(over_json, (size_t)n, 0, &out);
-                CHECK(out.status == 1 && out.disable_env_len == 255 &&
-                      out.disable_env[254] == 'C' &&
-                      (out.reserved &
-                       AC_VKLAYER_FLAG_DISABLE_ENV_UNTRUSTED) &&
-                      ac_vklayer_output_valid(&out, 0),
-                      "256-byte complete disable key flagged untrusted "
-                      "(worker)");
-                CHECK(ac_layer_from_manifest_monolithic(over_json, (size_t)n,
-                                                        &mlayer) == 1 &&
-                      mlayer.disable_env[0] == '\0' &&
-                      (mlayer.flags & AC_LAYER_DISABLE_UNPROVEN),
-                      "256-byte complete disable key marked unproven "
-                      "(monolithic)");
-            }
-
-            ac_vklayer_worker_handle(empty_disable_json,
-                                     sizeof(empty_disable_json) - 1,
-                                     0, &out);
-            CHECK(out.status == 1 && out.disable_environment == 1 &&
-                  !out.disable_env_len && !out.reserved &&
-                  ac_vklayer_output_valid(&out, 0),
-                  "complete empty disable key carries no untrusted flag");
-            /* An unclosed declaration can legitimately produce an empty
-             * key carrying the untrusted flag, so the flag is valid
-             * whenever disable_environment is declared; only a reply
-             * with no declared key at all is malformed (checked below). */
-            out.reserved = AC_VKLAYER_FLAG_DISABLE_ENV_UNTRUSTED;
-            CHECK(ac_vklayer_output_valid(&out, 0),
-                  "untrusted flag with a declared empty key accepted");
-
-            /* Cut mid-key by the 64 KiB read limit: short ASCII
-             * prefix, no closing quote, far below the field cap --
-             * only the missing closing quote reveals it.  Both the
-             * worker (flag) and monolithic (discard) paths must treat
-             * it as untrusted; a key in a manifest that ends exactly at
-             * the limit keeps its lookup. */
-            {
-                static char cut_json[AC_MANIFEST_MAX_BYTES + 1];
-                static const char cut_suffix[] =
-                    "\"disable_environment\":{\"DISABLE_CUTPREFIX";
-                static const char cut_after[] =
-                    "\"disable_environment\":{\"DISABLE_COMPLETE\":\"1\"}}}";
-                static char cut_after_json[AC_MANIFEST_MAX_BYTES + 1];
-                struct ac_implicit_layer layer;
-                int n;
-
-                n = snprintf(cut_json, sizeof(cut_json),
-                             "{\"layer\":{\"name\":\"VK_LAYER_cut\","
-                             "\"library_path\":\"/tmp/x.so\",");
-                memset(cut_json + n, ' ',
-                       AC_MANIFEST_MAX_BYTES - (size_t)n -
-                       (sizeof(cut_suffix) - 1));
-                memcpy(cut_json + AC_MANIFEST_MAX_BYTES -
-                       (sizeof(cut_suffix) - 1),
-                       cut_suffix, sizeof(cut_suffix) - 1);
-                cut_json[AC_MANIFEST_MAX_BYTES] = '\0';
-
-                ac_vklayer_worker_handle(cut_json,
-                                         AC_MANIFEST_MAX_BYTES, 1, &out);
-                CHECK(out.status == 1 &&
-                      strcmp(out.disable_env, "DISABLE_CUTPREFIX") == 0 &&
-                      out.disable_env_len < 255 &&
-                      (out.reserved &
-                       AC_VKLAYER_FLAG_DISABLE_ENV_UNTRUSTED) &&
-                      ac_vklayer_output_valid(&out, 1),
-                      "cut mid-key disable prefix flagged untrusted (worker)");
-
-                CHECK(ac_layer_from_manifest_monolithic(
-                          cut_json, AC_MANIFEST_MAX_BYTES, &layer) == 1 &&
-                      layer.disable_env[0] == '\0' &&
-                      (layer.flags & AC_LAYER_DISABLE_UNPROVEN) &&
-                      strcmp(layer.name, "VK_LAYER_cut") == 0,
-                      "cut mid-key disable prefix discarded and marked "
-                      "unproven (monolithic)");
-
-                n = snprintf(cut_after_json, sizeof(cut_after_json),
-                             "{\"layer\":{\"name\":\"VK_LAYER_cut2\","
-                             "\"library_path\":\"/tmp/x.so\",");
-                memset(cut_after_json + n, ' ',
-                       AC_MANIFEST_MAX_BYTES - (size_t)n -
-                       (sizeof(cut_after) - 1));
-                memcpy(cut_after_json + AC_MANIFEST_MAX_BYTES -
-                       (sizeof(cut_after) - 1),
-                       cut_after, sizeof(cut_after) - 1);
-                cut_after_json[AC_MANIFEST_MAX_BYTES] = '\0';
-
-                ac_vklayer_worker_handle(cut_after_json,
-                                         AC_MANIFEST_MAX_BYTES, 1, &out);
-                CHECK(out.status == 1 && !out.reserved &&
-                      strcmp(out.disable_env, "DISABLE_COMPLETE") == 0 &&
-                      ac_vklayer_output_valid(&out, 1),
-                      "complete manifest that fills the read limit stays trusted (worker)");
-
-                CHECK(ac_layer_from_manifest_monolithic(
-                          cut_after_json, AC_MANIFEST_MAX_BYTES,
-                          &layer) == 1 &&
-                      strcmp(layer.disable_env, "DISABLE_COMPLETE") == 0,
-                      "complete manifest that fills the read limit stays trusted (monolithic)");
-            }
-        }
-    }
-
-    {
-        /* Escaped disable key: the extractor does not decode JSON
-         * escapes ("X\\u0041" would come out as "Xu0041" while the
-         * loader reads "XA"), so the key must be unproven on BOTH
-         * paths and never used for an environment lookup. */
-        static const char esc_json[] =
-            "{\"layer\":{\"name\":\"VK_LAYER_esc\",\"library_path\":\"/tmp/x.so\","
-            "\"disable_environment\":{\"X\\u0041\":\"1\"}}}";
-        struct ac_implicit_layer elayer;
-
-        ac_vklayer_worker_handle(esc_json, sizeof(esc_json) - 1, 0, &out);
-        CHECK(out.status == 1 &&
-              (out.reserved & AC_VKLAYER_FLAG_DISABLE_ENV_UNTRUSTED) &&
-              ac_vklayer_output_valid(&out, 0),
-              "escaped disable key flagged untrusted (worker)");
-        CHECK(ac_layer_from_manifest_monolithic(
-                  esc_json, sizeof(esc_json) - 1, &elayer) == 1 &&
-              elayer.disable_env[0] == '\0' &&
-              (elayer.flags & AC_LAYER_DISABLE_UNPROVEN),
-              "escaped disable key discarded and marked unproven "
-              "(monolithic)");
-    }
-    {
-        /* Escaped member name for disable_environment itself: the
-         * loader decodes \u005f to '_' and honors the disable key,
-         * so missing the member must not look like "no key" and turn
-         * this into confirmed growth.  Both paths mark it unproven. */
-        static const char esc_member_json[] =
-            "{\"name\":\"VK_LAYER_esc_member\","
-            "\"library_path\":\"/tmp/x.so\","
-            "\"disable\\u005fenvironment\":{\"DISABLE_X\":\"1\"}}";
-        struct ac_implicit_layer mlayer;
-
-        ac_vklayer_worker_handle(esc_member_json,
-                                 sizeof(esc_member_json) - 1, 0, &out);
-        CHECK(out.status == 1 && out.disable_environment == 1 &&
-              !out.disable_env_len &&
-              (out.reserved & AC_VKLAYER_FLAG_DISABLE_ENV_UNTRUSTED) &&
-              ac_vklayer_output_valid(&out, 0),
-              "escaped disable_environment member flagged untrusted "
-              "(worker)");
-        CHECK(ac_layer_from_manifest_monolithic(
-                  esc_member_json, sizeof(esc_member_json) - 1,
-                  &mlayer) == 1 &&
-              mlayer.disable_env[0] == '\0' &&
-              (mlayer.flags & AC_LAYER_DISABLE_UNPROVEN),
-              "escaped disable_environment member marked unproven "
-              "(monolithic)");
-    }
-    {
-        /* The same escaped text inside a string value is not a member
-         * name and must not mark an otherwise keyless layer unproven. */
-        static const char not_member_json[] =
-            "{\"name\":\"VK_LAYER_plain\",\"library_path\":\"/tmp/x.so\","
-            "\"note\":\"\\\"disable\\u005fenvironment\\\":{}\"}";
-        struct ac_implicit_layer mlayer;
-
-        ac_vklayer_worker_handle(not_member_json,
-                                 sizeof(not_member_json) - 1, 0, &out);
-        CHECK(out.status == 1 && !out.disable_environment && !out.reserved &&
-              ac_vklayer_output_valid(&out, 0),
-              "escaped member text inside a string value stays ignored "
-              "(worker)");
-        CHECK(ac_layer_from_manifest_monolithic(
-                  not_member_json, sizeof(not_member_json) - 1,
-                  &mlayer) == 1 &&
-              !(mlayer.flags & AC_LAYER_DISABLE_UNPROVEN),
-              "escaped member text inside a string value stays ignored "
-              "(monolithic)");
-    }
-    {
-        /* Escaped layer name: the extractor copies "\f" as "f" without
-         * decoding it, so the visible name matches the allowlist while
-         * the loader sees a different name.  Keep listing it, but mark
-         * it untrusted on both paths. */
-        static const char esc_name_json[] =
-            "{\"name\":\"VK_LAYER_VALVE_steam_\\fossilize\","
-            "\"library_path\":\"/tmp/x.so\"}";
-        struct ac_implicit_layer enlayer;
-
-        ac_vklayer_worker_handle(esc_name_json, sizeof(esc_name_json) - 1,
-                                 0, &out);
-        CHECK(out.status == 1 &&
-              strcmp(out.name, "VK_LAYER_VALVE_steam_fossilize") == 0 &&
-              (out.reserved & AC_VKLAYER_FLAG_NAME_UNTRUSTED) &&
-              ac_vklayer_output_valid(&out, 0),
-              "escaped layer name flagged untrusted, still listed (worker)");
-        CHECK(ac_layer_from_manifest_monolithic(
-                  esc_name_json, sizeof(esc_name_json) - 1, &enlayer) == 1 &&
-              strcmp(enlayer.name,
-                     "VK_LAYER_VALVE_steam_fossilize") == 0 &&
-              (enlayer.flags & AC_LAYER_NAME_UNTRUSTED) &&
-              !ac_layer_counts_known(&enlayer),
-              "escaped layer name never counts as known (monolithic)");
-    }
-    {
-        /* An overflowing disable key whose first byte is a raw NUL
-         * leaves the visible key empty; the monolithic path must still
-         * treat it as unproven, as the worker does. */
-        static const char nul_head[] =
-            "{\"name\":\"VK_LAYER_nul\",\"library_path\":\"/tmp/x.so\","
-            "\"disable_environment\":{\"";
-        static const char nul_tail[] = "\":\"1\"}}";
-        char nul_json[512];
-        size_t n, k;
-        struct ac_implicit_layer nlayer;
-
-        memcpy(nul_json, nul_head, sizeof(nul_head) - 1);
-        n = sizeof(nul_head) - 1;
-        nul_json[n++] = '\0';
-        for (k = 0; k < 300; k++)
-            nul_json[n++] = 'A';
-        memcpy(nul_json + n, nul_tail, sizeof(nul_tail) - 1);
-        n += sizeof(nul_tail) - 1;
-        nul_json[n] = '\0';
-
-        ac_vklayer_worker_handle(nul_json, n, 0, &out);
-        CHECK(out.status == 1 &&
-              (out.reserved & AC_VKLAYER_FLAG_DISABLE_ENV_UNTRUSTED) &&
-              ac_vklayer_output_valid(&out, 0),
-              "NUL-led overflowing disable key flagged untrusted (worker)");
-        CHECK(ac_layer_from_manifest_monolithic(nul_json, n, &nlayer) == 1 &&
-              nlayer.disable_env[0] == '\0' &&
-              (nlayer.flags & AC_LAYER_DISABLE_UNPROVEN),
-              "NUL-led overflowing disable key marked unproven "
-              "(monolithic)");
-    }
+    out = good;
+    l[0].flags = l[1].flags = AC_LAYER_NAME_UNTRUSTED;
+    CHECK(reply_valid(&out), "a name may be untrusted");
+    l[1].flags = AC_LAYER_DISABLE_UNPROVEN;
+    CHECK(reply_valid(&out), "a disable variable may be unproven");
+    out = none;
+    out.status = -1;
+    out.errno_ = EPERM;
+    CHECK(reply_valid(&out), "a failure with an errno is accepted");
 
     CHECK(ac_vklayer_utf8_valid("ASCII") && ac_vklayer_utf8_valid("\xC3\xA9") &&
           ac_vklayer_utf8_valid("\xF0\x9F\x98\x80"), "valid UTF-8 accepted");
     CHECK(!ac_vklayer_utf8_valid("\xC3\x28") &&
           !ac_vklayer_utf8_valid("\xED\xA0\x80") &&
           !ac_vklayer_utf8_valid("\xF4\x90\x80\x80"), "invalid UTF-8 rejected");
-
-    /* Preserve output validation independently of worker construction. */
-    ac_vklayer_worker_handle(valid_json, sizeof(valid_json) - 1, 0, &out);
-    out.status = 1;
-    out.errno_ = 0;
-    out.truncated = 0;
-    out.reserved = 0;
-    CHECK(ac_vklayer_output_valid(&out, 0), "valid worker reply accepted");
-    out.errno_ = EPERM;
-    CHECK(!ac_vklayer_output_valid(&out, 0),
-          "match reply carrying an errno rejected");
-    out.errno_ = 0;
-    out.name_len = sizeof(out.name);   /* out-of-range length */
-    CHECK(!ac_vklayer_output_valid(&out, 0), "oversized worker length rejected");
-    out.name_len = (uint32_t)strlen(out.name);
-    out.reserved = AC_VKLAYER_FLAG_DISABLE_ENV_UNTRUSTED;
-    CHECK(ac_vklayer_output_valid(&out, 0),
-          "untrusted flag on a match with a key accepted");
-    out.reserved = AC_VKLAYER_FLAG_NAME_UNTRUSTED;
-    CHECK(ac_vklayer_output_valid(&out, 0),
-          "name-untrusted flag on a match with a name accepted");
-    out.reserved = 4;   /* any reserved bit beyond bits 0..1 */
-    CHECK(!ac_vklayer_output_valid(&out, 0), "malformed worker reply rejected");
-    /* Start from a genuinely valid no-match reply (zeroed fields with
-     * proper terminators, built by the worker itself) and set ONLY
-     * the flag: if the flag check regressed, this would pass. */
-    ac_vklayer_worker_handle("{\"name\":\"x\"}", 12, 0, &out);
-    CHECK(out.status == 0 && ac_vklayer_output_valid(&out, 0),
-          "valid no-match reply accepted before flag mutation");
-    out.reserved = AC_VKLAYER_FLAG_DISABLE_ENV_UNTRUSTED;
-    CHECK(!ac_vklayer_output_valid(&out, 0),
-          "untrusted flag on a no-match reply rejected");
-
-    memset(&out, 0, sizeof(out));
-    out.version = AC_VKLAYER_WORKER_VERSION;
-    out.kind = AC_VKLAYER_WORKER_KIND;
-    out.status = -1;
-    out.errno_ = EPERM;   /* C member name; serialized schema name is errno */
-    out.truncated = 0;
-    CHECK(ac_vklayer_output_valid(&out, 0), "explicit errno + status=-1 accepted");
-    out.errno_ = 0;
-    CHECK(!ac_vklayer_output_valid(&out, 0), "error reply requires errno");
 }
 
 /* ac_worker_move_fd_above_2(): on dup failure (tight RLIMIT_NOFILE)
@@ -1481,9 +1317,9 @@ static void test_periodic_name_list_bounds(void)
 static void test_vklayer_reap_slots(void)
 {
     static const char valid_json[] =
-        "{\"name\":\"VK_LAYER_mock\",\"library_path\":\"/tmp/fake.so\"}";
+        "{\"layer\":{\"name\":\"VK_LAYER_mock\",\"library_path\":\"/tmp/fake.so\"}}";
     pid_t stuck[AC_WORKER_MAX_STALE];
-    struct ac_implicit_layer layer;
+    struct ac_manifest_layers found;
     int i, all_forked = 1;
 
     for (i = 0; i < AC_WORKER_MAX_STALE; i++) {
@@ -1515,10 +1351,9 @@ static void test_vklayer_reap_slots(void)
     }
     CHECK(!ac_worker_stale_slot_free_for(AC_VKLAYER_WORKER_CMD),
           "sixteen stuck Vulkan workers fill the Vulkan reap quota");
-    memset(&layer, 0, sizeof(layer));
     errno = 0;
     CHECK(ac_vklayer_worker_scan(valid_json, sizeof(valid_json) - 1, 0,
-                                 &layer) < 0 && errno == EAGAIN,
+                                 &found) < 0 && errno == EAGAIN,
           "full reap table refuses to fork with EAGAIN (inconclusive)");
     for (i = 0; i < AC_WORKER_MAX_STALE; i++) {
         kill(stuck[i], SIGKILL);
@@ -1946,8 +1781,8 @@ static void test_privsep_policy(void)
                 FILE *fp = fopen(good, "w");
 
                 if (fp) {
-                    fputs("{\"name\":\"VK_LAYER_LINK\","
-                          "\"library_path\":\"/tmp/x.so\"}", fp);
+                    fputs("{\"layer\":{\"name\":\"VK_LAYER_LINK\","
+                          "\"library_path\":\"/tmp/x.so\"}}", fp);
                     fclose(fp);
                 }
             }
@@ -2937,10 +2772,10 @@ multi_fail_cleanup:
             FILE *fp;
             size_t left = AC_MANIFEST_MAX_BYTES + 16;
             static const char prefix[] =
-                "{\"name\":\"VK_LAYER_TEST_PARTIAL\","
+                "{\"layer\":{\"name\":\"VK_LAYER_TEST_PARTIAL\","
                 "\"library_path\":\"/tmp/x.so\",\"padding\":\"";
             static const char suffix[] =
-                "\",\"disable_environment\":{\"HIDE_PAST_CAP\":\"1\"}}";
+                "\",\"disable_environment\":{\"HIDE_PAST_CAP\":\"1\"}}}";
 
             snprintf(big, sizeof(big), "%s/big.json", small);
             fp = fopen(big, "w");
@@ -2992,10 +2827,10 @@ multi_fail_cleanup:
             int oldfd = -1, logfd = -1, captured = 0, rc = -1;
             ssize_t got = 0;
             static const char kprefix[] =
-                "{\"name\":\"VK_LAYER_MANGOHUD_one\","
+                "{\"layer\":{\"name\":\"VK_LAYER_MANGOHUD_one\","
                 "\"library_path\":\"/tmp/x.so\",\"padding\":\"";
             static const char ksuffix[] =
-                "\",\"disable_environment\":{\"HIDE_PAST_CAP\":\"1\"}}";
+                "\",\"disable_environment\":{\"HIDE_PAST_CAP\":\"1\"}}}";
 
             snprintf(kbig, sizeof(kbig), "%s/known_big.json", small);
             snprintf(logpath, sizeof(logpath), "%s/parse.log", small);
@@ -3163,8 +2998,8 @@ multi_fail_cleanup:
             snprintf(p, sizeof(p), "%s/d%03u.json", real, f);
             fp = fopen(p, "w");
             if (fp) {
-                fputs("{\"name\":\"VK_LAYER_DUP\","
-                      "\"library_path\":\"/tmp/x.so\"}", fp);
+                fputs("{\"layer\":{\"name\":\"VK_LAYER_DUP\","
+                      "\"library_path\":\"/tmp/x.so\"}}", fp);
                 fclose(fp);
             }
         }
@@ -3245,8 +3080,8 @@ multi_fail_cleanup:
             FILE *fp = fopen(p, "w");
 
             if (fp) {
-                fputs("{\"name\":\"VK_LAYER_HOME_DUP\","
-                      "\"library_path\":\"/tmp/x.so\"}", fp);
+                fputs("{\"layer\":{\"name\":\"VK_LAYER_HOME_DUP\","
+                      "\"library_path\":\"/tmp/x.so\"}}", fp);
                 fclose(fp);
             }
         }
@@ -3313,8 +3148,8 @@ multi_fail_cleanup:
             FILE *fp = fopen(sysfile, "w");
 
             if (fp) {
-                fputs("{\"name\":\"VK_LAYER_MAGIC\","
-                      "\"library_path\":\"/tmp/x.so\"}", fp);
+                fputs("{\"layer\":{\"name\":\"VK_LAYER_MAGIC\","
+                      "\"library_path\":\"/tmp/x.so\"}}", fp);
                 fclose(fp);
             }
         }
@@ -3375,8 +3210,8 @@ multi_fail_cleanup:
             FILE *fp = fopen(hfile, "w");
 
             if (fp) {
-                fputs("{\"name\":\"VK_LAYER_SELECTED\","
-                      "\"library_path\":\"/tmp/x.so\"}", fp);
+                fputs("{\"layer\":{\"name\":\"VK_LAYER_SELECTED\","
+                      "\"library_path\":\"/tmp/x.so\"}}", fp);
                 fclose(fp);
             }
         }
@@ -3396,8 +3231,8 @@ multi_fail_cleanup:
             unlink(sfile);
             fp = fopen(sfile, "w");
             if (fp) {
-                fputs("{\"name\":\"VK_LAYER_REPLACED\","
-                      "\"library_path\":\"/tmp/y.so\"}", fp);
+                fputs("{\"layer\":{\"name\":\"VK_LAYER_REPLACED\","
+                      "\"library_path\":\"/tmp/y.so\"}}", fp);
                 fclose(fp);
             }
             memset(&parsed, 0, sizeof(parsed));
@@ -3456,8 +3291,8 @@ multi_fail_cleanup:
             snprintf(pa, sizeof(pa), "%s/a%03u.json", da, f);
             fp = fopen(pa, "w");
             if (fp) {
-                fputs("{\"name\":\"VK_LAYER_CAP\","
-                      "\"library_path\":\"/tmp/x.so\"}", fp);
+                fputs("{\"layer\":{\"name\":\"VK_LAYER_CAP\","
+                      "\"library_path\":\"/tmp/x.so\"}}", fp);
                 fclose(fp);
             }
         }
@@ -3530,8 +3365,8 @@ multi_fail_cleanup:
             FILE *fp = fopen(p, "w");
 
             if (fp) {
-                fputs("{\"name\":\"VK_LAYER_OK\","
-                      "\"library_path\":\"/tmp/x.so\"}", fp);
+                fputs("{\"layer\":{\"name\":\"VK_LAYER_OK\","
+                      "\"library_path\":\"/tmp/x.so\"}}", fp);
                 fclose(fp);
             }
         }
@@ -3571,8 +3406,8 @@ multi_fail_cleanup:
             FILE *fp = fopen(p, "w");
 
             if (fp) {
-                fputs("{\"name\":\"VK_LAYER_OK\","
-                      "\"library_path\":\"/tmp/x.so\"}", fp);
+                fputs("{\"layer\":{\"name\":\"VK_LAYER_OK\","
+                      "\"library_path\":\"/tmp/x.so\"}}", fp);
                 fclose(fp);
             }
         }
@@ -3887,115 +3722,6 @@ multi_fail_cleanup:
             waitpid(child, NULL, 0);
         }
     }
-
-    {
-        static const char bad_name[] =
-            "{\"name\":\"VK_LAYER_MANGOHUD\xff\" ,\"library_path\":\"/tmp/x.so\"}";
-        static const char good_name[] =
-            "{\"layer\":{\"name\":\"VK_LAYER_MANGOHUD_overlay\",\"library_path\":\"/tmp/x.so\","
-            "\"disable_environment\":{\"DISABLE_OK\":\"1\"}}}";
-        static const char cut_name[] =
-            "{\"library_path\":\"/tmp/x.so\",\"name\":\"VK_LAYER_MANGOHUD_overlay";
-        static const char cut_after_name[] =
-            "{\"library_path\":\"/tmp/x.so\",\"name\":\"VK_LAYER_MANGOHUD_overlay\"";
-        struct ac_implicit_layer layer;
-        struct ac_vklayer_wire_out out;
-
-        memset(&layer, 0, sizeof(layer));
-        CHECK(ac_layer_from_manifest_monolithic(
-                  bad_name, sizeof(bad_name) - 1, &layer) == 1 &&
-              (layer.flags & AC_LAYER_NAME_UNTRUSTED) &&
-              !ac_layer_counts_known(&layer),
-              "monolithic invalid-byte name never counts as known");
-        memset(&layer, 0, sizeof(layer));
-        CHECK(ac_layer_from_manifest_monolithic(
-                  good_name, sizeof(good_name) - 1, &layer) == 1 &&
-              !(layer.flags & AC_LAYER_NAME_UNTRUSTED) &&
-              ac_layer_counts_known(&layer) &&
-              strcmp(layer.disable_env, "DISABLE_OK") == 0,
-              "monolithic ordinary name and key stay trusted");
-        memset(&layer, 0, sizeof(layer));
-        CHECK(ac_layer_from_manifest_monolithic(
-                  cut_name, sizeof(cut_name) - 1, &layer) == 1 &&
-              (layer.flags & AC_LAYER_NAME_UNTRUSTED) &&
-              !ac_layer_counts_known(&layer),
-              "monolithic unterminated name never counts as known");
-        memset(&layer, 0, sizeof(layer));
-        CHECK(ac_layer_from_manifest_monolithic(
-                  cut_after_name, sizeof(cut_after_name) - 1, &layer) == 1 &&
-              !(layer.flags & AC_LAYER_NAME_UNTRUSTED) &&
-              ac_layer_counts_known(&layer),
-              "monolithic complete name stays trusted when cut later");
-        memset(&out, 0, sizeof(out));
-        ac_vklayer_worker_handle(cut_name, sizeof(cut_name) - 1, 1, &out);
-        CHECK(out.status == 1 &&
-              (out.reserved & AC_VKLAYER_FLAG_NAME_UNTRUSTED) &&
-              ac_vklayer_output_valid(&out, 1),
-              "worker flags an unterminated name untrusted, reply valid");
-        memset(&out, 0, sizeof(out));
-        ac_vklayer_worker_handle(cut_after_name, sizeof(cut_after_name) - 1,
-                                 1, &out);
-        CHECK(out.status == 1 &&
-              !(out.reserved & AC_VKLAYER_FLAG_NAME_UNTRUSTED) &&
-              ac_vklayer_output_valid(&out, 1),
-              "worker keeps a complete name trusted when cut later");
-        /* Exact field fill vs overflow: a complete 255-byte known-prefix
-         * name with its closing quote stays trusted; one byte more
-         * (256 bytes, closing quote seen) discards a byte and must be
-         * flagged untrusted in both paths. */
-        {
-            static const char prefix[] = "VK_LAYER_MANGOHUD_";
-            char exact_name_json[600], over_name_json[600];
-            int n;
-
-            n = snprintf(exact_name_json, sizeof(exact_name_json),
-                         "{\"name\":\"");
-            memcpy(exact_name_json + n, prefix, sizeof(prefix) - 1);
-            n += (int)sizeof(prefix) - 1;
-            memset(exact_name_json + n, 'N',
-                   255 - ((int)sizeof(prefix) - 1));
-            n += 255 - ((int)sizeof(prefix) - 1);
-            n += snprintf(exact_name_json + n,
-                          sizeof(exact_name_json) - (size_t)n,
-                          "\",\"library_path\":\"/tmp/x.so\"}");
-            memset(&layer, 0, sizeof(layer));
-            CHECK(ac_layer_from_manifest_monolithic(
-                      exact_name_json, (size_t)n, &layer) == 1 &&
-                  strlen(layer.name) == 255 &&
-                  !(layer.flags & AC_LAYER_NAME_UNTRUSTED) &&
-                  ac_layer_counts_known(&layer),
-                  "monolithic exactly 255-byte complete name stays trusted");
-            memset(&out, 0, sizeof(out));
-            ac_vklayer_worker_handle(exact_name_json, (size_t)n, 0, &out);
-            CHECK(out.status == 1 && out.name_len == 255 &&
-                  !(out.reserved & AC_VKLAYER_FLAG_NAME_UNTRUSTED) &&
-                  ac_vklayer_output_valid(&out, 0),
-                  "worker exactly 255-byte complete name stays trusted");
-
-            n = snprintf(over_name_json, sizeof(over_name_json),
-                         "{\"name\":\"");
-            memcpy(over_name_json + n, prefix, sizeof(prefix) - 1);
-            n += (int)sizeof(prefix) - 1;
-            memset(over_name_json + n, 'N',
-                   256 - ((int)sizeof(prefix) - 1));
-            n += 256 - ((int)sizeof(prefix) - 1);
-            n += snprintf(over_name_json + n,
-                          sizeof(over_name_json) - (size_t)n,
-                          "\",\"library_path\":\"/tmp/x.so\"}");
-            memset(&layer, 0, sizeof(layer));
-            CHECK(ac_layer_from_manifest_monolithic(
-                      over_name_json, (size_t)n, &layer) == 1 &&
-                  (layer.flags & AC_LAYER_NAME_UNTRUSTED) &&
-                  !ac_layer_counts_known(&layer),
-                  "monolithic 256-byte overflowing name counts as unknown");
-            memset(&out, 0, sizeof(out));
-            ac_vklayer_worker_handle(over_name_json, (size_t)n, 0, &out);
-            CHECK(out.status == 1 && out.name_len == 255 &&
-                  (out.reserved & AC_VKLAYER_FLAG_NAME_UNTRUSTED) &&
-                  ac_vklayer_output_valid(&out, 0),
-                  "worker 256-byte overflowing name flagged untrusted");
-        }
-    }
 }
 
 /* A manifest cut at the 64 KiB byte cap but complete enough to yield a
@@ -4007,13 +3733,13 @@ static void test_oneshot_truncated_scan(void)
     char tdir[] = "/tmp/ac_oneshot_cap_XXXXXX";
     char path[320];
     static const char head[] =
-        "{\"name\":\"VK_LAYER_CAP_ONE\",\"library_path\":\"/tmp/x.so\","
+        "{\"layer\":{\"name\":\"VK_LAYER_CAP_ONE\",\"library_path\":\"/tmp/x.so\","
         "\"padding\":\"";
     static const char tail[] =
-        "\",\"disable_environment\":{\"HIDE_PAST_CAP\":\"1\"}}";
+        "\",\"disable_environment\":{\"HIDE_PAST_CAP\":\"1\"}}}";
     static char pad[4096];
     struct ac_implicit_layer layers[AC_MAX_IMPLICIT_LAYERS];
-    unsigned int count = 0;
+    unsigned int count = 0, base = g_implicit_scan_unread;
     size_t left = AC_MANIFEST_MAX_BYTES + 16;
     FILE *fp = NULL;
     int made = mkdtemp(tdir) != NULL;
@@ -4044,12 +3770,118 @@ static void test_oneshot_truncated_scan(void)
             rc = ac_scan_implicit_layer_dir(tdir, layers, &count, 0);
             CHECK(rc == 0 && count == 1 &&
                   strcmp(layers[0].name, "VK_LAYER_CAP_ONE") == 0 &&
-                  (layers[0].flags & AC_LAYER_OBSERVATION_PARTIAL),
-                  "one-shot byte-capped layer is kept partial");
+                  (layers[0].flags & AC_LAYER_OBSERVATION_PARTIAL) &&
+                  g_implicit_scan_unread == base + 1,
+                  "one-shot byte-capped layer is kept partial, and its "
+                  "manifest is unread");
             unlink(path);
         }
         rmdir(tdir);
     }
+}
+
+static int write_text(const char *path, const char *text)
+{
+    FILE *f = fopen(path, "w");
+    int ok;
+
+    if (!f)
+        return 0;
+    ok = fputs(text, f) >= 0;
+    return (fclose(f) == 0) & ok;
+}
+
+/* Both kinds of scan report every layer of a manifest, and say so when they
+ * can't. */
+static void test_scan_every_layer(void)
+{
+    static const char two[] = "{\"layers\":[" T_L("A") "," T_L("B") "]}";
+    static const char nine[] = "{\"layers\":[" T_L8 "," T_L("9") "]}";
+    static struct ac_implicit_layer layers[AC_MAX_IMPLICIT_LAYERS];
+    char dir[] = "/tmp/ac_every_layer_XXXXXX", path[64];
+    struct ac_periodic_manifest pm;
+    struct ac_periodic_parsed parsed;
+    unsigned int count, base;
+    int i;
+
+    if (!mkdtemp(dir)) {
+        CHECK(0, "several-layer fixture dir");
+        return;
+    }
+    snprintf(path, sizeof(path), "%s/a.json", dir);
+    for (i = 0; i < 2; i++) {
+        unsigned int want = i ? AC_MANIFEST_MAX_LAYERS : 2;
+
+        CHECK(write_text(path, i ? nine : two), "several-layer fixture");
+        base = g_implicit_scan_unread;
+        count = 0;
+        CHECK(ac_scan_implicit_layer_dir(dir, layers, &count, 0) == 0 &&
+              count == want && strcmp(layers[1].name, i ? "2" : "B") == 0 &&
+              g_implicit_scan_unread == base + (unsigned int)i,
+              i ? "one-shot scan: a manifest with too many layers is unread"
+                : "one-shot scan: every layer of a manifest is found");
+
+        memset(&pm, 0, sizeof(pm));
+        memset(&parsed, 0, sizeof(parsed));
+        pm.path = path;
+        pm.owner_home = -1;
+        CHECK(ac_periodic_parse_manifests(&pm, 1, 0, &parsed, NULL) == 0 &&
+              parsed.count == want &&
+              strcmp(parsed.layers[1].name, i ? "2" : "B") == 0 &&
+              !pm.io_failed == !i,
+              i ? "periodic check: a manifest with too many layers leaves its "
+                  "directory incomplete"
+                : "periodic check: every layer of a manifest is found");
+        ac_periodic_parsed_free(&parsed);
+    }
+
+    CHECK(write_text(path, two), "several-layer fixture");
+    base = g_implicit_scan_unread;
+    count = AC_MAX_IMPLICIT_LAYERS - 1;
+    CHECK(ac_scan_implicit_layer_dir(dir, layers, &count, 0) == 0 &&
+          count == AC_MAX_IMPLICIT_LAYERS &&
+          strcmp(layers[count - 1].name, "A") == 0 &&
+          g_implicit_scan_unread == base + 1,
+          "one-shot scan: a layer that the table can't hold is unread");
+    CHECK(ac_scan_implicit_layer_dir(dir, layers, &count, 0) == 0 &&
+          count == AC_MAX_IMPLICIT_LAYERS &&
+          g_implicit_scan_unread == base + 2,
+          "one-shot scan: a manifest past a full table is unread");
+    unlink(path);
+    rmdir(dir);
+}
+
+/* More disable variables than one environment request holds. */
+static void test_many_disable_variables(void)
+{
+    enum { N = AC_ENV_MAX_PRESENCE + 2 };
+    struct ac_implicit_layer *found = calloc(N, sizeof(*found));
+    struct ac_implicit_layer *out = calloc(N, sizeof(*out));
+    unsigned int i, total = 0, unknown = 0, confirmed = 0;
+    int n, unproven = 0;
+
+    if (!found || !out) {
+        CHECK(0, "allocate layers");
+        free(found);
+        free(out);
+        return;
+    }
+    for (i = 0; i < N; i++) {
+        snprintf(found[i].name, sizeof(found[i].name), "L%u", i);
+        /* The last one shares the first one's variable. */
+        snprintf(found[i].disable_env, sizeof(found[i].disable_env),
+                 "AC_TEST_UNSET_%u", i % (N - 1));
+    }
+    n = ac_filter_active_layers_counted(getpid(), found, N, out, N, &total,
+                                        &unknown, &confirmed, &unproven);
+    CHECK(n == N && total == N && unproven && confirmed == N - 1 &&
+          !(out[N - 3].flags & AC_LAYER_OBSERVATION_UNCERTAIN) &&
+          (out[N - 2].flags & AC_LAYER_OBSERVATION_UNCERTAIN) &&
+          !(out[N - 1].flags & AC_LAYER_OBSERVATION_UNCERTAIN),
+          "a layer whose disable variable can't be looked up is listed, as "
+          "unproven");
+    free(found);
+    free(out);
 }
 
 /* Runs the #29 robustness checks against the daemon's own helpers (the .c
@@ -5842,9 +5674,13 @@ int main(int argc, char **argv)
     test_one_shot_unread_manifest();
     test_vklayer_worker();
     test_disable_variable();
+    test_manifest_layers();
+    test_manifest_values();
+    test_many_disable_variables();
     test_oneshot_truncated_scan();
     test_move_fd_above_2();
     test_close_range_enosys_fallback();
+    test_scan_every_layer();
     test_privsep_state_publish_xfsz();
     test_vklayer_seccomp();
     test_privsep_mode();

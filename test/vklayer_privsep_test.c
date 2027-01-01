@@ -408,8 +408,9 @@ static void test_blocked_worker_status(void)
     memset(&out, 0, sizeof(out));
     nread = recv(sock, &out, sizeof(out), MSG_TRUNC);
     CHECK(nread == (ssize_t)sizeof(out) &&
-          ac_vklayer_output_valid(&out, 0) && out.status == 1 &&
-          strcmp(out.name, "VK_LAYER_mock") == 0,
+          ac_vklayer_output_valid(&out, AC_VKLAYER_WORKER_VERSION,
+                                  AC_VKLAYER_WORKER_KIND, 0, 0) && out.status == 1 &&
+          strcmp(out.found.layer[0].name, "VK_LAYER_mock") == 0,
           "blocked worker completes a valid round trip");
     close(sock);
     CHECK(reap_bounded(pid, 3000, &wstatus, NULL) == 0 &&
@@ -883,7 +884,7 @@ static void test_forbidden_exec(long syscall_nr, const char *what)
 static void test_worker_entry_refusal(void)
 {
     static const char valid_json[] =
-        "{\"name\":\"VK_LAYER_mock\",\"library_path\":\"/tmp/fake.so\"}";
+        "{\"layer\":{\"name\":\"VK_LAYER_mock\",\"library_path\":\"/tmp/fake.so\"}}";
     char *const argv_copy[] = {
         (char *)"vklayer_privsep_test", (char *)AC_VKLAYER_WORKER_CMD,
         (char *)"3", NULL
@@ -988,7 +989,8 @@ static void test_worker_entry_refusal(void)
         }
         nread = (ssize_t)sizeof(out);
         CHECK(nread == (ssize_t)sizeof(out) &&
-              ac_vklayer_output_valid(&out, 0) && out.status == 1,
+              ac_vklayer_output_valid(&out, AC_VKLAYER_WORKER_VERSION,
+                                  AC_VKLAYER_WORKER_KIND, 0, 0) && out.status == 1,
               "control worker (only fd 3) completes a valid round trip");
         close(sv[0]);
         CHECK(reap_bounded(pid, 3000, &wstatus, NULL) == 0 &&
@@ -1049,59 +1051,78 @@ static void test_stopped_worker(void)
     }
 }
 
-/* Monolithic result for one manifest, through the same helper the
- * legacy in-process branch uses. */
-static int monolithic_layer(const char *json, size_t len,
-                            struct ac_implicit_layer *layer)
+/* One manifest through the real worker, for its first layer. */
+static int scan_first(const char *json, size_t len, int truncated,
+                      struct ac_implicit_layer *layer)
 {
-    return ac_layer_from_manifest_monolithic(json, len, layer);
+    struct ac_manifest_layers found;
+    int rc = ac_vklayer_worker_scan(json, len, truncated, &found);
+
+    if (rc >= 0)
+        *layer = found.layer[0];
+    return rc;
 }
 
-static void check_round_trip(const char *json, size_t len, int truncated,
-                             const char *what)
+/* The same in-process. */
+static int parse_first(const char *json, size_t len,
+                       struct ac_implicit_layer *layer)
 {
-    struct ac_implicit_layer worker_layer, mono_layer;
-    int worker_rc, mono_rc;
-    char msg[256];
+    struct ac_manifest_layers found;
 
-    memset(&worker_layer, 0, sizeof(worker_layer));
-    worker_rc = ac_vklayer_worker_scan(json, len, truncated, &worker_layer);
-    mono_rc = monolithic_layer(json, len, &mono_layer);
-    fprintf(stderr, "round trip (%s): worker_rc=%d mono_rc=%d\n",
-            what, worker_rc, mono_rc);
-    snprintf(msg, sizeof(msg), "%s: worker rc equals monolithic rc", what);
-    CHECK(worker_rc == mono_rc, msg);
-    if (worker_rc == 1 && mono_rc == 1) {
-        snprintf(msg, sizeof(msg), "%s: name/library_path/disable_env equal",
-                 what);
-        CHECK(strcmp(worker_layer.name, mono_layer.name) == 0 &&
-              strcmp(worker_layer.library_path,
-                     mono_layer.library_path) == 0 &&
-              strcmp(worker_layer.disable_env, mono_layer.disable_env) == 0,
-              msg);
-    }
+    ac_parse_layer_manifest(json, len, &found);
+    *layer = found.layer[0];
+    return found.count > 0;
+}
+
+/* `count` is how many layers it must have. */
+static void check_round_trip(const char *json, size_t len, int truncated,
+                             uint32_t count, const char *what)
+{
+    struct ac_manifest_layers there, here;
+    char msg[256];
+    int rc;
+
+    memset(&there, 0xff, sizeof(there));
+    rc = ac_vklayer_worker_scan(json, len, truncated, &there);
+    ac_parse_layer_manifest(json, len, &here);
+    snprintf(msg, sizeof(msg), "%s: the worker finds the same %u layer(s) as "
+             "in-process parsing", what, count);
+    CHECK(rc == (count ? 1 : 0) && here.count == count &&
+          memcmp(&there, &here, sizeof(here)) == 0, msg);
 }
 
 /* Real round trips must equal monolithic parsing: normal, malformed,
  * and an exactly-AC_MANIFEST_MAX_BYTES manifest. */
+#define L(n) "{\"name\":\"" n "\",\"library_path\":\"/" n ".so\"}"
+
 static void test_round_trips(void)
 {
     static const char normal[] =
         "{\"layer\":{\"name\":\"VK_LAYER_normal\",\"library_path\":\"/tmp/normal.so\","
         "\"disable_environment\":{\"DISABLE_NORMAL\":\"1\"}}}";
-    static const char incomplete[] = "{\"name\":\"VK_LAYER_x\"}";
+    static const char incomplete[] = "{\"layer\":{\"name\":\"VK_LAYER_x\"}}";
+    static const char several[] =
+        "{\"layers\":[" L("A") "," L("B") ",{\"name\":\"C\","
+        "\"library_path\":\"/c.so\",\"disable_environment\":{\"NO_C\":\"1\"}}]}";
+    static const char nine[] =
+        "{\"layers\":[" L("1") "," L("2") "," L("3") "," L("4") "," L("5") ","
+        L("6") "," L("7") "," L("8") "," L("9") "]}";
     static const char garbage[] = "not json at all {{{";
     static const char quoted[] =
-        "{\"name\":\"VK_LAYER_\\\"quoted\\\"\",\"library_path\":\"/tmp/q.so\"}";
+        "{\"layer\":{\"name\":\"VK_LAYER_\\\"quoted\\\"\",\"library_path\":\"/tmp/q.so\"}}";
     char *big;
     size_t big_len = AC_MANIFEST_MAX_BYTES;
     struct ac_implicit_layer layer;
 
-    check_round_trip(normal, sizeof(normal) - 1, 0, "normal manifest");
-    check_round_trip(incomplete, sizeof(incomplete) - 1, 0,
+    check_round_trip(normal, sizeof(normal) - 1, 0, 1, "normal manifest");
+    check_round_trip(several, sizeof(several) - 1, 0, 3,
+                     "manifest with several layers");
+    check_round_trip(nine, sizeof(nine) - 1, 0, AC_MANIFEST_MAX_LAYERS,
+                     "manifest with too many layers");
+    check_round_trip(incomplete, sizeof(incomplete) - 1, 0, 0,
                      "malformed (incomplete) manifest");
-    check_round_trip(garbage, sizeof(garbage) - 1, 0, "malformed (garbage)");
-    check_round_trip(quoted, sizeof(quoted) - 1, 0,
+    check_round_trip(garbage, sizeof(garbage) - 1, 0, 0, "malformed (garbage)");
+    check_round_trip(quoted, sizeof(quoted) - 1, 0, 1,
                      "manifest with escaped quotes");
 
     /* Content evasion cases: each must be LISTED (rc 1), never
@@ -1109,36 +1130,37 @@ static void test_round_trips(void)
      * monolithic raw bytes. */
     {
         static const char invalid_name[] =
-            "{\"name\":\"VK\xffLAYER\",\"library_path\":\"/tmp/x.so\"}";
+            "{\"layer\":{\"name\":\"VK\xffLAYER\",\"library_path\":\"/tmp/x.so\"}}";
         static const char empty_name[] =
-            "{\"name\":\"\",\"library_path\":\"/x.so\"}";
+            "{\"layer\":{\"name\":\"\",\"library_path\":\"/x.so\"}}";
         char boundary[600];
         int boundary_len, rc;
 
         memset(&layer, 0, sizeof(layer));
-        rc = ac_vklayer_worker_scan(invalid_name, sizeof(invalid_name) - 1,
+        rc = scan_first(invalid_name, sizeof(invalid_name) - 1,
                                     0, &layer);
         CHECK(rc == 1 && strcmp(layer.name, "VK?LAYER") == 0,
               "invalid-byte name listed, sanitized to '?' (not inconclusive)");
 
         memset(&layer, 0, sizeof(layer));
-        rc = ac_vklayer_worker_scan(empty_name, sizeof(empty_name) - 1,
+        rc = scan_first(empty_name, sizeof(empty_name) - 1,
                                     0, &layer);
         CHECK(rc == 1 && layer.name[0] == '\0' &&
               strcmp(layer.library_path, "/x.so") == 0,
               "empty name listed as a match (not inconclusive)");
 
         boundary_len = snprintf(boundary, sizeof(boundary),
-                                "{\"name\":\"n\",\"library_path\":\"");
+                                "{\"layer\":{\"name\":\"n\",\"library_path\":\"");
         memset(boundary + boundary_len, 'a', 254);
         boundary_len += 254;
         boundary[boundary_len++] = (char)0xC3;  /* first byte of é */
         boundary[boundary_len++] = (char)0xA9;  /* second byte */
         boundary[boundary_len++] = '"';
         boundary[boundary_len++] = '}';
+        boundary[boundary_len++] = '}';
         boundary[boundary_len] = '\0';
         memset(&layer, 0, sizeof(layer));
-        rc = ac_vklayer_worker_scan(boundary, (size_t)boundary_len, 0,
+        rc = scan_first(boundary, (size_t)boundary_len, 0,
                                     &layer);
         CHECK(rc == 1 && strlen(layer.library_path) == 255 &&
               layer.library_path[254] == '?',
@@ -1159,7 +1181,7 @@ static void test_round_trips(void)
             int long_len;
 
             memset(&layer, 0, sizeof(layer));
-            rc = ac_vklayer_worker_scan(invalid_disable,
+            rc = scan_first(invalid_disable,
                                         sizeof(invalid_disable) - 1, 0,
                                         &layer);
             CHECK(rc == 1 && layer.disable_env[0] == '\0' &&
@@ -1176,7 +1198,7 @@ static void test_round_trips(void)
                                  sizeof(long_disable) - (size_t)long_len,
                                  "\":\"1\"}}}");
             memset(&layer, 0, sizeof(layer));
-            rc = ac_vklayer_worker_scan(long_disable, (size_t)long_len, 0,
+            rc = scan_first(long_disable, (size_t)long_len, 0,
                                         &layer);
             CHECK(rc == 1 && layer.disable_env[0] == '\0' &&
                   strcmp(layer.name, "VK_LAYER_longd") == 0,
@@ -1188,17 +1210,18 @@ static void test_round_trips(void)
     CHECK(big != NULL, "allocate exactly-64 KiB manifest");
     if (big) {
         static const char prefix[] =
-            "{\"name\":\"VK_LAYER_big\",\"library_path\":\"/tmp/big.so\"}";
+            "{\"layer\":{\"name\":\"VK_LAYER_big\",\"library_path\":\"/tmp/big.so\"}}";
 
         memset(big, ' ', big_len);
         memcpy(big, prefix, sizeof(prefix) - 1);
-        check_round_trip(big, big_len, 0, "exactly-64 KiB manifest");
+        check_round_trip(big, big_len, 0, 1, "exactly-64 KiB manifest");
         memset(&layer, 0, sizeof(layer));
-        CHECK(ac_vklayer_worker_scan(big, big_len + 1, 0, &layer) == -1,
+        CHECK(scan_first(big, big_len + 1, 0, &layer) == -1,
               "over-limit manifest rejected by the worker guard");
         free(big);
     }
 }
+#undef L
 
 /* One-shot directory scan through the real worker: a manifest cut at the
  * byte cap must propagate AC_LAYER_OBSERVATION_PARTIAL into the retained
@@ -1208,10 +1231,10 @@ static void test_oneshot_truncated_dir(void)
     char tdir[] = "/tmp/ac_oneshot_worker_cap_XXXXXX";
     char path[400];
     static const char head[] =
-        "{\"name\":\"VK_LAYER_WORKER_CAP\",\"library_path\":\"/tmp/x.so\","
+        "{\"layer\":{\"name\":\"VK_LAYER_WORKER_CAP\",\"library_path\":\"/tmp/x.so\","
         "\"padding\":\"";
     static const char tail[] =
-        "\",\"disable_environment\":{\"HIDE_PAST_CAP\":\"1\"}}";
+        "\",\"disable_environment\":{\"HIDE_PAST_CAP\":\"1\"}}}";
     static char pad[4096];
     struct ac_implicit_layer layers[AC_MAX_IMPLICIT_LAYERS];
     unsigned int count = 0;
@@ -1372,7 +1395,7 @@ static void test_disable_env_lookup(void)
 
     /* Worker-produced found[] entries (real sandboxed exchange). */
     memset(&layer, 0, sizeof(layer));
-    CHECK(ac_vklayer_worker_scan(invalid_manifest,
+    CHECK(scan_first(invalid_manifest,
                                  sizeof(invalid_manifest) - 1, 0,
                                  &layer) == 1,
           "worker scan invalid-byte disable manifest for lookup case");
@@ -1400,7 +1423,7 @@ static void test_disable_env_lookup(void)
         memcpy(long_env, long_needle, 255);
         memcpy(long_env + 255, "=1", 3);
         memset(&layer, 0, sizeof(layer));
-        CHECK(ac_vklayer_worker_scan(long_manifest, (size_t)long_len, 0,
+        CHECK(scan_first(long_manifest, (size_t)long_len, 0,
                                      &layer) == 1,
               "worker scan 300-byte disable manifest for lookup case");
         disable_lookup_case(&layer, env_long, long_needle, 255,
@@ -1421,7 +1444,7 @@ static void test_disable_env_lookup(void)
     cut_manifest[AC_MANIFEST_MAX_BYTES] = '\0';
 
     memset(&layer, 0, sizeof(layer));
-    CHECK(ac_vklayer_worker_scan(cut_manifest, AC_MANIFEST_MAX_BYTES, 1,
+    CHECK(scan_first(cut_manifest, AC_MANIFEST_MAX_BYTES, 1,
                                  &layer) == 1 &&
           layer.disable_env[0] == '\0',
           "worker scan cut-mid-key manifest discards the prefix");
@@ -1430,7 +1453,7 @@ static void test_disable_env_lookup(void)
                         "VK_LAYER_ACPRIVSEP_CUT", 1,
                         "worker cut key, prefix var in environ");
 
-    CHECK(ac_layer_from_manifest_monolithic(cut_manifest,
+    CHECK(parse_first(cut_manifest,
                                             AC_MANIFEST_MAX_BYTES,
                                             &layer) == 1 &&
           layer.disable_env[0] == '\0',
@@ -1442,7 +1465,7 @@ static void test_disable_env_lookup(void)
 
     /* Ordinary complete ASCII key still suppresses, on both paths. */
     memset(&layer, 0, sizeof(layer));
-    CHECK(ac_vklayer_worker_scan(ascii_manifest,
+    CHECK(scan_first(ascii_manifest,
                                  sizeof(ascii_manifest) - 1, 0,
                                  &layer) == 1 &&
           strcmp(layer.disable_env, "DISABLE_PROBE_ASCII") == 0,
@@ -1452,7 +1475,7 @@ static void test_disable_env_lookup(void)
                         "VK_LAYER_ACPRIVSEP_ASCII", 0,
                         "worker ordinary ASCII key in environ");
 
-    CHECK(ac_layer_from_manifest_monolithic(ascii_manifest,
+    CHECK(parse_first(ascii_manifest,
                                             sizeof(ascii_manifest) - 1,
                                             &layer) == 1 &&
           strcmp(layer.disable_env, "DISABLE_PROBE_ASCII") == 0,
@@ -1470,7 +1493,7 @@ static void test_disable_env_lookup(void)
 static void test_leaked_fd_round_trip(void)
 {
     static const char valid_json[] =
-        "{\"name\":\"VK_LAYER_mock\",\"library_path\":\"/tmp/fake.so\"}";
+        "{\"layer\":{\"name\":\"VK_LAYER_mock\",\"library_path\":\"/tmp/fake.so\"}}";
     struct ac_implicit_layer layer;
     int tmp, leaked;
 
@@ -1482,7 +1505,7 @@ static void test_leaked_fd_round_trip(void)
     if (leaked < 0)
         return;
     memset(&layer, 0, sizeof(layer));
-    CHECK(ac_vklayer_worker_scan(valid_json, sizeof(valid_json) - 1, 0,
+    CHECK(scan_first(valid_json, sizeof(valid_json) - 1, 0,
                                  &layer) == 1 &&
           strcmp(layer.name, "VK_LAYER_mock") == 0,
           "round trip completes despite the leaked fd above the exe fd");
@@ -1495,7 +1518,7 @@ static void test_leaked_fd_round_trip(void)
 static void test_closed_stdio_round_trip(void)
 {
     static const char valid_json[] =
-        "{\"name\":\"VK_LAYER_mock\",\"library_path\":\"/tmp/fake.so\"}";
+        "{\"layer\":{\"name\":\"VK_LAYER_mock\",\"library_path\":\"/tmp/fake.so\"}}";
     pid_t pid = fork();
     int wstatus = 0;
 
@@ -1507,7 +1530,7 @@ static void test_closed_stdio_round_trip(void)
         close(1);
         close(2);
         memset(&layer, 0, sizeof(layer));
-        rc = ac_vklayer_worker_scan(valid_json, sizeof(valid_json) - 1, 0,
+        rc = scan_first(valid_json, sizeof(valid_json) - 1, 0,
                                     &layer);
         _exit(rc == 1 ? 0 : 1);
     }
@@ -1529,7 +1552,7 @@ static void test_closed_stdio_round_trip(void)
 static void test_timing(void)
 {
     static const char normal[] =
-        "{\"name\":\"VK_LAYER_normal\",\"library_path\":\"/tmp/normal.so\"}";
+        "{\"layer\":{\"name\":\"VK_LAYER_normal\",\"library_path\":\"/tmp/normal.so\"}}";
     enum { ROUNDS = 20 };
     struct timespec t0, t1;
     struct ac_implicit_layer layer;
@@ -1538,7 +1561,7 @@ static void test_timing(void)
     clock_gettime(CLOCK_MONOTONIC, &t0);
     for (i = 0; i < ROUNDS; i++) {
         memset(&layer, 0, sizeof(layer));
-        if (ac_vklayer_worker_scan(normal, sizeof(normal) - 1, 0,
+        if (scan_first(normal, sizeof(normal) - 1, 0,
                                    &layer) == 1)
             ok++;
     }
@@ -1577,7 +1600,7 @@ static pid_t spawn_fake_batch_peer(enum fake_batch_mode mode, int *sock_out)
     if (pid == 0) {
         struct ac_vklayer_batch_hdr hdr;
         struct ac_vklayer_batch_in item;
-        struct ac_vklayer_batch_out out;
+        struct ac_vklayer_wire_out out;
         uint32_t i;
         ssize_t n;
 
@@ -1628,10 +1651,9 @@ static pid_t spawn_fake_batch_peer(enum fake_batch_mode mode, int *sock_out)
                 out.status = 1;
                 out.errno_ = 0;
                 out.truncated = item.truncated;
-                out.name_len = (uint32_t)(sizeof(name) - 1);
-                out.library_path_len = (uint32_t)(sizeof(lib) - 1);
-                memcpy(out.name, name, sizeof(name));
-                memcpy(out.library_path, lib, sizeof(lib));
+                out.found.count = 1;
+                memcpy(out.found.layer[0].name, name, sizeof(name));
+                memcpy(out.found.layer[0].library_path, lib, sizeof(lib));
             }
             if (write(sv[1], &out, sizeof(out)) != (ssize_t)sizeof(out))
                 _exit(2);
@@ -1660,14 +1682,16 @@ static void reap_fake_peer(pid_t pid)
 static void test_batch_periodic(void)
 {
     static const char normal[] =
-        "{\"layer\":{\"name\":\"VK_LAYER_batch\",\"library_path\":\"/tmp/batch.so\","
-        "\"disable_environment\":{\"DISABLE_BATCH\":\"1\"}}}";
-    static const char incomplete[] = "{\"name\":\"VK_LAYER_x\"}";
+        "{\"layers\":[{\"name\":\"VK_LAYER_batch\",\"library_path\":\"/tmp/batch.so\","
+        "\"disable_environment\":{\"DISABLE_BATCH\":\"1\"}},"
+        "{\"name\":\"VK_LAYER_second\",\"library_path\":\"/tmp/2.so\"}]}";
+    static const char incomplete[] = "{\"layer\":{\"name\":\"VK_LAYER_x\"}}";
     static const char bad_known_name[] =
-        "{\"name\":\"VK_LAYER_MANGOHUD\xff\",\"library_path\":\"/tmp/x.so\"}";
+        "{\"layer\":{\"name\":\"VK_LAYER_MANGOHUD\xff\",\"library_path\":\"/tmp/x.so\"}}";
     struct ac_vklayer_batch_item items[4];
     struct ac_vklayer_batch_result results[4];
-    struct ac_implicit_layer mono;
+    struct ac_manifest_layers here;
+    int i, same = 1;
     int rc;
     pid_t pid;
     int sock;
@@ -1688,22 +1712,20 @@ static void test_batch_periodic(void)
     CHECK(results[0].status == 1 && results[1].status == 0 &&
           results[2].status == 0 && results[3].status == 1,
           "batch per-item statuses: match, no-match, garbage, match");
-    memset(&mono, 0, sizeof(mono));
-    CHECK(ac_layer_from_manifest_monolithic(normal, sizeof(normal) - 1,
-                                            &mono) == 1 &&
-          strcmp(results[0].layer.name, mono.name) == 0 &&
-          strcmp(results[0].layer.library_path,
-                 mono.library_path) == 0 &&
-          strcmp(results[0].layer.disable_env, mono.disable_env) == 0,
-          "batch match equals monolithic parse");
-    CHECK((results[3].layer.flags & AC_LAYER_NAME_UNTRUSTED) &&
-          !ac_layer_counts_known(&results[3].layer),
+    for (i = 0; i < 4; i++) {
+        ac_parse_layer_manifest(items[i].json, items[i].len, &here);
+        same &= memcmp(&results[i].found, &here, sizeof(here)) == 0;
+    }
+    CHECK(same && results[0].found.count == 2,
+          "batch results equal in-process parsing");
+    CHECK((results[3].found.layer[0].flags & AC_LAYER_NAME_UNTRUSTED) &&
+          !ac_layer_counts_known(&results[3].found.layer[0]),
           "batch sanitized known-prefix name never counts as known");
 
     {
         char *const env_batch[] = { (char *)"DISABLE_BATCH=1", NULL };
 
-        disable_lookup_case(&results[0].layer, env_batch, "DISABLE_BATCH",
+        disable_lookup_case(&results[0].found.layer[0], env_batch, "DISABLE_BATCH",
                             strlen("DISABLE_BATCH"), "VK_LAYER_batch", 0,
                             "batch genuine key suppresses in real child environ");
     }
@@ -1765,7 +1787,7 @@ static void test_batch_periodic(void)
             errno = 0;
             rc = ac_vklayer_batch_exchange(sock, items, 2, fres, 2000);
             CHECK(rc == 0 && fres[0].status == -1 && fres[1].status == 1 &&
-                  strcmp(fres[1].layer.name, "VK_LAYER_FAKE_BATCH_OK") == 0,
+                  strcmp(fres[1].found.layer[0].name, "VK_LAYER_FAKE_BATCH_OK") == 0,
                   "batch aligned error reply stays per-item");
             close(sock);
             reap_fake_peer(pid);
@@ -1800,7 +1822,7 @@ static void test_batch_periodic(void)
             CHECK(f != NULL, "flood fixture file");
             if (!f)
                 break;
-            fputs("{\"name\":\"VK_LAYER_junk\",\"library_path\":\"/tmp/j.so\"}",
+            fputs("{\"layer\":{\"name\":\"VK_LAYER_junk\",\"library_path\":\"/tmp/j.so\"}}",
                   f);
             fclose(f);
         }
@@ -1812,7 +1834,7 @@ static void test_batch_periodic(void)
             f = fopen(path, "w");
             CHECK(f != NULL, "flood other-dir fixture file");
             if (f) {
-                fputs("{\"name\":\"VK_LAYER_other\",\"library_path\":\"/tmp/o.so\"}",
+                fputs("{\"layer\":{\"name\":\"VK_LAYER_other\",\"library_path\":\"/tmp/o.so\"}}",
                       f);
                 fclose(f);
             }

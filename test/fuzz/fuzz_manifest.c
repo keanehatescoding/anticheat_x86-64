@@ -2,35 +2,36 @@
  * SPDX-License-Identifier: MIT OR GPL-2.0-only
  *
  * fuzz_manifest.c -- libFuzzer harness for the Vulkan implicit-layer
- * manifest JSON extractors in anticheat_daemon.c (#34 follow-up).
+ * manifest parser in anticheat_daemon.c (#34 follow-up).
  *
- * These parsers run on attacker-influenced file content: an implicit
+ * The parser runs on attacker-influenced file content: an implicit
  * layer manifest in a per-user search directory needs no privilege to
  * drop, and the periodic daemon check parses such manifests inside the
  * privileged core. The first #34 slice isolates the one-shot
  * --check-implicit-layers scan in a worker; this harness exists to
- * find memory bugs in the extractors themselves (ASan + UBSan), so a
+ * find memory bugs in the parser itself (ASan + UBSan), so a
  * parser crash is caught here rather than in production -- and so the
  * crash rate can inform which parser gets a worker next.
  *
- * Covers both extraction paths production uses, on identical bytes:
- *   - ac_layer_from_manifest_monolithic() (core / fallback path), and
- *   - ac_vklayer_worker_handle() (the sandboxed worker's handler,
- *     including UTF-8 sanitization and the untrusted-disable-key flag).
+ * Covers both paths production uses, on identical bytes:
+ *   - ac_parse_layer_manifest() (core / fallback path), and
+ *   - ac_vklayer_worker_handle() (the sandboxed worker's handler).
  *
  * Beyond memory safety, the harness asserts the logical properties
  * whose violations were the substantive findings of PR #141's review
- * rounds, so the fuzzer doubles as a regression guard for them:
+ * rounds and of #179, so the fuzzer doubles as a regression guard:
  *   - every reply the honest worker produces passes the parent's
  *     strict validator (ac_vklayer_output_valid): content must never
  *     make a worker reply invalid/inconclusive, only sandbox or
  *     transport failures may;
- *   - worker and monolithic paths agree on match vs no-match;
- *   - a disable variable the daemon would look up is the one the Vulkan
- *     loader uses, for the only layer in the manifest; and when it reports
- *     none at all, the loader finds none either.  What the loader does is
- *     modelled below by a separate parser, sharing no code with the daemon;
- *   - both paths agree on that variable and on whether it is proven.
+ *   - both paths find exactly the same;
+ *   - every layer that the Vulkan loader finds is reported, unless the
+ *     daemon says that it left layers out;
+ *   - a disable variable the daemon would look up is the one the loader
+ *     uses for that layer, and when it reports none at all, the loader
+ *     finds none either.
+ * What the loader does is modelled below by a separate parser, sharing no
+ * code with the daemon.
  * A violated property abort()s, which libFuzzer reports as a crash
  * with the offending input saved -- triage it like any sanitizer bug.
  *
@@ -56,11 +57,20 @@
  * rejects (such as odd numbers), and takes objects after "layer" for layers
  * in every file, not only in format 1.0.0 as the loader does.  Both only make
  * the checks stricter. */
+#define MODEL_MAX_LAYERS 64             /* the rest are not compared */
+#define MODEL_STR 512                   /* more than the daemon holds */
+
+enum { HAS_NAME = 1, HAS_LIB = 2, HAS_DISABLE = 4, LIB_ESCAPED = 8 };
+
+struct model_layer {
+    unsigned int has;
+    char name[MODEL_STR], lib[MODEL_STR], disable[MODEL_STR];   /* decoded */
+};
+
 struct model {
     const char *p, *end;
     unsigned int layers;                /* objects taken for a layer */
-    int has_disable;                    /* any of them has a variable */
-    char disable[AC_MANIFEST_MAX_BYTES + 1];    /* the last one's, decoded */
+    struct model_layer layer[MODEL_MAX_LAYERS];
 };
 
 static void model_ws(struct model *m)
@@ -130,8 +140,11 @@ static int model_string(struct model *m, char *out, size_t outsz)
 
 enum model_ctx { IN_OTHER, IN_ROOT, IN_LAYERS, IN_LAYER, IN_DISABLE };
 
-static int model_value(struct model *m, enum model_ctx ctx, int depth)
+/* `l` is the layer being read, if any. */
+static int model_value(struct model *m, enum model_ctx ctx,
+                       struct model_layer *l, int depth)
 {
+    static struct model_layer spare;    /* for layers past the last */
     unsigned int seen = 0;      /* first match wins */
     int first = 1, object;
     char name[32], close;
@@ -151,19 +164,23 @@ static int model_value(struct model *m, enum model_ctx ctx, int depth)
     }
     object = *m->p++ == '{';
     close = object ? '}' : ']';
-    if (ctx == IN_LAYER)
+    if (ctx == IN_LAYER) {
+        l = m->layers < MODEL_MAX_LAYERS ? &m->layer[m->layers] : &spare;
+        l->has = 0;
         m->layers++;
+    }
     if (model_eat(m, close))
         return 1;
     do {
         enum model_ctx sub = IN_OTHER;
+        char *value = NULL;     /* where a string goes */
 
         name[0] = '\0';
         if (object) {
             if (ctx == IN_DISABLE && first) {
-                if (!model_string(m, m->disable, sizeof(m->disable)))
+                if (!model_string(m, l->disable, sizeof(l->disable)))
                     return 0;
-                m->has_disable = 1;
+                l->has |= HAS_DISABLE;
             } else if (!model_string(m, name, sizeof(name))) {
                 return 0;
             }
@@ -187,115 +204,144 @@ static int model_value(struct model *m, enum model_ctx ctx, int depth)
                    !strcasecmp(name, "disable_environment") && !(seen & 4U)) {
             seen |= 4U;
             sub = IN_DISABLE;
+        } else if (ctx == IN_LAYER && !strcasecmp(name, "name") &&
+                   !(seen & 8U)) {
+            seen |= 8U;
+            value = l->name;
+        } else if (ctx == IN_LAYER && !strcasecmp(name, "library_path") &&
+                   !(seen & 16U)) {
+            seen |= 16U;
+            value = l->lib;
         }
         model_ws(m);
+        /* The name and path must be strings. */
+        if (value && m->p < m->end && *m->p == '"') {
+            const char *start = m->p;
+
+            if (!model_string(m, value, MODEL_STR))
+                return 0;
+            if (value == l->lib && memchr(start, '\\', (size_t)(m->p - start)))
+                l->has |= LIB_ESCAPED;
+            l->has |= value == l->name ? HAS_NAME : HAS_LIB;
+            continue;
+        }
         /* Only an object can be a layer or hold a variable. */
         if ((sub == IN_LAYER || sub == IN_DISABLE) && m->p < m->end &&
             *m->p != '{')
             sub = IN_OTHER;
-        if (!model_value(m, sub, depth + 1))
+        if (!model_value(m, sub, l, depth + 1))
             return 0;
     } while (model_eat(m, ','));
     return model_eat(m, close);
 }
 
-/* Assert the properties for one honest worker reply against the
- * monolithic result and the loader model on the same bytes. */
-static void fuzz_manifest_check_reply(const uint8_t *data, size_t size,
-                                      const struct ac_vklayer_wire_out *out,
-                                      int truncated, int mono_match,
-                                      const struct ac_implicit_layer *mono)
+/* Is the library path that the daemon reports the loader's? It is only for
+ * display, so one with escapes or invalid UTF-8, or that doesn't fit, needn't
+ * be. */
+static int same_library(const struct ac_implicit_layer *got,
+                        const struct model_layer *want)
+{
+    const char *c;
+
+    if ((want->has & LIB_ESCAPED) ||
+        strlen(got->library_path) == AC_MANIFEST_STR_LEN - 1)
+        return 1;
+    for (c = want->lib; *c; c++)
+        if ((unsigned char)*c >= 0x80)
+            return 1;
+    return strcmp(got->library_path, want->lib) == 0;
+}
+
+/* Could `got` be the daemon's report of `want`? Not if it has another name, or
+ * if it would look up the wrong disable variable or wrongly none. */
+static int same_layer(const struct ac_implicit_layer *got,
+                      const struct model_layer *want)
+{
+    if (!(got->flags & AC_LAYER_NAME_UNTRUSTED) &&
+        strcmp(got->name, want->name) != 0)
+        return 0;
+    if (!(got->flags & AC_LAYER_DISABLE_UNPROVEN) &&
+        strcmp(got->disable_env,
+               want->has & HAS_DISABLE ? want->disable : "") != 0)
+        return 0;
+    return same_library(got, want);
+}
+
+/* The daemon must report every layer that the loader finds, in the same order.
+ * It may report more: e.g. the loader drops a layer if its first "name" isn't
+ * a string, whatever comes later. */
+static void check_against_model(const uint8_t *data, size_t size,
+                                const struct ac_manifest_layers *found)
 {
     static struct model m;
     const char *nul = memchr(data, '\0', size);
-    int unproven;
-
-    /* The honest worker's reply must pass the parent's strict validator
-     * (the truncated bit must echo the input we handed the handler). */
-    if (!ac_vklayer_output_valid(out, truncated))
-        abort();
-    if ((out->status == 1) != mono_match)
-        abort();
-    if (!mono_match)
-        return;
-
-    /* Both paths reach the same verdict on the disable variable. */
-    unproven = (out->reserved & AC_VKLAYER_FLAG_DISABLE_ENV_UNTRUSTED) != 0;
-    if (unproven != ((mono->flags & AC_LAYER_DISABLE_UNPROVEN) != 0))
-        abort();
-    if (unproven) {
-        if (mono->disable_env[0])
-            abort();
-        return;
-    }
-    if (strcmp(mono->disable_env, out->disable_env) != 0)
-        abort();
+    unsigned int i, j = 0;
 
     /* The loader ignores a manifest that isn't valid JSON, and reads it
      * only up to a NUL. */
     m.p = (const char *)data;
     m.end = nul ? nul : m.p + size;
     m.layers = 0;
-    m.has_disable = 0;
-    m.disable[0] = '\0';
+    if (m.end - m.p >= 3 && memcmp(m.p, "\xEF\xBB\xBF", 3) == 0)
+        m.p += 3;
     model_ws(&m);
-    if (m.p >= m.end || *m.p != '{' || !model_value(&m, IN_ROOT, 0))
+    if (m.p >= m.end || *m.p != '{' || !model_value(&m, IN_ROOT, NULL, 0))
         return;
-    if (!out->disable_environment) {
-        if (m.has_disable)
-            abort();            /* missed one */
-    } else if (m.layers != 1 || !m.has_disable ||
-               strcmp(m.disable, out->disable_env) != 0) {
-        abort();                /* would look up the wrong one */
+    for (i = 0; i < m.layers && i < MODEL_MAX_LAYERS; i++) {
+        const struct model_layer *want = &m.layer[i];
+
+        if ((want->has & (HAS_NAME | HAS_LIB)) != (HAS_NAME | HAS_LIB))
+            continue;
+        while (j < found->count && !same_layer(&found->layer[j], want))
+            j++;
+        if (j >= found->count) {
+            if (!found->unread)
+                abort();        /* missed it, or got it wrong */
+            return;
+        }
+        j++;
     }
+}
+
+static void check_worker(const uint8_t *data, size_t size, int truncated,
+                         const struct ac_manifest_layers *found)
+{
+    struct ac_vklayer_wire_out out;
+
+    memset(&out, 0xff, sizeof(out));
+    ac_vklayer_worker_handle((const char *)data, size, truncated, &out);
+    if (!ac_vklayer_output_valid(&out, AC_VKLAYER_WORKER_VERSION,
+                                 AC_VKLAYER_WORKER_KIND, 0, truncated))
+        abort();
+    if (memcmp(&out.found, found, sizeof(*found)) != 0)
+        abort();
 }
 
 int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
 {
-    struct ac_implicit_layer layer;
-    struct ac_vklayer_wire_out out;
-    char scratch[AC_MANIFEST_STR_LEN];
-    int mono_match;
+    struct ac_manifest_layers found;
+    unsigned int i;
 
     if (size == 0 || size > AC_MANIFEST_MAX_BYTES)
-    return 0;
+        return 0;
 
-    /* Monolithic path (periodic check / AC_PRIVSEP=off fallback). */
-    mono_match = ac_layer_from_manifest_monolithic((const char *)data,
-                           size, &layer) ? 1 : 0;
-    (void)ac_layer_name_known(layer.name);
+    memset(&found, 0xff, sizeof(found));
+    ac_parse_layer_manifest((const char *)data, size, &found);
+    for (i = 0; i < found.count; i++)
+        (void)ac_layer_counts_known(&found.layer[i]);
+    check_worker(data, size, 0, &found);
+    check_worker(data, size, 1, &found);
+    check_against_model(data, size, &found);
 
-    /* Worker path, truncated and untruncated: the two inputs differ
-     * only in the wire reply's truncated bit, so exercise both. */
-    ac_vklayer_worker_handle((const char *)data, size, 0, &out);
-    fuzz_manifest_check_reply(data, size, &out, 0, mono_match, &layer);
-    ac_vklayer_worker_handle((const char *)data, size, 1, &out);
-    fuzz_manifest_check_reply(data, size, &out, 1, mono_match, &layer);
-
-    /* The raw extractors, including keys production never asks for
-     * with a plain string value ("disable_environment" is an object):
-     * a fuzzer-reachable mismatch here is still a memory bug. */
-    (void)json_extract_string((const char *)data, size, "name",
-                  scratch, sizeof(scratch));
-    (void)json_extract_string((const char *)data, size, "library_path",
-                  scratch, sizeof(scratch));
-    (void)json_extract_string((const char *)data, size,
-                  "disable_environment",
-                  scratch, sizeof(scratch));
-    (void)json_extract_disable_env((const char *)data, size,
-                                   scratch, sizeof(scratch));
-
-    /* Sanitizer over fuzzer bytes copied into a field-shaped buffer:
-     * production only ever hands it extractor output capped at
-     * AC_MANIFEST_STR_LEN-1, so density-pack the input the same way. */
+    /* The sanitizer over fuzzer bytes in a field-shaped buffer. */
     {
-    char field[AC_MANIFEST_STR_LEN];
-    size_t n = size < sizeof(field) - 1 ? size : sizeof(field) - 1;
-    int changed = 0;
+        char field[AC_MANIFEST_STR_LEN];
+        size_t n = size < sizeof(field) - 1 ? size : sizeof(field) - 1;
+        int changed = 0;
 
-    memcpy(field, data, n);
-    field[n] = '\0';
-    (void)ac_vklayer_sanitize_field(field, sizeof(field), &changed);
+        memcpy(field, data, n);
+        field[n] = '\0';
+        (void)ac_vklayer_sanitize_field(field, sizeof(field), &changed);
     }
     return 0;
 }

@@ -526,9 +526,9 @@ own `$HOME`, which would silently miss the entire per-user vector.
 
 **Manifests are parsed, never executed, and never trusted as well-formed.**
 This is exactly the kind of file the check exists to be suspicious of, so
-`ac_extract_layer()` is a small, targeted extractor for the specific fields
-this schema needs (`name`, `library_path`, and the first key inside
-`disable_environment`'s nested object) — not a general JSON parser, bounded
+`ac_parse_layer_manifest()` is a small, targeted parser for the specific
+fields this schema needs (each layer's `name`, `library_path`, and the first
+key inside its `disable_environment` object) — not a general JSON parser, bounded
 and defensive throughout, the same posture as `elf_find_symbol_offset()` in
 the render-hook check.
 Nothing from a discovered layer's `library_path` is ever opened or loaded,
@@ -536,23 +536,23 @@ only reported. Verified directly, not just reasoned about: a truncated,
 syntactically-broken manifest and 500 bytes of raw random data dropped in
 the same directory don't crash or hang the check, they're just skipped.
 
+**Every layer in a manifest is checked.** One file can describe several
+layers, and the Vulkan loader accepts member names in any case (`"Name"`) and
+with JSON escapes, so the daemon does too. It reports each layer that has both
+a `name` and a `library_path`, up to 8 per file. A file with more than that
+counts as not fully read, like one over 64 KiB: the scan reports the layers it
+has and says that its coverage is incomplete.
+
 **A `disable_environment` only counts if it can't be misread.** It hides a
 layer from the report, so a manifest could be written to make the daemon see
-a different variable than the Vulkan loader does. The daemon looks the
-variable up only for a manifest with exactly one layer and no other object
-beside it. The members it uses (`layer` or `layers`, `name`, `library_path`,
-`disable_environment`) may not be repeated or spelled in another case, no
-member name may contain JSON escapes, and the values it uses may not contain
-escapes or be longer than 255 bytes. In any other manifest that
-declares the variable, the layer is reported as unconfirmed, even if the
-process has disabled it.
-
-Some manifests that the loader accepts still give a missing or wrong entry.
-When a manifest breaks the rules above, `name` and `library_path` are each
-taken from the first place in the file that has that exact spelling. If either
-is only there escaped or in another case (`"Name"`), the manifest is skipped.
-Of several layers in one file only one is reported, and its name and path can
-come from different layers.
+a different variable than the loader does. If a file is unusual in a way that
+could do that, the daemon looks up the variable of none of its layers. That is
+the case when a member it uses (`layer` or `layers`, `name`, `library_path`,
+`disable_environment`) is repeated or not spelled exactly like this, when there
+is another object beside the layers, or when the file is cut short. A layer's
+variable also doesn't count if any of the values used for that layer contains
+escapes or invalid UTF-8, or is longer than 255 bytes. A layer whose variable
+doesn't count is reported as unconfirmed, even if the process has disabled it.
 
 **Manifest parsing runs in a short-lived sandboxed worker (#34).** The
 one-shot `scan --check-implicit-layers` path no longer parses manifest
@@ -649,8 +649,8 @@ start time): a successor reusing the same numeric pid does not inherit
 its predecessor's threshold. A partial observation (a directory whose
 listing failed or hit the enumeration budget, manifests not selected
 because the pass bound was reached, an unreadable or byte-capped
-manifest, or a disable key on an unrecognized layer that could not be
-proven) can never establish or lower a baseline. Disable-state
+manifest, one with more than 8 layers, or a disable key on an unrecognized
+layer that could not be proven) can never establish or lower a baseline. Disable-state
 uncertainty on an allowlisted layer alone does not change the
 unrecognized-layer count and does not block a baseline update.
 Flood, excess-layer, and unconfirmed-observation warnings do not by
@@ -663,8 +663,9 @@ from the listing, and still establish a baseline. A flood warning
 alone only reports a directory above the flood threshold: it does not by
 itself mean coverage was incomplete or confirm growth, since a pass can
 still read every manifest in it. Coverage is incomplete only when the
-enumeration or pass budget, a failed listing, or an unreadable or
-byte-capped manifest actually leaves layers unexamined, or an unproven
+enumeration or pass budget, a failed listing, an unreadable or byte-capped
+manifest, or one with more than 8 layers actually leaves layers
+unexamined, or an unproven
 disable key on an unrecognized layer leaves that layer's contribution to
 the unrecognized count uncertain; the partial-scan and
 unconfirmed-observation warnings describe those cases. A manifest whose
