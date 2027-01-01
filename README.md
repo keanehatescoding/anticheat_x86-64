@@ -968,17 +968,26 @@ doesn't delete its database, so if you used the package before, check for one
 and save it first, to look up bans that are only in there:
 
 ```sh
-sudo test ! -e /root/ac_server.before-move.db &&
-sudo sqlite3 /var/lib/hypranticheat-server/ac_server.db ".backup /root/ac_server.before-move.db"
+if sudo test -e /root/ac_server.before-move.db; then
+  echo "Not saved: rename /root/ac_server.before-move.db, then run this again" >&2
+else
+  sudo sqlite3 /var/lib/hypranticheat-server/ac_server.db ".backup /root/ac_server.before-move.db"
+fi
 ```
 
 The commands are chained so that a failed copy leaves the old unit in place.
 The last step but one moves that unit to `/root/ac_server.service.manual`, so
-any settings you changed in it aren't lost. If you have moved before, the copies from
-then may still be in `/root`. The block that would overwrite one does nothing, so
-rename that copy and run the block again:
+any settings you changed in it aren't lost.
+
+The first two commands change nothing, and stop the rest if it isn't safe to go
+on. If `/etc/systemd/system/ac_server.service` doesn't exist, the move has
+already been done: don't run this again, as it would replace the package's
+database with the old one. If that file does exist, but so does
+`/root/ac_server.service.manual` from an earlier move, rename the copy in
+`/root` and run the block again:
 
 ```sh
+sudo test -f /etc/systemd/system/ac_server.service &&
 sudo test ! -e /root/ac_server.service.manual &&
 sudo test -f /var/lib/anticheat/ac_server.db &&
 sudo systemctl disable --now ac_server &&
