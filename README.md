@@ -958,9 +958,10 @@ the package starts with an empty database. Your keys in
 `/etc/anticheat/ac_server.env` still apply: if the package manager asks, keep
 your version. You need the `sqlite3` CLI. Look up the `--db` path the old
 service uses with `systemctl cat ac_server`, and if it isn't
-`/var/lib/anticheat/ac_server.db`, change that path in the commands. Write a
-relative path as an absolute one: it starts at the unit's `WorkingDirectory`,
-which is `/var/lib/anticheat` in the unit from this repository.
+`/var/lib/anticheat/ac_server.db`, change that path in the commands. Without a
+`--db`, it is `ac_server.db`. Write a relative path as an absolute one: it
+starts at the unit's `WorkingDirectory`, which is `/var/lib/anticheat` in the
+unit from this repository.
 
 The copy replaces any database the package already has. Removing the package
 doesn't delete its database, so if you used the package before, check for one
@@ -1005,12 +1006,19 @@ the new one, and use the package's script and `--db` paths, given above.
 
 If you have overrides in `/etc/systemd/system/ac_server.service.d/`, change
 the script and `--db` paths in them to the package's, given above, and run
-`sudo systemctl daemon-reload` again. The package's unit can't write to
-`/var/lib/anticheat`, so if your settings put a `--unix-socket` there, move it
-to `/var/lib/hypranticheat-server`, change `AC_REPORT_URL` in its clients, and
-restart them. Then run `sudo systemctl enable --now ac_server`. Also change any
-scheduled backup to the package's command under "Backups" below, or it will keep copying the old
-database.
+`sudo systemctl daemon-reload` again.
+
+If your settings put a `--unix-socket` in `/var/lib/anticheat`, move it: the
+package's unit can't write there. Add `RuntimeDirectory=ac_server` under
+`[Service]` in the override, which makes systemd create `/run/ac_server` for the
+server, and use `--unix-socket /run/ac_server/ac_server.sock`. Don't put it in
+`/var/lib/hypranticheat-server`, which only root and the server can enter. Then
+change `AC_REPORT_URL` in the socket's clients and restart them once the server
+runs.
+
+Finally, run `sudo systemctl enable --now ac_server`. Also change any scheduled
+backup to the package's command under "Backups" below, or it will keep copying
+the old database.
 
 **TLS.** There's no TLS in `ac_server.py` itself (see "No TLS" above) —
 put a reverse proxy in front for anything beyond localhost/LAN and pass
