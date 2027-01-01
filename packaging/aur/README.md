@@ -38,14 +38,21 @@ git archive --format=tar --prefix=anticheat_x86-64-<pkgver>/ HEAD \
     | gzip > hypranticheat-<pkgver>.tar.gz
 ```
 
-— point `source=` at it with a `file://` URL (the tarball's absolute path), delete
-`packaging/aur/hypranticheat-<pkgver>.tar.gz` if an earlier build left it there
-(makepkg would use that one instead), run `updpkgsums` in `packaging/aur` (computes
-a real checksum against the local file, same as it will against the real
-release tarball), build there with `makepkg -Cf` (`-C` removes the source tree an
-earlier build extracted, `-f` replaces its packages), and revert both `source=`/`sha256sums` before
-committing — do not commit anything pointing anywhere other than the
-real upstream release tarball.
+— and point `source=` at it with a `file://` URL (the tarball's absolute path).
+Delete `packaging/aur/hypranticheat-<pkgver>.tar.gz` if an earlier build left
+it there, as makepkg would use that one instead. It would also use one from
+`SRCDEST`, so set that to an empty directory. Then, in `packaging/aur`:
+
+```sh
+export SRCDEST="$(mktemp -d)"
+updpkgsums      # the local file's real checksum, as for a release tarball
+makepkg -Cf     # -C removes the source tree an earlier build extracted,
+                # -f replaces its packages
+unset SRCDEST
+```
+
+Revert both `source=`/`sha256sums` before committing — do not commit anything
+pointing anywhere other than the real upstream release tarball.
 
 `scripts/check-aur-checksum.sh` keeps that placeholder from outliving
 its reason to exist. It passes only while `v${pkgver}` is genuinely

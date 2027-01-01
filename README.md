@@ -1003,10 +1003,9 @@ If you have overrides in `/etc/systemd/system/ac_server.service.d/`, change
 the script and `--db` paths in them to the package's, given above, and run
 `sudo systemctl daemon-reload` again. The package's unit can't write to
 `/var/lib/anticheat`, so if your settings put a `--unix-socket` there, move it
-to `/var/lib/hypranticheat-server` and change `AC_REPORT_URL` in its clients.
-Then run
-`sudo systemctl enable --now ac_server`. Also change any scheduled backup to
-the package's command under "Backups" below, or it will keep copying the old
+to `/var/lib/hypranticheat-server`, change `AC_REPORT_URL` in its clients, and
+restart them. Then run `sudo systemctl enable --now ac_server`. Also change any
+scheduled backup to the package's command under "Backups" below, or it will keep copying the old
 database.
 
 **TLS.** There's no TLS in `ac_server.py` itself (see "No TLS" above) —
