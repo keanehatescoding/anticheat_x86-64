@@ -989,7 +989,9 @@ sudo systemctl daemon-reload
 ```
 
 Then start the old service again with `sudo systemctl enable --now ac_server`,
-fix the cause, and run all the commands again.
+fix the cause, and run this block of commands again. Don't repeat the command
+before it: the package's database may by now be a copy of the old one, and would
+overwrite the one you saved.
 
 If you had edited the old unit itself, e.g. its `--host` or `--port`, put those
 settings in an override with `sudo systemctl edit ac_server`. The package's
@@ -999,7 +1001,10 @@ the new one, and use the package's script and `--db` paths, given above.
 
 If you have overrides in `/etc/systemd/system/ac_server.service.d/`, change
 the script and `--db` paths in them to the package's, given above, and run
-`sudo systemctl daemon-reload` again. Then run
+`sudo systemctl daemon-reload` again. The package's unit can't write to
+`/var/lib/anticheat`, so if your settings put a `--unix-socket` there, move it
+to `/var/lib/hypranticheat-server` and change `AC_REPORT_URL` in its clients.
+Then run
 `sudo systemctl enable --now ac_server`. Also change any scheduled backup to
 the package's command under "Backups" below, or it will keep copying the old
 database.
