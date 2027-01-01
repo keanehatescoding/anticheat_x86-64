@@ -57,7 +57,6 @@
  * rejects (such as odd numbers), and takes objects after "layer" for layers
  * in every file, not only in format 1.0.0 as the loader does.  Both only make
  * the checks stricter. */
-#define MODEL_MAX_LAYERS 64             /* the rest are not compared */
 #define MODEL_STR 512                   /* more than the daemon holds */
 
 enum { HAS_NAME = 1, HAS_LIB = 2, HAS_DISABLE = 4, LIB_ESCAPED = 8,
@@ -70,8 +69,11 @@ struct model_layer {
 
 struct model {
     const char *p, *end;
-    unsigned int layers;                /* objects taken for a layer */
-    struct model_layer layer[MODEL_MAX_LAYERS];
+    struct model_layer layer;           /* the one being read */
+    unsigned int layers;                /* objects taken for a layer so far */
+    /* How those compare with what the daemon reports, see model_layer_end(). */
+    const struct ac_manifest_layers *found;
+    unsigned int right, next, passed, missed;
 };
 
 static void model_ws(struct model *m)
@@ -139,6 +141,68 @@ static int model_string(struct model *m, char *out, size_t outsz)
     return model_eat(m, '"');
 }
 
+/* Is the library path that the daemon reports the loader's? It is only for
+ * display, so one with escapes or invalid UTF-8, or that doesn't fit, needn't
+ * be. */
+static int same_library(const struct ac_implicit_layer *got,
+                        const struct model_layer *want)
+{
+    const char *c;
+
+    if (!(want->has & HAS_LIB) || (want->has & LIB_ESCAPED) ||
+        strlen(got->library_path) == AC_MANIFEST_STR_LEN - 1)
+        return 1;
+    for (c = want->lib; *c; c++)
+        if ((unsigned char)*c >= 0x80)
+            return 1;
+    return strcmp(got->library_path, want->lib) == 0;
+}
+
+/* Could `got` be the daemon's report of `want`? Not if it has another name, or
+ * if it would look up the wrong disable variable or wrongly none. A name or
+ * path that the loader finds missing isn't compared. */
+static int same_layer(const struct ac_implicit_layer *got,
+                      const struct model_layer *want)
+{
+    if ((want->has & HAS_NAME) && !(got->flags & AC_LAYER_NAME_UNTRUSTED) &&
+        strcmp(got->name, want->name) != 0)
+        return 0;
+    if (!(got->flags & AC_LAYER_DISABLE_UNPROVEN) &&
+        strcmp(got->disable_env,
+               want->has & HAS_DISABLE ? want->disable : "") != 0)
+        return 0;
+    return same_library(got, want);
+}
+
+/* Compares the layer just read with the reported ones. There may be more layers
+ * than memory for them, so this keeps only counts:
+ * - right: that many reported layers are in the file, in their order, the last
+ *   of them just before layer number `next`;
+ * - passed: that many reported layers were used up in looking for the layers
+ *   that the loader finds;
+ * - missed: the number, from 1, of the first of those that had none left. */
+static void model_layer_end(struct model *m)
+{
+    const struct ac_manifest_layers *found = m->found;
+    const struct model_layer *l = &m->layer;
+
+    m->layers++;
+    if (m->right < found->count && same_layer(&found->layer[m->right], l)) {
+        m->right++;
+        m->next = m->layers;
+    }
+    if (m->missed || (l->has & (HAS_NAME | HAS_LIB | NOT_LOADED)) !=
+                     (HAS_NAME | HAS_LIB))
+        return;
+    while (m->passed < found->count &&
+           !same_layer(&found->layer[m->passed], l))
+        m->passed++;
+    if (m->passed < found->count)
+        m->passed++;
+    else
+        m->missed = m->layers;
+}
+
 /* IN_EXTRAS is a repeated "layers", which the loader doesn't read but the
  * daemon may, and IN_EXTRA an object in it. */
 enum model_ctx {
@@ -149,7 +213,6 @@ enum model_ctx {
 static int model_value(struct model *m, enum model_ctx ctx,
                        struct model_layer *l, int depth)
 {
-    static struct model_layer spare;    /* for layers past the last */
     unsigned int seen = 0;      /* first match wins */
     int first = 1, object;
     char name[32], close;
@@ -170,9 +233,8 @@ static int model_value(struct model *m, enum model_ctx ctx,
     object = *m->p++ == '{';
     close = object ? '}' : ']';
     if (ctx == IN_LAYER || ctx == IN_EXTRA) {
-        l = m->layers < MODEL_MAX_LAYERS ? &m->layer[m->layers] : &spare;
+        l = &m->layer;
         l->has = ctx == IN_EXTRA ? NOT_LOADED : 0;
-        m->layers++;
         ctx = IN_LAYER;
     }
     if (model_eat(m, close))
@@ -238,41 +300,10 @@ static int model_value(struct model *m, enum model_ctx ctx,
             sub = IN_OTHER;
         if (!model_value(m, sub, l, depth + 1))
             return 0;
+        if (sub == IN_LAYER || sub == IN_EXTRA)
+            model_layer_end(m);
     } while (model_eat(m, ','));
     return model_eat(m, close);
-}
-
-/* Is the library path that the daemon reports the loader's? It is only for
- * display, so one with escapes or invalid UTF-8, or that doesn't fit, needn't
- * be. */
-static int same_library(const struct ac_implicit_layer *got,
-                        const struct model_layer *want)
-{
-    const char *c;
-
-    if (!(want->has & HAS_LIB) || (want->has & LIB_ESCAPED) ||
-        strlen(got->library_path) == AC_MANIFEST_STR_LEN - 1)
-        return 1;
-    for (c = want->lib; *c; c++)
-        if ((unsigned char)*c >= 0x80)
-            return 1;
-    return strcmp(got->library_path, want->lib) == 0;
-}
-
-/* Could `got` be the daemon's report of `want`? Not if it has another name, or
- * if it would look up the wrong disable variable or wrongly none. A name or
- * path that the loader finds missing isn't compared. */
-static int same_layer(const struct ac_implicit_layer *got,
-                      const struct model_layer *want)
-{
-    if ((want->has & HAS_NAME) && !(got->flags & AC_LAYER_NAME_UNTRUSTED) &&
-        strcmp(got->name, want->name) != 0)
-        return 0;
-    if (!(got->flags & AC_LAYER_DISABLE_UNPROVEN) &&
-        strcmp(got->disable_env,
-               want->has & HAS_DISABLE ? want->disable : "") != 0)
-        return 0;
-    return same_library(got, want);
 }
 
 /* The daemon must report every layer that the loader finds, in the same order.
@@ -284,43 +315,22 @@ static void check_against_model(const uint8_t *data, size_t size,
 {
     static struct model m;
     const char *nul = memchr(data, '\0', size);
-    unsigned int i, j, next = 0;        /* next: after the last reported */
 
     /* The loader ignores a manifest that isn't valid JSON, and reads it
      * only up to a NUL. */
+    memset(&m, 0, sizeof(m));
+    m.found = found;
     m.p = (const char *)data;
     m.end = nul ? nul : m.p + size;
-    m.layers = 0;
     if (m.end - m.p >= 3 && memcmp(m.p, "\xEF\xBB\xBF", 3) == 0)
         m.p += 3;
     model_ws(&m);
     if (m.p >= m.end || *m.p != '{' || !model_value(&m, IN_ROOT, NULL, 0))
         return;
-    for (j = 0; j < found->count; j++) {
-        while (next < m.layers && next < MODEL_MAX_LAYERS &&
-               !same_layer(&found->layer[j], &m.layer[next]))
-            next++;
-        if (next >= MODEL_MAX_LAYERS)
-            return;
-        if (next >= m.layers)
-            abort();            /* not in the file, or got it wrong */
-        next++;
-    }
-    for (i = 0, j = 0; i < m.layers && i < MODEL_MAX_LAYERS; i++) {
-        const struct model_layer *want = &m.layer[i];
-
-        if ((want->has & (HAS_NAME | HAS_LIB | NOT_LOADED)) !=
-            (HAS_NAME | HAS_LIB))
-            continue;
-        while (j < found->count && !same_layer(&found->layer[j], want))
-            j++;
-        if (j >= found->count) {
-            if (!found->unread || i < next)
-                abort();        /* missed it, or got it wrong */
-            return;
-        }
-        j++;
-    }
+    if (m.right < found->count)
+        abort();                /* one is not in the file, or is wrong */
+    if (m.missed && (!found->unread || m.missed <= m.next))
+        abort();                /* missed it, or got it wrong */
 }
 
 static void check_worker(const uint8_t *data, size_t size, int truncated,
