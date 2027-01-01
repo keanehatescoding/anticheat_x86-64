@@ -38,9 +38,9 @@ git archive --format=tar --prefix=anticheat_x86-64-<pkgver>/ HEAD \
     | gzip > hypranticheat-<pkgver>.tar.gz
 ```
 
-— point `source=` at it with a `file://` URL (the tarball's absolute path), run `updpkgsums` (computes
+— point `source=` at it with a `file://` URL (the tarball's absolute path), run `updpkgsums` in `packaging/aur` (computes
 a real checksum against the local file, same as it will against the real
-release tarball), build, and revert both `source=`/`sha256sums` before
+release tarball), build there, and revert both `source=`/`sha256sums` before
 committing — do not commit anything pointing anywhere other than the
 real upstream release tarball.
 

@@ -967,6 +967,10 @@ sudo rm /etc/systemd/system/ac_server.service &&
 sudo systemctl daemon-reload
 ```
 
+If a command fails, don't go on to the steps below: start the old service
+again with `sudo systemctl enable --now ac_server`, fix the cause, and run all
+the commands again.
+
 If you have overrides in `/etc/systemd/system/ac_server.service.d/`, change
 the script and `--db` paths in them to the package's, given above, and run
 `sudo systemctl daemon-reload` again. Then run
@@ -1301,8 +1305,8 @@ module and real Secure Boot enrollment are not tested there.
 If the kernel headers were missing at install time, DKMS builds the module
 later, and with it the signing key. To enroll the key after that, run
 `sudo /usr/lib/hypranticheat/dkms-helper.sh enroll-mok`. A kernel built
-without module signing gets an unsigned module: no key is created, and the
-command does nothing.
+without module signing gets an unsigned module and no key is created. Without
+a key, the command does nothing.
 
 ### SteamOS / Steam Deck / other immutable distros
 
