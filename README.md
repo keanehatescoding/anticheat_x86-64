@@ -952,10 +952,13 @@ the commands below before you start its service. The old unit in
 `/etc/systemd/system` would otherwise be used instead of the package's, and
 the package starts with an empty database. Your keys in
 `/etc/anticheat/ac_server.env` still apply: if the package manager asks, keep
-your version. You need the `sqlite3` CLI. The commands are chained so that a
-failed copy leaves the old unit in place:
+your version. You need the `sqlite3` CLI. Look up the `--db` path the old
+service uses with `systemctl cat ac_server`, and if it isn't
+`/var/lib/anticheat/ac_server.db`, change that path in the commands. They are
+chained so that a failed copy leaves the old unit in place:
 
 ```sh
+sudo test -f /var/lib/anticheat/ac_server.db &&
 sudo systemctl disable --now ac_server &&
 sudo install -d -m 0700 -o anticheat -g anticheat /var/lib/hypranticheat-server &&
 sudo sqlite3 /var/lib/anticheat/ac_server.db ".backup /var/lib/hypranticheat-server/ac_server.db" &&
@@ -965,8 +968,11 @@ sudo systemctl daemon-reload
 ```
 
 If you have overrides in `/etc/systemd/system/ac_server.service.d/`, change
-the old `/opt/anticheat/server` and `/var/lib/anticheat` paths in them. Then
-run `sudo systemctl enable --now ac_server`.
+the script and `--db` paths in them to the package's, given above, and run
+`sudo systemctl daemon-reload` again. Then run
+`sudo systemctl enable --now ac_server`. Also change any scheduled backup to
+the package's command under "Backups" below, or it will keep copying the old
+database.
 
 **TLS.** There's no TLS in `ac_server.py` itself (see "No TLS" above) —
 put a reverse proxy in front for anything beyond localhost/LAN and pass
