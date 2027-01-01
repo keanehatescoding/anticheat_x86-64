@@ -968,7 +968,7 @@ doesn't delete its database, so if you used the package before, check for one
 and save it first, to look up bans that are only in there:
 
 ```sh
-sudo sqlite3 /var/lib/hypranticheat-server/ac_server.db ".backup /var/lib/hypranticheat-server/ac_server.before-move.db"
+sudo sqlite3 /var/lib/hypranticheat-server/ac_server.db ".backup /root/ac_server.before-move.db"
 ```
 
 The commands are chained so that a failed copy leaves the old unit in place.

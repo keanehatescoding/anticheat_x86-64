@@ -44,11 +44,11 @@ it there, as makepkg would use that one instead. It would also use one from
 `SRCDEST`, so set that to an empty directory. Then, in `packaging/aur`:
 
 ```sh
-export SRCDEST="$(mktemp -d)"
-updpkgsums      # the local file's real checksum, as for a release tarball
-makepkg -Cf     # -C removes the source tree an earlier build extracted,
-                # -f replaces its packages
-unset SRCDEST
+srcdest="$(mktemp -d)"
+# the local file's real checksum, as for a release tarball
+SRCDEST="$srcdest" updpkgsums
+# -C removes the source tree an earlier build extracted, -f replaces its packages
+SRCDEST="$srcdest" makepkg -Cf
 ```
 
 Revert both `source=`/`sha256sums` before committing — do not commit anything
