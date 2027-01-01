@@ -1953,9 +1953,8 @@ static int elf_parity(int fd, const char *symbol, int *mono_rc)
     if (mono_rc)
         *mono_rc = mrc;
     if (mrc == 0)
-        return wrc == 0 && wl.file_off == ml.file_off &&
-               wl.seg_off == ml.seg_off && wl.seg_end == ml.seg_end &&
-               ws == ms;
+        return wrc == 0 && memcmp(&wl, &ml, sizeof(wl)) == 0 &&
+               ml.nloads > 0 && ws == ms;
     return wrc == -1;
 }
 
