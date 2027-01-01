@@ -968,14 +968,18 @@ doesn't delete its database, so if you used the package before, check for one
 and save it first, to look up bans that are only in there:
 
 ```sh
+sudo test ! -e /root/ac_server.before-move.db &&
 sudo sqlite3 /var/lib/hypranticheat-server/ac_server.db ".backup /root/ac_server.before-move.db"
 ```
 
 The commands are chained so that a failed copy leaves the old unit in place.
 The last step but one moves that unit to `/root/ac_server.service.manual`, so
-any settings you changed in it aren't lost:
+any settings you changed in it aren't lost. If you have moved before, the copies from
+then may still be in `/root`. The block that would overwrite one does nothing, so
+rename that copy and run the block again:
 
 ```sh
+sudo test ! -e /root/ac_server.service.manual &&
 sudo test -f /var/lib/anticheat/ac_server.db &&
 sudo systemctl disable --now ac_server &&
 sudo install -d -m 0700 -o anticheat -g anticheat /var/lib/hypranticheat-server &&
