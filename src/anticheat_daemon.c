@@ -2040,16 +2040,14 @@ static int render_lib_name_matches(const char *base, const char *soname,
     return 1;
 }
 
-/* The name of the file mapped at vi. The module cuts a path to fit vi->path,
- * which may cut or lose the name, so a path that fills it is read again, whole,
- * from map_files. So is one that is missing. Returns NULL if that fails, or
- * else a string in vi or in buf. */
-static const char *vma_file_name(int pid, const struct ac_vma_info *vi,
-                                 char *buf, size_t len)
+/* The path of the file mapped at vi. The module cuts it to fit vi->path, which
+ * may cut or lose the file's name, so a path that fills it is read again,
+ * whole, from map_files. So is one that is missing. Returns NULL if that
+ * fails, or else a string in vi or in buf. */
+static const char *vma_whole_path(int pid, const struct ac_vma_info *vi,
+                                  char *buf, size_t len)
 {
-    const char *path = vi->path, *base;
-
-    if (!path[0] || strlen(path) >= sizeof(vi->path) - 1) {
+    if (!vi->path[0] || strlen(vi->path) >= sizeof(vi->path) - 1) {
         char link[PATH_MAX];
         ssize_t n;
 
@@ -2058,10 +2056,9 @@ static const char *vma_file_name(int pid, const struct ac_vma_info *vi,
         if (n <= 0 || (size_t)n >= len)
             return NULL;
         buf[n] = '\0';
-        path = buf;
+        return buf;
     }
-    base = strrchr(path, '/');
-    return base ? base + 1 : path;
+    return vi->path;
 }
 
 /* Single streaming pass over the target's VMAs that collects every
@@ -2107,7 +2104,7 @@ static int find_render_lib_maps(int pid, unsigned long long expect_start,
     for (v = 0; v < b.n_vmas; v++) {
         struct ac_scan_get g;
         struct ac_vma_info *vi;
-        const char *base;
+        const char *path, *base;
 
         memset(&g, 0, sizeof(g));
         g.pid = pid;
@@ -2119,14 +2116,17 @@ static int find_render_lib_maps(int pid, unsigned long long expect_start,
         vi = &g.vma;
         if (!vi->is_file)
             continue;
-        base = vma_file_name(pid, vi, full, sizeof(full));
-        if (!base) {
+        path = vma_whole_path(pid, vi, full, sizeof(full));
+        if (!path) {
             incomplete = 1;     /* it may be any of them */
             continue;
         }
+        base = strrchr(path, '/');
+        base = base ? base + 1 : path;
         for (k = 0; k < AC_RENDER_APIS_COUNT; k++) {
             struct ac_lib_result *res = &results[k];
             struct ac_render_map *m;
+            size_t len;
 
             if (!render_lib_name_matches(base, AC_RENDER_APIS[k].soname,
                                          soname_lens[k]))
@@ -2144,7 +2144,13 @@ static int find_render_lib_maps(int pid, unsigned long long expect_start,
             m->end = vi->end;
             m->offset = vi->offset;
             m->inode = vi->inode;
-            snprintf(m->path, sizeof(m->path), "%s", vi->path);
+            /* For messages. The end of a long path is what has the name. */
+            len = strlen(path);
+            if (len < sizeof(m->path))
+                snprintf(m->path, sizeof(m->path), "%s", path);
+            else
+                snprintf(m->path, sizeof(m->path), "...%s",
+                         path + len - (sizeof(m->path) - 4));
         }
     }
     (void)ioctl(dev_fd, AC_IOCTL_SCAN_END, NULL); /* END only frees snapshot; failure is non-fatal */
