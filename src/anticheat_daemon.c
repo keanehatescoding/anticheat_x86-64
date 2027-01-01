@@ -1847,7 +1847,12 @@ static int render_addr_in_load(int pid, const struct ac_map_id *id,
  * all (some other segment of the file), or whose mismatching prediction
  * lands outside the load, predicts nothing and returns -2. Returns 1 if
  * hooked, 0 if clean, -1 if inconclusive (nothing readable there, or
- * the in-load confirmation itself failed). */
+ * the in-load confirmation itself failed).
+ * Accepted limit: if a library had a second executable segment sharing a
+ * file page with the symbol's but loaded at another delta, its mapping's
+ * prediction could be unreadable and make a clean library inconclusive.
+ * Linkers emit one executable segment, and "nothing readable" must not
+ * be taken for "predicts nothing" when it may be the symbol's own page. */
 static int compare_render_map(int pid, int memfd, const struct ac_render_map *m,
                                const struct ac_map_id *id,
                                const struct ac_elf_loc *loc,
@@ -2007,7 +2012,11 @@ static const struct {
  * " (deleted)" suffix d_path() appends to an unlinked file -- that case
  * stays a candidate rather than reading as "not loaded"; map_files
  * still opens the unlinked file, so it is checked like any other. A plain prefix match let any
- * file named e.g. libvulkan.so.evil stand in for the library. */
+ * file named e.g. libvulkan.so.evil stand in for the library.
+ * Accepted limit: the name is all there is to go by, and it is the mapped
+ * file's own, not that of a symlink it was loaded through. A library whose
+ * file has any other name (libEGL.so.1 -> libEGL.so.evil) is not found, and
+ * reads as not loaded. */
 static int render_lib_name_matches(const char *base, const char *soname,
                                     size_t soname_len)
 {
