@@ -42,7 +42,8 @@ git archive --format=tar --prefix=anticheat_x86-64-<pkgver>/ HEAD \
 `packaging/aur/hypranticheat-<pkgver>.tar.gz` if an earlier build left it there
 (makepkg would use that one instead), run `updpkgsums` in `packaging/aur` (computes
 a real checksum against the local file, same as it will against the real
-release tarball), build there, and revert both `source=`/`sha256sums` before
+release tarball), build there with `makepkg -Cf` (`-C` removes the source tree an
+earlier build extracted, `-f` replaces its packages), and revert both `source=`/`sha256sums` before
 committing — do not commit anything pointing anywhere other than the
 real upstream release tarball.
 

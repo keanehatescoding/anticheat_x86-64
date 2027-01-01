@@ -980,9 +980,16 @@ sudo mv /etc/systemd/system/ac_server.service /root/ac_server.service.manual &&
 sudo systemctl daemon-reload
 ```
 
-If a command fails, don't go on to the steps below: start the old service
-again with `sudo systemctl enable --now ac_server`, fix the cause, and run all
-the commands again.
+If a command fails, don't go on to the steps below. If it was the last one, the
+old unit has already been moved, so put it back first:
+
+```sh
+sudo mv /root/ac_server.service.manual /etc/systemd/system/ac_server.service &&
+sudo systemctl daemon-reload
+```
+
+Then start the old service again with `sudo systemctl enable --now ac_server`,
+fix the cause, and run all the commands again.
 
 If you had edited the old unit itself, e.g. its `--host` or `--port`, put those
 settings in an override with `sudo systemctl edit ac_server`. The package's
