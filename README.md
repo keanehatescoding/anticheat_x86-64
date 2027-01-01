@@ -969,7 +969,8 @@ and save it first, to look up bans that are only in there:
 
 ```sh
 if sudo test -e /root/ac_server.before-move.db; then
-  echo "Not saved: rename /root/ac_server.before-move.db, then run this again" >&2
+  echo "Not saved, so don't go on: rename /root/ac_server.before-move.db, then run this again" >&2
+  false
 else
   sudo sqlite3 /var/lib/hypranticheat-server/ac_server.db ".backup /root/ac_server.before-move.db"
 fi
