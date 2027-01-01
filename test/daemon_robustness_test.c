@@ -92,6 +92,7 @@ _Static_assert(AC_MANIFEST_MAX_BYTES == 64 * 1024,
 #include <sys/mman.h>
 
 #include <dlfcn.h>
+#include <ftw.h>
 #include <limits.h>
 #include <sys/time.h>
 
@@ -4108,6 +4109,7 @@ static int elf_test_count_fds(void)
 enum fake_elf_mode {
     FE_FOUND, FE_NOTFOUND, FE_BAD_VERSION, FE_BAD_KIND, FE_RESERVED,
     FE_BAD_STATUS, FE_BAD_ORDER, FE_OFF_BELOW_SEG, FE_NOTFOUND_FIELDS,
+    FE_NO_OWN_LOAD, FE_OWN_SHIFTED, FE_EMPTY_LOAD, FE_MANY_LOADS,
     FE_SHORT, FE_OVERSIZE, FE_CLOSE
 };
 
@@ -4143,9 +4145,12 @@ static pid_t spawn_fake_elf_peer(enum fake_elf_mode mode, int *sock_out)
         out.version = AC_ELF_WORKER_VERSION;
         out.kind = AC_ELF_WORKER_KIND;
         out.status = 1;
-        out.file_off = 0x1010;
-        out.seg_off = 0x1000;
-        out.seg_end = 0x2000;
+        out.loc.file_off = 0x1010;
+        out.loc.seg_off = 0x1000;
+        out.loc.seg_end = 0x2000;
+        out.loc.nloads = 1;
+        out.loc.load[0].off = 0x1000;
+        out.loc.load[0].end = 0x2000;
         out.sym_size = 17;
         switch (mode) {
         case FE_FOUND:
@@ -4166,13 +4171,25 @@ static pid_t spawn_fake_elf_peer(enum fake_elf_mode mode, int *sock_out)
             out.status = 2;
             break;
         case FE_BAD_ORDER:
-            out.file_off = out.seg_end;     /* one past the segment */
+            out.loc.file_off = out.loc.seg_end;     /* one past the segment */
             break;
         case FE_OFF_BELOW_SEG:
-            out.file_off = out.seg_off - 1;
+            out.loc.file_off = out.loc.seg_off - 1;
             break;
         case FE_NOTFOUND_FIELDS:
             out.status = 0;                 /* fields left set */
+            break;
+        case FE_NO_OWN_LOAD:
+            out.loc.load[0].end++;
+            break;
+        case FE_OWN_SHIFTED:
+            out.loc.load[0].shift = 1;
+            break;
+        case FE_EMPTY_LOAD:
+            out.loc.nloads = 2;             /* the second is all zero */
+            break;
+        case FE_MANY_LOADS:
+            out.loc.nloads = AC_ELF_MAX_LOADS + 1;
             break;
         case FE_SHORT:
             if (write(sv[1], &out, sizeof(out) - 8) < 0)
@@ -4233,6 +4250,10 @@ static void test_elf_worker_exchange(void)
         { FE_BAD_ORDER, "ELF reply with file_off at seg_end is a worker failure" },
         { FE_OFF_BELOW_SEG, "ELF reply with file_off below seg_off is a worker failure" },
         { FE_NOTFOUND_FIELDS, "ELF no-match reply carrying fields is a worker failure" },
+        { FE_NO_OWN_LOAD, "ELF reply without the symbol's segment in its list is a worker failure" },
+        { FE_OWN_SHIFTED, "ELF reply that has it somewhere else is a worker failure" },
+        { FE_EMPTY_LOAD, "ELF reply with an empty segment is a worker failure" },
+        { FE_MANY_LOADS, "ELF reply with more segments than fit is a worker failure" },
     };
     struct ac_elf_loc loc;
     uint64_t size = 0;
@@ -4250,7 +4271,8 @@ static void test_elf_worker_exchange(void)
     CHECK(peer_ok, "ELF request: one exact packet, the symbol, and one "
           "regular-file descriptor via SCM_RIGHTS");
     CHECK(rc == 0 && loc.file_off == 0x1010 && loc.seg_off == 0x1000 &&
-          loc.seg_end == 0x2000 && size == 17,
+          loc.seg_end == 0x2000 && loc.nloads == 1 &&
+          loc.load[0].end == 0x2000 && size == 17,
           "valid ELF found reply fills loc and size");
 
     rc = run_fake_elf(FE_NOTFOUND, fd, &loc, &size, &err, &peer_ok);
@@ -5824,6 +5846,512 @@ out:
         }
 }
 
+/* ---- The render-hook check, on a library mapped into a child. ---- */
+
+#define ELF_SYMBOL "eglSwapBuffers"
+
+/* The code is at one place in the file and at another in memory, as lld and
+ * mold lay libraries out. Multiples of the page size. */
+#define ELF_TEXT_OFF  0x10000
+#define ELF_TEXT_ADDR 0x30000
+#define ELF_TEXT_LEN  0x30000
+#define ELF_SYM_TEXT  0x10234           /* in the middle page(s) of the text */
+#define ELF_SYM_OFF   (ELF_TEXT_OFF + ELF_SYM_TEXT)
+#define ELF_SYM_ADDR  (ELF_TEXT_ADDR + ELF_SYM_TEXT)
+
+/* A file with just enough in it for elf_find_symbol_offset(). */
+struct tiny_elf {
+    Elf64_Ehdr eh;
+    Elf64_Shdr sh[4];           /* null, .dynsym, .dynstr, .shstrtab */
+    Elf64_Phdr ph[2];
+    Elf64_Sym sym[2];
+    char dynstr[32];
+    char shstrtab[32];
+};
+
+static void tiny_elf_init(struct tiny_elf *e)
+{
+    memset(e, 0, sizeof(*e));
+    memcpy(e->eh.e_ident, ELFMAG, SELFMAG);
+    e->eh.e_ident[EI_CLASS] = ELFCLASS64;
+    e->eh.e_ident[EI_DATA] = ELFDATA2LSB;
+    e->eh.e_shentsize = sizeof(Elf64_Shdr);
+    e->eh.e_shnum = 4;
+    e->eh.e_shstrndx = 3;
+    e->eh.e_shoff = offsetof(struct tiny_elf, sh);
+    e->eh.e_phentsize = sizeof(Elf64_Phdr);
+    e->eh.e_phnum = 2;
+    e->eh.e_phoff = offsetof(struct tiny_elf, ph);
+    e->ph[0].p_type = PT_LOAD;
+    e->ph[0].p_flags = PF_R;
+    e->ph[0].p_filesz = ELF_TEXT_OFF;
+    e->ph[1].p_type = PT_LOAD;
+    e->ph[1].p_flags = PF_R | PF_X;
+    e->ph[1].p_offset = ELF_TEXT_OFF;
+    e->ph[1].p_vaddr = ELF_TEXT_ADDR;
+    e->ph[1].p_filesz = ELF_TEXT_LEN;
+    memcpy(e->shstrtab, "\0.dynsym\0.dynstr", 17);
+    strcpy(e->dynstr + 1, ELF_SYMBOL);
+    e->sh[1].sh_name = 1;
+    e->sh[1].sh_type = SHT_DYNSYM;
+    e->sh[1].sh_offset = offsetof(struct tiny_elf, sym);
+    e->sh[1].sh_size = sizeof(e->sym);
+    e->sh[1].sh_entsize = sizeof(Elf64_Sym);
+    e->sh[2].sh_name = 9;
+    e->sh[2].sh_type = SHT_STRTAB;
+    e->sh[2].sh_offset = offsetof(struct tiny_elf, dynstr);
+    e->sh[2].sh_size = sizeof(e->dynstr);
+    e->sh[3].sh_type = SHT_STRTAB;
+    e->sh[3].sh_offset = offsetof(struct tiny_elf, shstrtab);
+    e->sh[3].sh_size = sizeof(e->shstrtab);
+    e->sym[1].st_name = 1;
+    e->sym[1].st_value = ELF_SYM_ADDR;
+    e->sym[1].st_size = 17;
+}
+
+/* An open memory file holding buf[0..len), extended with zeros to `size`. */
+static int elf_file(const void *buf, size_t len, off_t size)
+{
+    int fd = memfd_create("ac_elf", MFD_CLOEXEC);
+
+    if (fd >= 0 && (write(fd, buf, len) != (ssize_t)len ||
+                    (size > (off_t)len && ftruncate(fd, size) != 0))) {
+        close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+static int elf_lookup(const void *buf, size_t len)
+{
+    struct ac_elf_loc loc;
+    uint64_t size;
+    int fd = elf_file(buf, len, 0), rc;
+
+    if (fd < 0)
+        return -99;
+    rc = elf_find_symbol_offset(fd, ELF_SYMBOL, &loc, &size);
+    close(fd);
+    return rc;
+}
+
+/* Where a symbol's code is in the file, by the program headers. */
+static void test_elf_translation(void)
+{
+    struct ac_elf_loc loc = { 0 };
+    struct tiny_elf e;
+    uint64_t size = 0;
+    int fd;
+
+    tiny_elf_init(&e);
+    fd = elf_file(&e, sizeof(e), 0);
+    CHECK(fd >= 0 && elf_find_symbol_offset(fd, ELF_SYMBOL, &loc, &size) == 0 &&
+          loc.file_off == ELF_SYM_OFF && loc.seg_off == ELF_TEXT_OFF &&
+          loc.seg_end == ELF_TEXT_OFF + ELF_TEXT_LEN && size == 17,
+          "a symbol's address is translated to its place in the file");
+    CHECK(loc.nloads == 2 && loc.load[0].off == 0 &&
+          loc.load[0].end == ELF_TEXT_OFF &&
+          loc.load[0].shift == (uint64_t)ELF_TEXT_OFF - ELF_TEXT_ADDR &&
+          loc.load[1].off == ELF_TEXT_OFF && loc.load[1].shift == 0 &&
+          loc.load[1].end == ELF_TEXT_OFF + ELF_TEXT_LEN,
+          "and its segments are listed, with their distance from its own");
+    close(fd);
+
+    /* One segment for the code and the rest for data. */
+    {
+        struct {
+            struct tiny_elf e;
+            Elf64_Phdr ph[AC_ELF_MAX_LOADS + 1];
+        } many;
+        int i;
+
+        tiny_elf_init(&many.e);
+        many.e.eh.e_phoff = sizeof(many.e);
+        for (i = 0; i <= AC_ELF_MAX_LOADS; i++)
+            many.ph[i] = many.e.ph[i == 0];
+        many.e.eh.e_phnum = AC_ELF_MAX_LOADS;
+        CHECK(elf_lookup(&many, sizeof(many)) == 0,
+              "one in a file with as many loaded segments as fit is found");
+        many.e.eh.e_phnum++;
+        CHECK(elf_lookup(&many, sizeof(many)) == -1,
+              "but not with one more");
+    }
+}
+
+#define HOOK_MAX_VMAS 512
+
+static char hook_dir[PATH_MAX];         /* the libraries, and the links below */
+static int hook_lib_fd = -1;            /* the real library */
+static struct ac_vma_info hook_vmas[HOOK_MAX_VMAS];
+static unsigned int hook_n_vmas;
+static int hook_truncated;              /* report a cut-off snapshot */
+static unsigned int hook_get_fails_at;  /* a SCAN_GET index, or 0 */
+
+/* map_files needs CAP_SYS_ADMIN, which this test doesn't have. A directory of
+ * links in its form stands in for it. The library is linked by descriptor, as
+ * its path may name another file by now. */
+static void hook_link(int pid, const struct ac_vma_info *vi)
+{
+    char link[PATH_MAX + 128], target[AC_VMA_PATH + 32];
+    struct stat st;
+
+    if (hook_lib_fd >= 0 && fstat(hook_lib_fd, &st) == 0 &&
+        st.st_ino == vi->inode)
+        snprintf(target, sizeof(target), "/proc/self/fd/%d", hook_lib_fd);
+    else
+        snprintf(target, sizeof(target), "%s", vi->path);
+    snprintf(link, sizeof(link), "%s/%d/map_files/%llx-%llx", hook_dir, pid,
+             vi->start, vi->end);
+    unlink(link);
+    if (symlink(target, link) != 0)
+        perror("symlink");
+}
+
+/* What the module reports, from /proc/<pid>/maps. */
+static int hook_snapshot(int pid)
+{
+    char path[PATH_MAX + 64], line[PATH_MAX + 128];
+    FILE *f;
+
+    snprintf(path, sizeof(path), "%s/%d", hook_dir, pid);
+    mkdir(path, 0700);
+    snprintf(path, sizeof(path), "%s/%d/map_files", hook_dir, pid);
+    mkdir(path, 0700);
+    hook_n_vmas = 0;
+    snprintf(path, sizeof(path), "/proc/%d/maps", pid);
+    f = fopen(path, "r");
+    if (!f)
+        return -1;
+    while (hook_n_vmas < HOOK_MAX_VMAS && fgets(line, sizeof(line), f)) {
+        struct ac_vma_info *vi = &hook_vmas[hook_n_vmas++];
+        char perms[8];
+        int at = 0;
+
+        memset(vi, 0, sizeof(*vi));
+        line[strcspn(line, "\n")] = '\0';
+        if (sscanf(line, "%llx-%llx %7s %llx %*s %llu %n", &vi->start,
+                   &vi->end, perms, &vi->offset, &vi->inode, &at) < 5) {
+            fclose(f);
+            return -1;
+        }
+        if (perms[1] == 'w')
+            vi->flags |= AC_VM_WRITE;
+        if (perms[2] == 'x')
+            vi->flags |= AC_VM_EXEC;
+        if (line[at] == '/') {
+            vi->is_file = 1;
+            snprintf(vi->path, sizeof(vi->path), "%.*s",
+                     (int)sizeof(vi->path) - 1, line + at);
+            hook_link(pid, vi);
+        }
+    }
+    fclose(f);
+    return 0;
+}
+
+static int hook_ioctl(unsigned long req, void *arg)
+{
+    if (req == AC_IOCTL_SCAN_BEGIN) {
+        struct ac_scan_begin *b = arg;
+
+        if (hook_snapshot(b->pid) != 0 ||
+            ac_proc_start_time(b->pid, &b->starttime) != 0)
+            return -1;
+        b->n_vmas = hook_n_vmas;
+        b->truncated = (unsigned int)hook_truncated;
+        return 0;
+    }
+    if (req == AC_IOCTL_SCAN_GET) {
+        struct ac_scan_get *g = arg;
+
+        if (g->index < hook_n_vmas &&
+            (!hook_get_fails_at || g->index < hook_get_fails_at)) {
+            g->vma = hook_vmas[g->index];
+            return 0;
+        }
+        errno = EINVAL;
+        return -1;
+    }
+    if (req == AC_IOCTL_SCAN_END)
+        return 0;
+    errno = ENOTTY;
+    return -1;
+}
+
+/* What the child does with the library. */
+#define HOOK_PATCH      0x0001          /* change the function */
+#define HOOK_DECOY_RO   0x0002          /* a clean copy, mapped lower */
+#define HOOK_DECOY_X    0x0004          /* the same, executable */
+#define HOOK_DECOY_EVIL 0x0008          /* the same, of libEGL.so.evil */
+#define HOOK_ANON       0x0010          /* its page is an anonymous copy */
+#define HOOK_STRAY      0x0020          /* one other page elsewhere, next to
+                                         * memory that isn't the library's */
+#define HOOK_FLOOD      0x0040          /* more mappings than are tracked */
+#define HOOK_NO_LIB     0x0080          /* only decoys */
+#define HOOK_DELETED    0x0100          /* the file is unlinked */
+#define HOOK_REPLACED   0x0200          /* its path has the patched file */
+#define HOOK_STRAY_LEFT 0x0800          /* as HOOK_STRAY, with the text's first
+                                         * page before the other memory */
+#define HOOK_COPY_NEXT  0x1000          /* a clean executable copy on the other
+                                         * side of that memory */
+#define HOOK_HEADER     0x2000          /* the file's first segment too, in its
+                                         * place, with memory up to the text */
+#define HOOK_HEADER_OFF 0x4000          /* the same, one page too low */
+#define HOOK_ANON_START 0x8000          /* the text's first page is anonymous */
+
+static unsigned char *hook_map_text(unsigned char *at, int fd, int prot)
+{
+    unsigned char *p = mmap(at, ELF_TEXT_LEN, prot, MAP_PRIVATE | MAP_FIXED,
+                            fd, ELF_TEXT_OFF);
+
+    return p == MAP_FAILED ? NULL : p;
+}
+
+/* Returns 0 once the address space is as `what` says. */
+static int hook_child_setup(int what, int fd, int evil_fd)
+{
+    const size_t page = 0x10000;        /* the largest there is */
+    unsigned char *area, *text, *code;
+    int i;
+
+    /* Room for everything, with gaps in between. */
+    area = mmap(NULL, 0x1000000, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (area == MAP_FAILED)
+        return -1;
+    area = (unsigned char *)(((uintptr_t)area + page) & ~(uintptr_t)(page - 1));
+    if ((what & HOOK_DECOY_RO) && !hook_map_text(area, fd, PROT_READ))
+        return -1;
+    if ((what & HOOK_DECOY_X) &&
+        !hook_map_text(area + 0x40000, fd, PROT_READ | PROT_EXEC))
+        return -1;
+    if ((what & HOOK_DECOY_EVIL) &&
+        !hook_map_text(area + 0x80000, evil_fd, PROT_READ | PROT_EXEC))
+        return -1;
+    for (i = 0; (what & HOOK_FLOOD) && i <= AC_RENDER_MAX_MAPS; i++)
+        if (!hook_map_text(area + 0x200000 + i * 0x40000, fd,
+                           PROT_READ | PROT_EXEC))
+            return -1;
+    if (what & (HOOK_STRAY | HOOK_STRAY_LEFT)) {
+        /* One page of the text, and next to it, where that page says the
+         * function is, something else. Then a gap, or a whole copy. */
+        unsigned char *other = area + 0x100000;
+        int left = (what & HOOK_STRAY_LEFT) != 0;
+
+        if (mmap(other, page, PROT_READ | PROT_WRITE,
+                 MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) == MAP_FAILED)
+            return -1;
+        memset(other, 0xcc, page);
+        if (mmap(left ? other - page : other + page, page,
+                 PROT_READ | PROT_EXEC, MAP_PRIVATE | MAP_FIXED, fd,
+                 ELF_TEXT_OFF + (left ? 0 : 2 * page)) == MAP_FAILED)
+            return -1;
+        if ((what & HOOK_COPY_NEXT) &&
+            !hook_map_text(left ? other + page : other - ELF_TEXT_LEN, fd,
+                           PROT_READ | PROT_EXEC))
+            return -1;
+    }
+    if (what & HOOK_NO_LIB)
+        return 0;
+    text = hook_map_text(area + 0x800000, fd, PROT_READ | PROT_EXEC);
+    if (!text)
+        return -1;
+    code = text + ELF_SYM_TEXT;
+    if (what & (HOOK_HEADER | HOOK_HEADER_OFF)) {
+        /* The rest up to the text stays as it is: memory without access. */
+        unsigned char *at = text - ELF_TEXT_ADDR;
+
+        if (what & HOOK_HEADER_OFF)
+            at -= page;
+        if (mmap(at, ELF_TEXT_OFF, PROT_READ, MAP_PRIVATE | MAP_FIXED, fd,
+                 0) == MAP_FAILED)
+            return -1;
+    }
+    if ((what & HOOK_ANON_START) &&
+        mmap(text, page, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED,
+             -1, 0) == MAP_FAILED)
+        return -1;
+    if (what & HOOK_ANON) {
+        unsigned char *copy = malloc(page);
+
+        if (!copy)
+            return -1;
+        memcpy(copy, text + page, page);
+        if (mmap(text + page, page, PROT_READ | PROT_WRITE,
+                 MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) == MAP_FAILED)
+            return -1;
+        memcpy(text + page, copy, page);
+        free(copy);
+    }
+    if (what & HOOK_PATCH) {
+        if (mprotect(text + page, page, PROT_READ | PROT_WRITE) != 0)
+            return -1;
+        code[4] ^= 0xff;
+    }
+    return mprotect(text + page, page, PROT_READ | PROT_EXEC);
+}
+
+/* A library, with `patched` code or not. Returns its descriptor. */
+static int hook_library(const char *name, int patched)
+{
+    unsigned char *text = malloc(ELF_TEXT_LEN);
+    char path[PATH_MAX + 32];
+    struct tiny_elf e;
+    size_t i;
+    int fd, ok;
+
+    if (!text)
+        return -1;
+    for (i = 0; i < ELF_TEXT_LEN; i++)
+        text[i] = (unsigned char)(i * 7 + (i >> 8));
+    if (patched)
+        text[ELF_SYM_TEXT + 4] ^= 0xff;
+    tiny_elf_init(&e);
+    snprintf(path, sizeof(path), "%s/%s", hook_dir, name);
+    unlink(path);
+    fd = open(path, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0700);
+    ok = fd >= 0 && write(fd, &e, sizeof(e)) == (ssize_t)sizeof(e) &&
+         pwrite(fd, text, ELF_TEXT_LEN, ELF_TEXT_OFF) == ELF_TEXT_LEN;
+    free(text);
+    if (!ok && fd >= 0) {
+        close(fd);
+        fd = -1;
+    }
+    return fd;
+}
+
+/* The daemon's verdict on eglSwapBuffers in a child like that. */
+static int hook_status(int what)
+{
+    int statuses[AC_RENDER_APIS_COUNT], i, p[2], evil_fd, rc = -100;
+    char libpaths[AC_RENDER_APIS_COUNT][AC_VMA_PATH];
+    char path[PATH_MAX + 32];
+    char byte;
+    pid_t pid;
+
+    hook_lib_fd = hook_library("libEGL.so.1", 0);
+    evil_fd = hook_library("libEGL.so.evil", 0);
+    if (hook_lib_fd < 0 || evil_fd < 0 || pipe2(p, O_CLOEXEC) != 0)
+        return -100;
+    pid = fork();
+    if (pid == 0) {
+        if (hook_child_setup(what, hook_lib_fd, evil_fd) != 0 ||
+            write(p[1], "R", 1) != 1)
+            _exit(1);
+        for (;;)
+            pause();
+    }
+    close(p[1]);
+    if (pid > 0 && read(p[0], &byte, 1) == 1) {
+        snprintf(path, sizeof(path), "%s/libEGL.so.1", hook_dir);
+        if (what & HOOK_DELETED)
+            unlink(path);
+        if (what & HOOK_REPLACED)
+            close(hook_library("libEGL.so.1", 1));
+        render_hook_statuses_for(pid, 0, statuses, libpaths);
+        for (i = 0; i < (int)AC_RENDER_APIS_COUNT; i++)
+            if (strcmp(AC_RENDER_APIS[i].symbol, ELF_SYMBOL) == 0)
+                rc = statuses[i];
+    }
+    close(p[0]);
+    close(hook_lib_fd);
+    close(evil_fd);
+    hook_lib_fd = -1;
+    if (pid > 0) {
+        kill(pid, SIGKILL);
+        waitpid(pid, NULL, 0);
+    }
+    return rc;
+}
+
+static int remove_entry(const char *path, const struct stat *st, int type,
+                        struct FTW *ftw)
+{
+    (void)st;
+    (void)type;
+    (void)ftw;
+    return remove(path);
+}
+
+/* The sandboxed worker has its own tests; this parses here. */
+static int hook_find_symbol(int fd, const char *symbol, struct ac_elf_loc *loc,
+                            uint64_t *size_out)
+{
+    return elf_find_symbol_offset(fd, symbol, loc, size_out);
+}
+
+static void test_elf_hooks(void)
+{
+    static const struct {
+        int what;
+        int want;
+        const char *msg;
+    } cases[] = {
+        { HOOK_PATCH, 1, "a patched one is found" },
+        { HOOK_PATCH | HOOK_DECOY_RO, 1,
+          "a clean copy mapped lower doesn't hide it" },
+        { HOOK_PATCH | HOOK_DECOY_X, 1, "nor an executable one" },
+        { HOOK_PATCH | HOOK_DECOY_EVIL, 1,
+          "nor a file whose name only starts the same" },
+        { HOOK_PATCH | HOOK_ANON, 1,
+          "a patched anonymous copy of its page is found" },
+        { HOOK_ANON, 0, "an unpatched one is clean" },
+        { HOOK_STRAY, 0,
+          "another page of the library next to other memory is no hook" },
+        { HOOK_PATCH | HOOK_STRAY, 1, "and hides none" },
+        { HOOK_STRAY | HOOK_COPY_NEXT, 0,
+          "nor with a clean copy on that memory's other side" },
+        { HOOK_STRAY_LEFT | HOOK_COPY_NEXT, 0, "nor the other way around" },
+        { HOOK_STRAY | HOOK_COPY_NEXT | HOOK_PATCH, 1, "and they hide none" },
+        { HOOK_PATCH | HOOK_ANON | HOOK_ANON_START | HOOK_HEADER, 1,
+          "a hook is found in a hole that starts after another segment" },
+        { HOOK_PATCH | HOOK_ANON | HOOK_ANON_START | HOOK_HEADER_OFF, -1,
+          "but one that isn't in its place bounds no hole" },
+        { HOOK_FLOOD, -1, "too many mappings are inconclusive" },
+        { HOOK_NO_LIB, -2, "without the library it is not loaded" },
+        { HOOK_NO_LIB | HOOK_DECOY_EVIL, -2,
+          "nor with only a file that can't be it" },
+        { HOOK_NO_LIB | HOOK_DECOY_RO, -1,
+          "without executable mappings of it there is nothing to compare" },
+        { HOOK_DELETED, 0, "an unlinked library is checked" },
+        { HOOK_PATCH | HOOK_DELETED, 1, "and a hook in it found" },
+        { HOOK_REPLACED, 0, "a file put in its place is not read" },
+        { HOOK_PATCH | HOOK_REPLACED, 1, "so it can't match a hook" },
+    };
+    size_t i;
+
+    strcpy(hook_dir, "/tmp/ac_render_XXXXXX");
+    if (!mkdtemp(hook_dir)) {
+        CHECK(0, "a directory for the libraries");
+        return;
+    }
+    g_map_files_root = hook_dir;
+    g_elf_worker_find_fn = hook_find_symbol;
+    g_test_ioctl = hook_ioctl;
+
+    CHECK(hook_status(0) == 0, "an unpatched present function is clean");
+    for (i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        int got = hook_status(cases[i].what);
+
+        if (got != cases[i].want)
+            fprintf(stderr, "  wanted %d, got %d\n", cases[i].want, got);
+        CHECK(got == cases[i].want, cases[i].msg);
+    }
+    hook_truncated = 1;
+    CHECK(hook_status(0) == -1 && hook_status(HOOK_NO_LIB) == -1,
+          "a cut-off list of mappings is inconclusive");
+    CHECK(hook_status(HOOK_PATCH) == 1, "but what it has is checked");
+    hook_truncated = 0;
+    hook_get_fails_at = 1;
+    CHECK(hook_status(HOOK_NO_LIB) == -1,
+          "and so is one that can't be read to the end");
+    hook_get_fails_at = 0;
+
+    g_test_ioctl = NULL;
+    g_elf_worker_find_fn = ac_elf_worker_find_symbol;
+    g_map_files_root = "/proc";
+    nftw(hook_dir, remove_entry, 16, FTW_DEPTH | FTW_PHYS);
+}
+
 int main(int argc, char **argv)
 {
     char ts[32];
@@ -5852,6 +6380,8 @@ int main(int argc, char **argv)
     test_worker_recv_fd();
     test_elf_render_policy();
     test_render_pass_pid_reuse();
+    test_elf_translation();
+    test_elf_hooks();
     test_env_worker_request();
     test_env_worker_exchange();
     test_environ_index_matches_linear();
