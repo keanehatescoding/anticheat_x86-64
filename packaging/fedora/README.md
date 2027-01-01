@@ -16,12 +16,13 @@ rpmbuild -ba hypranticheat.spec
 tag-pinned GitHub release tarball the AUR `PKGBUILD` uses — this only
 resolves once the version in the spec is actually tagged upstream (see
 `RELEASING.md`). To build before a tag exists, generate a local tarball
-the same way the AUR README describes for testing:
+the same way the AUR README describes for testing. Run both commands from the
+root of the repository:
 
 ```sh
 git archive --format=tar --prefix=anticheat_x86-64-<version>/ HEAD \
     | gzip > ~/rpmbuild/SOURCES/v<version>.tar.gz
-rpmbuild -ba hypranticheat.spec
+rpmbuild -ba packaging/fedora/hypranticheat.spec
 ```
 
 ## Split package

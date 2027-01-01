@@ -951,6 +951,75 @@ Its script is `/usr/lib/hypranticheat-server/ac_server.py` and its database
 is in `/var/lib/hypranticheat-server/`; use those paths in an `ExecStart=`
 override, e.g. to add `--trust-proxy`.
 
+To move from a manual install to the package, install the package, then run
+the commands below before you start its service. The old unit in
+`/etc/systemd/system` would otherwise be used instead of the package's, and
+the package starts with an empty database. Your keys in
+`/etc/anticheat/ac_server.env` still apply: if the package manager asks, keep
+your version. You need the `sqlite3` CLI. Look up the `--db` path the old
+service uses with `systemctl cat ac_server`, and if it isn't
+`/var/lib/anticheat/ac_server.db`, change that path in the commands. Without a
+`--db`, it is `ac_server.db`. Write a relative path as an absolute one: it
+starts at the unit's `WorkingDirectory`, which is `/var/lib/anticheat` in the
+unit from this repository.
+
+The copy replaces any database the package already has. Removing the package
+doesn't delete its database, so if you used the package before, check for one
+and save it first, to look up bans that are only in there:
+
+```sh
+sudo sqlite3 /var/lib/hypranticheat-server/ac_server.db ".backup /root/ac_server.before-move.db"
+```
+
+The commands are chained so that a failed copy leaves the old unit in place.
+The last step but one moves that unit to `/root/ac_server.service.manual`, so
+any settings you changed in it aren't lost:
+
+```sh
+sudo test -f /var/lib/anticheat/ac_server.db &&
+sudo systemctl disable --now ac_server &&
+sudo install -d -m 0700 -o anticheat -g anticheat /var/lib/hypranticheat-server &&
+sudo sqlite3 /var/lib/anticheat/ac_server.db ".backup /var/lib/hypranticheat-server/ac_server.db" &&
+sudo chown anticheat:anticheat /var/lib/hypranticheat-server/ac_server.db &&
+sudo mv /etc/systemd/system/ac_server.service /root/ac_server.service.manual &&
+sudo systemctl daemon-reload
+```
+
+If a command fails, don't go on to the steps below. If it was the last one, the
+old unit has already been moved, so put it back first:
+
+```sh
+sudo mv /root/ac_server.service.manual /etc/systemd/system/ac_server.service &&
+sudo systemctl daemon-reload
+```
+
+Then start the old service again with `sudo systemctl enable --now ac_server`,
+fix the cause, and run this block of commands again. Don't repeat the command
+before it: the package's database may by now be a copy of the old one, and would
+overwrite the one you saved.
+
+If you had edited the old unit itself, e.g. its `--host` or `--port`, put those
+settings in an override with `sudo systemctl edit ac_server`. The package's
+unit has the defaults, so without this the server only listens on
+`127.0.0.1:8787`. To change `ExecStart=`, put an empty `ExecStart=` line before
+the new one, and use the package's script and `--db` paths, given above.
+
+If you have overrides in `/etc/systemd/system/ac_server.service.d/`, change
+the script and `--db` paths in them to the package's, given above, and run
+`sudo systemctl daemon-reload` again.
+
+If your settings put a `--unix-socket` in `/var/lib/anticheat`, move it: the
+package's unit can't write there. Add `RuntimeDirectory=ac_server` under
+`[Service]` in the override, which makes systemd create `/run/ac_server` for the
+server, and use `--unix-socket /run/ac_server/ac_server.sock`. Don't put it in
+`/var/lib/hypranticheat-server`, which only root and the server can enter. Then
+change `AC_REPORT_URL` in the socket's clients and restart them once the server
+runs.
+
+Finally, run `sudo systemctl enable --now ac_server`. Also change any scheduled
+backup to the package's command under "Backups" below, or it will keep copying
+the old database.
+
 **TLS.** There's no TLS in `ac_server.py` itself (see "No TLS" above) —
 put a reverse proxy in front for anything beyond localhost/LAN and pass
 `--trust-proxy` with `--trusted-proxy-cidr` covering that proxy, so rate
@@ -1033,7 +1102,8 @@ it won't create one. Run the `sqlite3` line as the `anticheat` user (or
 root) from cron/a systemd timer
 once the directory's in place; WAL mode (already enabled — see
 `Store._connect()`) means this doesn't block concurrent reads/writes
-while it runs.
+while it runs. In a crontab, write the date as
+`$(date +\%F)`: cron ends the command at a `%` without a backslash.
 
 `server/test_server.sh` exercises the full server (report → review → ban
 → query → unban → query) with no root and no kernel module, and CI runs
@@ -1276,7 +1346,9 @@ module and real Secure Boot enrollment are not tested there.
 
 If the kernel headers were missing at install time, DKMS builds the module
 later, and with it the signing key. To enroll the key after that, run
-`sudo /usr/lib/hypranticheat/dkms-helper.sh enroll-mok`.
+`sudo /usr/lib/hypranticheat/dkms-helper.sh enroll-mok`. A kernel built
+without module signing gets an unsigned module and no key is created. Without
+a key, the command does nothing.
 
 ### SteamOS / Steam Deck / other immutable distros
 
