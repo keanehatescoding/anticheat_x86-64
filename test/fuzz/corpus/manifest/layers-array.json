@@ -1,0 +1,1 @@
+{"file_format_version": "1.1.2", "layers": [{"name": "VK_LAYER_EXAMPLE_overlay", "library_path": "/tmp/x.so", "disable_environment": {"REAL": "1"}}]}

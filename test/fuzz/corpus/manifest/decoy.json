@@ -1,0 +1,1 @@
+{"x": {"disable_environment": {"DECOY": "1"}}, "layer": {"name": "VK_LAYER_EXAMPLE_overlay", "library_path": "/tmp/x.so", "disable_environment": {"REAL": "1"}}}

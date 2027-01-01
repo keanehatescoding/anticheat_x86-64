@@ -389,11 +389,134 @@ static void test_resolve_pid_home(void)
     }
 }
 
+#define T_NAME    "\"name\":\"VK_LAYER_T\""
+#define T_LIB     "\"library_path\":\"/t.so\""
+#define T_LAYER   T_NAME "," T_LIB
+#define T_DIS(v)  "\"disable_environment\":{\"" v "\":\"1\"}"
+#define T_K50     "KKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKK"
+#define T_K255    T_K50 T_K50 T_K50 T_K50 T_K50 "KKKKK"
+
+/* One manifest, through both parse paths.  honoured is the variable that must
+ * be looked up.  When it is NULL a variable is declared but must be unproven,
+ * so that the layer stays listed. */
+static void check_disable_variable(const char *what, const char *json,
+                                   size_t len, const char *honoured)
+{
+    struct ac_implicit_layer l;
+    struct ac_vklayer_wire_out out;
+    char msg[160];
+
+    snprintf(msg, sizeof(msg), "disable variable %s (monolithic): %s",
+             honoured ? "honoured" : "unproven", what);
+    CHECK(ac_layer_from_manifest_monolithic(json, len, &l) == 1 &&
+          strcmp(l.disable_env, honoured ? honoured : "") == 0 &&
+          !(l.flags & AC_LAYER_DISABLE_UNPROVEN) == (honoured != NULL), msg);
+    ac_vklayer_worker_handle(json, len, 0, &out);
+    snprintf(msg, sizeof(msg), "disable variable %s (worker): %s",
+             honoured ? "honoured" : "unproven", what);
+    CHECK(out.status == 1 && out.disable_environment == 1 &&
+          (!honoured || strcmp(out.disable_env, honoured) == 0) &&
+          !(out.reserved & AC_VKLAYER_FLAG_DISABLE_ENV_UNTRUSTED) ==
+              (honoured != NULL) &&
+          ac_vklayer_output_valid(&out, 0), msg);
+}
+
+/* A manifest can't make the daemon look up another disable variable than the
+ * loader does, which would hide its layer. */
+static void test_disable_variable(void)
+{
+    static const struct {
+        const char *what, *json, *honoured;
+    } t[] = {
+        { "a plain one", "{\"layer\":{" T_LAYER "," T_DIS("OFF") "}}", "OFF" },
+        { "one before the name", "{\"layer\":{" T_DIS("OFF") "," T_LAYER "}}",
+          "OFF" },
+        { "one in a \"layers\" array", "{\"file_format_version\":\"1.1.2\","
+          "\"layers\" : [ {" T_LAYER " , " T_DIS("OFF") " } ] }", "OFF" },
+        { "one among other fields", "{\"file_format_version\":\"1.0.0\","
+          "\"layer\":{\"description\":\"a \\\"b\\\" {[\",\"functions\":{"
+          "\"name\":\"x\"},\"instance_extensions\":[{\"name\":\"y\"}]," T_LAYER
+          ",\"enable_environment\":{\"ON\":\"1\"}," T_DIS("OFF") "}}", "OFF" },
+        { "255 bytes", "{\"layer\":{" T_LAYER "," T_DIS(T_K255) "}}", T_K255 },
+        { "the first of two variables", "{\"layer\":{" T_LAYER ","
+          "\"disable_environment\":{\"OFF\":\"1\",\"B\":\"1\"}}}", "OFF" },
+        { "anything after the end is ignored", "{\"layer\":{" T_LAYER ","
+          T_DIS("OFF") "}}{" T_DIS("SET") "}", "OFF" },
+
+        { "256 bytes", "{\"layer\":{" T_LAYER "," T_DIS(T_K255 "K") "}}", NULL },
+        { "an escape", "{\"layer\":{" T_LAYER "," T_DIS("X\\u0041") "}}", NULL },
+        { "an escaped member name", "{\"layer\":{" T_LAYER ","
+          "\"disable\\u005fenvironment\":{\"OFF\":\"1\"}," T_DIS("SET") "}}",
+          NULL },
+        /* To the loader, a NUL ends the name and a bad \u escape is one. */
+        { "a member name with a NUL escape", "{\"layer\":{" T_LAYER ","
+          "\"disable_environment\\u0000x\":{\"OFF\":\"1\"}}}", NULL },
+        { "a member name with a malformed \\u escape", "{\"layer\":{" T_LAYER
+          ",\"disable_environment\\u00zz\":{\"OFF\":\"1\"}}}", NULL },
+        { "one in an object before the layer", "{\"x\":{" T_DIS("SET") "},"
+          "\"layer\":{" T_LAYER "," T_DIS("OFF") "}}", NULL },
+        { "one in an object after the layer", "{\"layer\":{" T_LAYER "},"
+          "\"x\":{" T_DIS("SET") "}}", NULL },
+        { "one deeper in the layer", "{\"layer\":{\"x\":{" T_DIS("SET") "},"
+          T_LAYER "}}", NULL },
+        { "one outside the layer", "{" T_DIS("SET") ",\"layer\":{" T_LAYER "}}",
+          NULL },
+        { "a repeated one", "{\"layer\":{" T_LAYER "," T_DIS("OFF") ","
+          T_DIS("SET") "}}", NULL },
+        { "one repeated in another case", "{\"layer\":{" T_LAYER ","
+          "\"Disable_Environment\":{\"OFF\":\"1\"}," T_DIS("SET") "}}", NULL },
+        { "a second layer in the array", "{\"layers\":[{" T_LAYER "},{"
+          T_LAYER "," T_DIS("SET") "}]}", NULL },
+        { "a repeated \"layer\"", "{\"layer\":{" T_LAYER "},\"layer\":{"
+          T_DIS("SET") "}}", NULL },
+        { "\"layers\" that is an object", "{\"layers\":{\"a\":{" T_LAYER ","
+          T_DIS("SET") "}}}", NULL },
+        { "both \"layer\" and \"layers\"", "{\"layer\":{" T_LAYER ","
+          T_DIS("SET") "},\"layers\":[]}", NULL },
+        { "one only in another case", "{\"layer\":{" T_LAYER ","
+          "\"DISABLE_environment\":{\"OFF\":\"1\"}}}", NULL },
+        { "a repeated name", "{\"layer\":{" T_NAME "," T_LAYER ","
+          T_DIS("SET") "}}", NULL },
+        { "a name with an escape", "{\"layer\":{\"name\":\"A\\u0042\"," T_LIB
+          "," T_DIS("SET") "}}", NULL },
+        { "a manifest cut short", "{\"layer\":{" T_LAYER "," T_DIS("SET") "}",
+          NULL },
+    };
+    /* The loader's whitespace includes bytes that isspace() doesn't. */
+    static const char ctrl[] = "{\"layer\"\001:\002{" T_LAYER ","
+        "\"disable_environment\"\003:{\"OFF\"\004:\"1\"}}}";
+    /* The same around the fields of a manifest that isn't plain. */
+    static const char ctrl_odd[] = "{\"layer\":{\"name\"\001:\002\"VK_LAYER_T\","
+        "\"library_path\"\003:\004\"/t.so\"," T_DIS("X\\u0041") "}}";
+    static const char nul[] = "{\"layer\":{" T_LAYER "," T_DIS("SET") "}}";
+    static const char none[] = "{\"layers\":[{" T_LAYER "},{" T_LAYER "}]}";
+    static const char quote[] = "{\"layer\":{\"q\\\""
+        "disable_environment\":{\"SET\":\"1\"}," T_LAYER "}}";
+    struct ac_implicit_layer l;
+    size_t i;
+
+    for (i = 0; i < sizeof(t) / sizeof(t[0]); i++)
+        check_disable_variable(t[i].what, t[i].json, strlen(t[i].json),
+                               t[i].honoured);
+    check_disable_variable("control characters between tokens", ctrl,
+                           sizeof(ctrl) - 1, "OFF");
+    check_disable_variable("control characters in a manifest with an escape",
+                           ctrl_odd, sizeof(ctrl_odd) - 1, NULL);
+    check_disable_variable("a NUL byte", nul, sizeof(nul), NULL);
+    CHECK(ac_layer_from_manifest_monolithic(none, sizeof(none) - 1, &l) == 1 &&
+          !l.flags, "an unusual manifest with no disable variable is proven");
+    /* This member's name is q"disable_environment, not the one we want. */
+    CHECK(ac_layer_from_manifest_monolithic(quote, sizeof(quote) - 1,
+                                            &l) == 1 &&
+          !l.flags && !l.disable_env[0],
+          "a member name that only ends in disable_environment is ignored");
+}
+
 static void test_vklayer_worker(void)
 {
     static const char valid_json[] =
-        "{\"name\":\"VK_LAYER_mock\",\"library_path\":\"/tmp/fake.so\","
-        "\"disable_environment\":{\"DISABLE_MOCK\":\"1\"}}";
+        "{\"layer\":{\"name\":\"VK_LAYER_mock\",\"library_path\":\"/tmp/fake.so\","
+        "\"disable_environment\":{\"DISABLE_MOCK\":\"1\"}}}";
     struct ac_vklayer_wire_out out;
 
     memset(&out, 0, sizeof(out));
@@ -474,11 +597,11 @@ static void test_vklayer_worker(void)
          * while the reply itself stays a valid listed match. */
         {
             static const char invalid_disable_json[] =
-                "{\"name\":\"VK_LAYER_x\",\"library_path\":\"/tmp/x.so\","
-                "\"disable_environment\":{\"DISABLE_\xff\":\"1\"}}";
+                "{\"layer\":{\"name\":\"VK_LAYER_x\",\"library_path\":\"/tmp/x.so\","
+                "\"disable_environment\":{\"DISABLE_\xff\":\"1\"}}}";
             static const char empty_disable_json[] =
-                "{\"name\":\"VK_LAYER_x\",\"library_path\":\"/tmp/x.so\","
-                "\"disable_environment\":{\"\":\"1\"}}";
+                "{\"layer\":{\"name\":\"VK_LAYER_x\",\"library_path\":\"/tmp/x.so\","
+                "\"disable_environment\":{\"\":\"1\"}}}";
             char long_disable_json[512];
             int long_len;
 
@@ -494,13 +617,13 @@ static void test_vklayer_worker(void)
 
             long_len = snprintf(long_disable_json,
                                 sizeof(long_disable_json),
-                                "{\"name\":\"n\",\"library_path\":\"/tmp/x.so\","
+                                "{\"layer\":{\"name\":\"n\",\"library_path\":\"/tmp/x.so\","
                                 "\"disable_environment\":{\"");
             memset(long_disable_json + long_len, 'A', 300);
             long_len += 300;
             long_len += snprintf(long_disable_json + long_len,
                                  sizeof(long_disable_json) - (size_t)long_len,
-                                 "\":\"1\"}}");
+                                 "\":\"1\"}}}");
             ac_vklayer_worker_handle(long_disable_json, (size_t)long_len,
                                      0, &out);
             CHECK(out.status == 1 && out.disable_env_len == 255 &&
@@ -559,12 +682,12 @@ static void test_vklayer_worker(void)
                 int n;
 
                 n = snprintf(exact_json, sizeof(exact_json),
-                             "{\"name\":\"n\",\"library_path\":\"/tmp/x.so\","
+                             "{\"layer\":{\"name\":\"n\",\"library_path\":\"/tmp/x.so\","
                              "\"disable_environment\":{\"");
                 memset(exact_json + n, 'B', 255);
                 n += 255;
                 n += snprintf(exact_json + n, sizeof(exact_json) - (size_t)n,
-                              "\":\"1\"}}");
+                              "\":\"1\"}}}");
                 ac_vklayer_worker_handle(exact_json, (size_t)n, 0, &out);
                 CHECK(out.status == 1 && out.disable_env_len == 255 &&
                       out.disable_env[254] == 'B' && !out.reserved &&
@@ -590,12 +713,12 @@ static void test_vklayer_worker(void)
                 int n;
 
                 n = snprintf(over_json, sizeof(over_json),
-                             "{\"name\":\"n\",\"library_path\":\"/tmp/x.so\","
+                             "{\"layer\":{\"name\":\"n\",\"library_path\":\"/tmp/x.so\","
                              "\"disable_environment\":{\"");
                 memset(over_json + n, 'C', 256);
                 n += 256;
                 n += snprintf(over_json + n, sizeof(over_json) - (size_t)n,
-                              "\":\"1\"}}");
+                              "\":\"1\"}}}");
                 ac_vklayer_worker_handle(over_json, (size_t)n, 0, &out);
                 CHECK(out.status == 1 && out.disable_env_len == 255 &&
                       out.disable_env[254] == 'C' &&
@@ -631,20 +754,20 @@ static void test_vklayer_worker(void)
              * prefix, no closing quote, far below the field cap --
              * only the missing closing quote reveals it.  Both the
              * worker (flag) and monolithic (discard) paths must treat
-             * it as untrusted; a complete key in a manifest cut later
-             * keeps its lookup. */
+             * it as untrusted; a key in a manifest that ends exactly at
+             * the limit keeps its lookup. */
             {
                 static char cut_json[AC_MANIFEST_MAX_BYTES + 1];
                 static const char cut_suffix[] =
                     "\"disable_environment\":{\"DISABLE_CUTPREFIX";
                 static const char cut_after[] =
-                    "\"disable_environment\":{\"DISABLE_COMPLETE\":\"1\"}}";
+                    "\"disable_environment\":{\"DISABLE_COMPLETE\":\"1\"}}}";
                 static char cut_after_json[AC_MANIFEST_MAX_BYTES + 1];
                 struct ac_implicit_layer layer;
                 int n;
 
                 n = snprintf(cut_json, sizeof(cut_json),
-                             "{\"name\":\"VK_LAYER_cut\","
+                             "{\"layer\":{\"name\":\"VK_LAYER_cut\","
                              "\"library_path\":\"/tmp/x.so\",");
                 memset(cut_json + n, ' ',
                        AC_MANIFEST_MAX_BYTES - (size_t)n -
@@ -673,7 +796,7 @@ static void test_vklayer_worker(void)
                       "unproven (monolithic)");
 
                 n = snprintf(cut_after_json, sizeof(cut_after_json),
-                             "{\"name\":\"VK_LAYER_cut2\","
+                             "{\"layer\":{\"name\":\"VK_LAYER_cut2\","
                              "\"library_path\":\"/tmp/x.so\",");
                 memset(cut_after_json + n, ' ',
                        AC_MANIFEST_MAX_BYTES - (size_t)n -
@@ -688,13 +811,13 @@ static void test_vklayer_worker(void)
                 CHECK(out.status == 1 && !out.reserved &&
                       strcmp(out.disable_env, "DISABLE_COMPLETE") == 0 &&
                       ac_vklayer_output_valid(&out, 1),
-                      "complete key before a later cut stays trusted (worker)");
+                      "complete manifest that fills the read limit stays trusted (worker)");
 
                 CHECK(ac_layer_from_manifest_monolithic(
                           cut_after_json, AC_MANIFEST_MAX_BYTES,
                           &layer) == 1 &&
                       strcmp(layer.disable_env, "DISABLE_COMPLETE") == 0,
-                      "complete key before a later cut stays trusted (monolithic)");
+                      "complete manifest that fills the read limit stays trusted (monolithic)");
             }
         }
     }
@@ -705,8 +828,8 @@ static void test_vklayer_worker(void)
          * loader reads "XA"), so the key must be unproven on BOTH
          * paths and never used for an environment lookup. */
         static const char esc_json[] =
-            "{\"name\":\"VK_LAYER_esc\",\"library_path\":\"/tmp/x.so\","
-            "\"disable_environment\":{\"X\\u0041\":\"1\"}}";
+            "{\"layer\":{\"name\":\"VK_LAYER_esc\",\"library_path\":\"/tmp/x.so\","
+            "\"disable_environment\":{\"X\\u0041\":\"1\"}}}";
         struct ac_implicit_layer elayer;
 
         ac_vklayer_worker_handle(esc_json, sizeof(esc_json) - 1, 0, &out);
@@ -3769,8 +3892,8 @@ multi_fail_cleanup:
         static const char bad_name[] =
             "{\"name\":\"VK_LAYER_MANGOHUD\xff\" ,\"library_path\":\"/tmp/x.so\"}";
         static const char good_name[] =
-            "{\"name\":\"VK_LAYER_MANGOHUD_overlay\",\"library_path\":\"/tmp/x.so\","
-            "\"disable_environment\":{\"DISABLE_OK\":\"1\"}}";
+            "{\"layer\":{\"name\":\"VK_LAYER_MANGOHUD_overlay\",\"library_path\":\"/tmp/x.so\","
+            "\"disable_environment\":{\"DISABLE_OK\":\"1\"}}}";
         static const char cut_name[] =
             "{\"library_path\":\"/tmp/x.so\",\"name\":\"VK_LAYER_MANGOHUD_overlay";
         static const char cut_after_name[] =
@@ -5718,6 +5841,7 @@ int main(int argc, char **argv)
     test_resolve_pid_home();
     test_one_shot_unread_manifest();
     test_vklayer_worker();
+    test_disable_variable();
     test_oneshot_truncated_scan();
     test_move_fd_above_2();
     test_close_range_enosys_fallback();
