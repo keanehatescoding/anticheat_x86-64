@@ -1264,8 +1264,9 @@ pointer-corruption fuzzing, no safe-pointers-only) against the real
 `/dev/anticheat`. The job captures the VM's console output (which
 includes the kernel's own printk/dmesg stream) to a log; it fails if
 the in-VM script never reaches its own completion marker (boot, insmod,
-or one of the CLI/fuzz steps crashed or hung partway through) or if
-that captured log shows a KASAN report, a lockdep splat, or any
+or one of the CLI/fuzz steps crashed or hung partway through), if the
+module loaded `[DEGRADED]` or its load-time self-test didn't pass, or if that
+captured log shows a KASAN report, a lockdep splat, or any
 oops/warning/general-protection-fault — the same "watch the kernel log,
 not the exit code" pass condition as the manual real run above, just
 automated, instrumented, and with the additional completion check.
@@ -1457,6 +1458,13 @@ design).
   labels and not always probe-able), the module derives the text bounds
   from the syscall table entries themselves and falls back to a ±64 MB
   window around a known handler — both cover all legitimate handlers.
+- After it has loaded, the module runs a short self-test of the parts that
+  would report "clean" if they were broken: the module walk accepts a real
+  module, a known syscall handler counts as core text while module code
+  doesn't, and every syscall handler has a baseline. Each failure is logged,
+  sent to the daemon as a `module loaded DEGRADED: self-test failed: ...`
+  event, and marks the `loaded (...)` line with `[DEGRADED]`, like a missing
+  probe or syscall table does.
 - Kernel addresses are KASLR-randomized at boot; kprobe lookups return
   *runtime* addresses, so the table scan uses the live image (no hardcoded
   vmlinux offsets). On x86-64 with IBT the kprobe reports the ftrace call
