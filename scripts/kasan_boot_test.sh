@@ -293,7 +293,7 @@ fi
 if [ "\$privsep_mount_ok" -eq 1 ] && ! mkdir -p /usr/local/share/vulkan/implicit_layer.d 2>/dev/null; then
     privsep_fixture_ok=0
 fi
-if [ "\$privsep_fixture_ok" -eq 1 ] && ! printf '%s\n' '{"name":"VK_LAYER_AC_KASAN_PROBE","library_path":"/tmp/ac_kasan_probe.so"}' > /usr/local/share/vulkan/implicit_layer.d/ac-kasan-probe.json; then
+if [ "\$privsep_fixture_ok" -eq 1 ] && ! printf '%s\n' '{"layer":{"name":"VK_LAYER_AC_KASAN_PROBE","library_path":"/tmp/ac_kasan_probe.so"}}' > /usr/local/share/vulkan/implicit_layer.d/ac-kasan-probe.json; then
     privsep_fixture_ok=0
 fi
 if [ "\$privsep_fixture_ok" -eq 1 ]; then
@@ -369,7 +369,7 @@ if [ "\$periodic_fixture_ok" -eq 1 ]; then
         grep -qE "^pid \${V} \(sleep\): [0-9]+ unrecognized implicit Vulkan layer\(s\) active \(.*VK_LAYER_AC_KASAN_PERIODIC_UNKNOWN.*\(parsed by privsep Vulkan worker batch exchange\)$" "\$periodic_log" &&
             ! grep -q "falling back to monolithic" "\$periodic_log"
     }
-    if ! printf '%s\n' '{"name":"VK_LAYER_AC_KASAN_PERIODIC_UNKNOWN","library_path":"/tmp/ac_kasan_periodic.so"}' > /usr/local/share/vulkan/implicit_layer.d/ac-kasan-periodic.json; then
+    if ! printf '%s\n' '{"layer":{"name":"VK_LAYER_AC_KASAN_PERIODIC_UNKNOWN","library_path":"/tmp/ac_kasan_periodic.so"}}' > /usr/local/share/vulkan/implicit_layer.d/ac-kasan-periodic.json; then
         periodic_fixture_ok=0
     fi
     # Bounded wait for the actual expected signal instead of fixed
@@ -393,7 +393,7 @@ if [ "\$periodic_fixture_ok" -eq 1 ]; then
         periodic_waited=\$((periodic_waited + 1))
     done
     if ! periodic_warned && [ "\$periodic_died_early" -eq 0 ]; then
-        if ! printf '%s\n' '{"name":"VK_LAYER_AC_KASAN_PERIODIC_SECOND","library_path":"/tmp/ac_kasan_periodic2.so"}' > /usr/local/share/vulkan/implicit_layer.d/ac-kasan-periodic2.json; then
+        if ! printf '%s\n' '{"layer":{"name":"VK_LAYER_AC_KASAN_PERIODIC_SECOND","library_path":"/tmp/ac_kasan_periodic2.so"}}' > /usr/local/share/vulkan/implicit_layer.d/ac-kasan-periodic2.json; then
             periodic_fixture_ok=0
         fi
         periodic_waited=0

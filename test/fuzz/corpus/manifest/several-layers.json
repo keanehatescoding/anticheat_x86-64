@@ -1,0 +1,1 @@
+{"file_format_version": "1.0.1", "layers": [{"name": "A", "library_path": "/A.so", "disable_environment": {"NO_A": "1"}}, {"name": "B", "library_path": "/B.so"}, {"name": "C", "library_path": "/C.so", "disable_environment": {"NO_C": "1"}}]}
