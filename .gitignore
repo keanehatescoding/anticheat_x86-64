@@ -23,6 +23,8 @@ test/thread_spawn_after_protect_test
 test/clone_vm_exec_test
 test/ioctl_fuzz
 test/posture_test
+test/pagination_test
+test/process_vm_test
 test/baseline_test
 test/ac_report_status_test
 test/ac_report_url_test
