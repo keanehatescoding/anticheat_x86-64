@@ -52,9 +52,9 @@ static int full_path(const char *root, const char *path, char out[PATH_MAX])
     return n < 0 || n >= PATH_MAX ? -ENAMETOOLONG : 0;
 }
 
-/* Reads a file into `buf` as a string, without trailing newlines. Returns its
- * length, or a negative errno; -E2BIG if it doesn't fit. */
-static int read_file(const char *root, const char *path, char *buf, size_t size)
+/* Reads a file into `buf`. Returns its length, which is less than `size`, or a
+ * negative errno; -E2BIG if it doesn't fit. */
+static int read_bytes(const char *root, const char *path, char *buf, size_t size)
 {
     char full[PATH_MAX];
     size_t n = 0;
@@ -81,12 +81,23 @@ static int read_file(const char *root, const char *path, char *buf, size_t size)
         }
     }
     close(fd);
-    if (err)
-        return err;
-    while (n && buf[n - 1] == '\n')
+    return err ? err : (int)n;
+}
+
+/* The same for a text file: `buf` gets a string, without the newline at its
+ * end. -EINVAL if the file contains a NUL. */
+static int read_file(const char *root, const char *path, char *buf, size_t size)
+{
+    int n = read_bytes(root, path, buf, size);
+
+    if (n < 0)
+        return n;
+    if (memchr(buf, '\0', (size_t)n))
+        return -EINVAL;
+    if (n && buf[n - 1] == '\n')
         n--;
     buf[n] = '\0';
-    return (int)n;
+    return n;
 }
 
 /* 0 if `path` exists, or a negative errno. */
@@ -120,7 +131,7 @@ static void check_secure_boot(const char *root, struct ac_posture_item *it)
 {
     char v[16];
     /* Four bytes of attributes, then the value. */
-    int n = read_file(root, SECURE_BOOT_VAR, v, sizeof(v));
+    int n = read_bytes(root, SECURE_BOOT_VAR, v, sizeof(v));
 
     if (n == -ENOENT && exists(root, "/sys/firmware") == 0 &&
         exists(root, "/sys/firmware/efi") == -ENOENT)
@@ -212,7 +223,7 @@ static void check_measured_boot(const char *root, struct ac_posture_item *it)
 {
     static const char path[] = SECURITYFS "/tpm0/binary_bios_measurements";
     char buf[1];                /* too small for a log of any length */
-    int n = read_file(root, path, buf, sizeof(buf));
+    int n = read_bytes(root, path, buf, sizeof(buf));
 
     if (n == -E2BIG)            /* there is at least one byte */
         set(it, AC_POSTURE_YES, "present, not checked against the PCRs");

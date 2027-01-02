@@ -173,6 +173,8 @@ int main(void)
          put_bytes(SB, "\6\0\0\0", 4));
     CASE("Secure Boot variable too long", SECURE_BOOT, UNKNOWN,
          put_bytes(SB, "\6\0\0\0\1\1", 6));
+    CASE("Secure Boot variable with a newline after it", SECURE_BOOT, UNKNOWN,
+         put_bytes(SB, "\6\0\0\0\1\n", 6));
     CASE("Secure Boot variable with another value", SECURE_BOOT, UNKNOWN,
          put_bytes(SB, "\6\0\0\0\2", 5));
     CASE("Secure Boot variable unreadable", SECURE_BOOT, UNKNOWN, unreadable(SB));
@@ -182,6 +184,8 @@ int main(void)
     CASE("TPM 1.2", TPM2, NO, put(TPM, "1\n"));
     CASE("TPM version empty", TPM2, UNKNOWN, put(TPM, ""));
     CASE("TPM version with other content", TPM2, UNKNOWN, put(TPM, "x\n"));
+    CASE("TPM version with a NUL", TPM2, UNKNOWN, put_bytes(TPM, "2\0x\n", 4));
+    CASE("TPM version with two newlines", TPM2, UNKNOWN, put(TPM, "2\n\n"));
     CASE("TPM 2.0 after one with an empty version", TPM2, YES,
          (put(TPM, ""), put("/sys/class/tpm/tpm1/tpm_version_major", "2\n")));
     CASE("TPM 1.2 and one with an empty version", TPM2, UNKNOWN,
