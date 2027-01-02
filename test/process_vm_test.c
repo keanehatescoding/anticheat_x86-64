@@ -253,10 +253,10 @@ static int attacker_do_compat_writev(pid_t victim, int *skipped)
 #endif
 
 /* run one attacker test; returns 0 on ESRCH, 1 on wrong result, 2 on env problem.
- * If expect_kill, the attacker is expected to be SIGKILLed shortly after the
- * syscall (workqueue delay).  Attacker does syscall, checks ESRCH, then
- * sleeps 200ms to give async kill time to arrive before exiting. */
-static int run_attacker(pid_t victim, int which, int expect_kill, int *was_killed, int *was_skipped)
+ * *was_killed says whether it was SIGKILLed; the caller knows if it should
+ * have been.  The kill comes shortly after the syscall (workqueue delay), so
+ * the attacker does the syscall, checks ESRCH, then waits before exiting. */
+static int run_attacker(pid_t victim, int which, int *was_killed, int *was_skipped)
 {
     int sk = 0;
     pid_t p = fork();
@@ -281,11 +281,10 @@ static int run_attacker(pid_t victim, int which, int expect_kill, int *was_kille
         }
         if (rc != 0)
             _exit(1);
-        /* ESRCH observed -- if kill expected, wait to be killed */
-        if (expect_kill) {
-            /* 300ms window for async SIGKILL (mock forked killer or kernel wq) */
-            usleep(300 * 1000);
-        }
+        /* ESRCH observed. 300ms window for an async SIGKILL (mock forked
+         * killer or kernel wq), also when none is expected: it would go
+         * unnoticed if this process were gone by then. */
+        usleep(300 * 1000);
         _exit(0);
     }
     int st = 0;
@@ -300,6 +299,8 @@ static int run_attacker(pid_t victim, int which, int expect_kill, int *was_kille
     if (waitpid(p, &st, WNOHANG) == 0) {
         kill(p, SIGKILL);
         waitpid(p, &st, 0);
+        fprintf(stderr, "attacker still running after 5s\n");
+        return 1;   /* our own SIGKILL, not the policy's */
     }
     if (WIFSIGNALED(st) && WTERMSIG(st) == SIGKILL) {
         if (was_killed) *was_killed = 1;
@@ -395,7 +396,7 @@ int main(void)
         /* flush before each case so event check is per-syscall */
         flush_events(fd);
         int was_killed = 0, was_skipped = 0;
-        int rc = run_attacker(victim, cases[i].which, expect_kill, &was_killed, &was_skipped);
+        int rc = run_attacker(victim, cases[i].which, &was_killed, &was_skipped);
         if (was_skipped) {
             fprintf(stderr, "SKIP: %s (compat not available, ENOSYS)\n", cases[i].name);
             skipped_compat++;
@@ -421,7 +422,8 @@ int main(void)
                 fprintf(stderr, "WARN: %s expected SIGKILL but attacker survived (policy maybe 0)\n", cases[i].name);
             }
         } else if (!expect_kill && was_killed) {
-            fprintf(stderr, "WARN: %s unexpected SIGKILL\n", cases[i].name);
+            fprintf(stderr, "FAIL: %s attacker SIGKILLed, but no kill policy is set\n", cases[i].name);
+            failures++;
         }
 
         /* small delay for ring to be populated, then check event */

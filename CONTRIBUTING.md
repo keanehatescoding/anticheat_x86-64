@@ -42,6 +42,8 @@ Most changes don't need root or a VM:
 - **Server** — `./server/test_server.sh` (end to end) and the unit tests,
   including the retention and pagination/quota ones. All are plain userspace:
   `(for t in server/test_*_unit.py; do python3 "$t" || exit 1; done)`.
+  CI also runs them on each supported distribution; `scripts/server-tests.sh`
+  shows how to do that in a container.
   `server/stress_test.sh` is the sustained-load test.
 - **Parsers** (Vulkan manifest, environ, ELF) — build the libFuzzer
   harnesses with `make fuzz-manifest fuzz-environ fuzz-elf fuzz-elf-seed`
