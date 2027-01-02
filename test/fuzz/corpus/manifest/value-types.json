@@ -1,0 +1,1 @@
+{"layers": [{"name": "A", "library_path": {}, "library_path": "/A.so"}, {"name": "B", "library_path": "/B.so", "disable_environment": {"NO_B": "1"}}]}

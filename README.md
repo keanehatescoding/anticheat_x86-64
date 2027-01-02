@@ -119,10 +119,12 @@ anticheat status                     module status
 anticheat protect --pid N            protect a process (children inherit)
 anticheat protect --pid N --ns-of REFPID   protect a pid namespace-relative
                                       to host-pid REFPID (see below)
+anticheat protect --pid N --starttime T    only if N is still the process that
+                                      started at T (see below)
 anticheat protect --pid N --jit      mark as a known JIT-using binary
                                       (anon-exec growth logs, isn't auto-reported)
 anticheat protect --comm NAME [--jit]   protect by comm name
-anticheat unprotect --pid N
+anticheat unprotect --pid N [--starttime T]
 anticheat list                       list protected processes
 anticheat scan --pid N               VMA scan, RWX + anon-exec detection
 anticheat scan --pid N --hash --save    create memory-integrity baselines
@@ -139,7 +141,18 @@ anticheat lock | unlock              pin / unpin the kernel module
 anticheat start [--foreground]       monitoring daemon (events + periodic checks)
 ```
 
-`scan` prints `start-time: N`. `N` is `SCAN_BEGIN.starttime`, which matches
+A pid alone doesn't say which process is meant: the process may have exited,
+and its pid may have gone to another one. With `--starttime T`, the kernel
+module compares `T` with the start time of the process that it found under
+that pid, and refuses the command (`ESTALE`) if they differ. Without it, the
+command applies to whatever process has the pid. `protect --comm` always uses
+this check: it reads the start time before it checks the name, so the process
+whose name matched is the one that gets protected, or none is. It exits with 1
+if it protected no process at all. A process that
+runs another program (`execve`) keeps its start time, so this check doesn't
+notice that.
+
+`scan` prints `start-time: N`, which is the value for `--starttime`. `N` is `SCAN_BEGIN.starttime`, which matches
 `/proc/<pid>/stat` field 22 (`starttime`): **USER_HZ clock ticks since boot**
 (`getconf CLK_TCK` reports the same tick rate), not wall-clock time or
 nanoseconds. The kernel takes it from `task->start_boottime`, converted by
@@ -530,9 +543,9 @@ own `$HOME`, which would silently miss the entire per-user vector.
 
 **Manifests are parsed, never executed, and never trusted as well-formed.**
 This is exactly the kind of file the check exists to be suspicious of, so
-`ac_extract_layer()` is a small, targeted extractor for the specific fields
-this schema needs (`name`, `library_path`, and the first key inside
-`disable_environment`'s nested object) — not a general JSON parser, bounded
+`ac_parse_layer_manifest()` is a small, targeted parser for the specific
+fields this schema needs (each layer's `name`, `library_path`, whether it has
+`component_layers`, and the first key inside its `disable_environment` object) — not a general JSON parser, bounded
 and defensive throughout, the same posture as `elf_find_symbol_offset()` in
 the render-hook check.
 Nothing from a discovered layer's `library_path` is ever opened or loaded,
@@ -540,23 +553,25 @@ only reported. Verified directly, not just reasoned about: a truncated,
 syntactically-broken manifest and 500 bytes of raw random data dropped in
 the same directory don't crash or hang the check, they're just skipped.
 
+**Every layer in a manifest is checked.** One file can describe several
+layers, and the Vulkan loader accepts member names in any case (`"Name"`) and
+with JSON escapes, so the daemon does too. It reports each layer that has a
+`name` and a `library_path`, and each meta-layer, which has `component_layers`
+instead of a library and makes the loader load those layers; that one is listed
+with `(no library_path)`. It reports up to 8 per file. A file with more than that
+counts as not fully read, like one over 64 KiB: the scan reports the layers it
+has and says that its coverage is incomplete.
+
 **A `disable_environment` only counts if it can't be misread.** It hides a
 layer from the report, so a manifest could be written to make the daemon see
-a different variable than the Vulkan loader does. The daemon looks the
-variable up only for a manifest with exactly one layer and no other object
-beside it. The members it uses (`layer` or `layers`, `name`, `library_path`,
-`disable_environment`) may not be repeated or spelled in another case, no
-member name may contain JSON escapes, and the values it uses may not contain
-escapes or be longer than 255 bytes. In any other manifest that
-declares the variable, the layer is reported as unconfirmed, even if the
-process has disabled it.
-
-Some manifests that the loader accepts still give a missing or wrong entry.
-When a manifest breaks the rules above, `name` and `library_path` are each
-taken from the first place in the file that has that exact spelling. If either
-is only there escaped or in another case (`"Name"`), the manifest is skipped.
-Of several layers in one file only one is reported, and its name and path can
-come from different layers.
+a different variable than the loader does. If a file is unusual in a way that
+could do that, the daemon looks up the variable of none of its layers. That is
+the case when a member it uses (`layer` or `layers`, `name`, `library_path`,
+`component_layers`, `disable_environment`) is repeated or not spelled exactly like this, when there
+is another object beside the layers, or when the file is cut short. A layer's
+variable also doesn't count if any of the values used for that layer contains
+escapes or invalid UTF-8, or is longer than 255 bytes. A layer whose variable
+doesn't count is reported as unconfirmed, even if the process has disabled it.
 
 **Manifest parsing runs in a short-lived sandboxed worker (#34).** The
 one-shot `scan --check-implicit-layers` path no longer parses manifest
@@ -653,8 +668,8 @@ start time): a successor reusing the same numeric pid does not inherit
 its predecessor's threshold. A partial observation (a directory whose
 listing failed or hit the enumeration budget, manifests not selected
 because the pass bound was reached, an unreadable or byte-capped
-manifest, or a disable key on an unrecognized layer that could not be
-proven) can never establish or lower a baseline. Disable-state
+manifest, one with more than 8 layers, or a disable key on an unrecognized
+layer that could not be proven) can never establish or lower a baseline. Disable-state
 uncertainty on an allowlisted layer alone does not change the
 unrecognized-layer count and does not block a baseline update.
 Flood, excess-layer, and unconfirmed-observation warnings do not by
@@ -667,8 +682,9 @@ from the listing, and still establish a baseline. A flood warning
 alone only reports a directory above the flood threshold: it does not by
 itself mean coverage was incomplete or confirm growth, since a pass can
 still read every manifest in it. Coverage is incomplete only when the
-enumeration or pass budget, a failed listing, or an unreadable or
-byte-capped manifest actually leaves layers unexamined, or an unproven
+enumeration or pass budget, a failed listing, an unreadable or byte-capped
+manifest, or one with more than 8 layers actually leaves layers
+unexamined, or an unproven
 disable key on an unrecognized layer leaves that layer's contribution to
 the unrecognized count uncertain; the partial-scan and
 unconfirmed-observation warnings describe those cases. A manifest whose
@@ -1264,8 +1280,9 @@ pointer-corruption fuzzing, no safe-pointers-only) against the real
 `/dev/anticheat`. The job captures the VM's console output (which
 includes the kernel's own printk/dmesg stream) to a log; it fails if
 the in-VM script never reaches its own completion marker (boot, insmod,
-or one of the CLI/fuzz steps crashed or hung partway through) or if
-that captured log shows a KASAN report, a lockdep splat, or any
+or one of the CLI/fuzz steps crashed or hung partway through), if the
+module loaded `[DEGRADED]` or its load-time self-test didn't pass, or if that
+captured log shows a KASAN report, a lockdep splat, or any
 oops/warning/general-protection-fault — the same "watch the kernel log,
 not the exit code" pass condition as the manual real run above, just
 automated, instrumented, and with the additional completion check.
@@ -1457,6 +1474,13 @@ design).
   labels and not always probe-able), the module derives the text bounds
   from the syscall table entries themselves and falls back to a ±64 MB
   window around a known handler — both cover all legitimate handlers.
+- After it has loaded, the module runs a short self-test of the parts that
+  would report "clean" if they were broken: the module walk accepts a real
+  module, a known syscall handler counts as core text while module code
+  doesn't, and every syscall handler has a baseline. Each failure is logged,
+  sent to the daemon as a `module loaded DEGRADED: self-test failed: ...`
+  event, and marks the `loaded (...)` line with `[DEGRADED]`, like a missing
+  probe or syscall table does.
 - Kernel addresses are KASLR-randomized at boot; kprobe lookups return
   *runtime* addresses, so the table scan uses the live image (no hardcoded
   vmlinux offsets). On x86-64 with IBT the kprobe reports the ftrace call

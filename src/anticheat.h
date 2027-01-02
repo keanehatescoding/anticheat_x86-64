@@ -16,7 +16,7 @@
 #define AC_DEV_NAME     "anticheat"
 #define AC_DEV_PATH     "/dev/anticheat"
 #define AC_IOCTL_MAGIC  0xAC
-#define AC_IOCTL_VERSION 3
+#define AC_IOCTL_VERSION 4
 
 /* Upper bound (milliseconds) the kernel clamps struct ac_event_list's
  * block_ms field to for AC_IOCTL_GET_EVENTS -- see that struct's own
@@ -149,6 +149,10 @@ struct ac_proc_id {
                                  * at reduced severity, not auto-reported
                                  * to the ban pipeline. */
     char comm[AC_MAX_COMM];   /* informational, may be empty on input */
+    unsigned long long starttime; /* >0: the process that `pid` must still
+                                   * name, by its start time in the unit of
+                                   * /proc/<pid>/stat field 22; else
+                                   * ESTALE. 0: whatever has that pid. */
 };
 
 struct ac_vma_info {
