@@ -38,6 +38,9 @@
  *   syscalls               verify syscall table integrity
  *   modules                list modules + detect hidden modules
  *   vmcheck                VM/hypervisor detection (heuristic, CPUID + DMI)
+ *   posture [--require-posture=eac-v2]   report on Secure Boot, lockdown,
+ *                           IOMMU, ... (read-only; the option makes it
+ *                           exit 2 unless every condition holds)
  *   events [--watch]       dump pending security events (--watch: poll)
  *   lock | unlock          pin / unpin the kernel module
  *   start [--foreground]   monitoring daemon (poll events + periodic checks)
@@ -86,6 +89,7 @@
 
 #include "ac_open.h"
 #include "ac_worker.h"
+#include "ac_posture.h"
 #include "anticheat.h"
 #include "sha256.h"
 
@@ -3158,6 +3162,47 @@ static int cmd_vmcheck(void)
         printf("  result               : no hypervisor detected\n");
     }
     return 0;
+}
+
+/* ------------------------------------------------------------------ */
+/* command: posture                                                    */
+/* ------------------------------------------------------------------ */
+
+/* Exit codes: 0, 1 for wrong usage, 2 if the required posture isn't met. An
+ * unknown condition doesn't meet it either. */
+static int cmd_posture(int argc, char **argv)
+{
+    struct ac_posture_item item[AC_POSTURE_COUNT];
+    const char *root = ac_getenv("AC_POSTURE_ROOT");
+    int i, missing, require = 0;
+
+    for (i = 0; i < argc; i++) {
+        if (strcmp(argv[i], "--require-posture=eac-v2") == 0) {
+            require = 1;
+        } else {
+            fprintf(stderr, "posture: unknown option '%s' (the only one is "
+                    "--require-posture=eac-v2)\n", argv[i]);
+            return 1;
+        }
+    }
+
+    ac_posture_check(root ? root : "", item);
+    printf("Platform posture:\n");
+    if (root && *root)
+        printf("  read from %s, not from this system (AC_POSTURE_ROOT)\n", root);
+    missing = ac_posture_print(stdout, item);
+    printf("  Not checked: whether the kernel, its modules and the boot loader\n"
+           "  are signed with keys that an anti-cheat recognizes.\n"
+           "  This is advice. It doesn't say whether Easy Anti-Cheat accepts\n"
+           "  this system. See THREAT_MODEL.md.\n");
+    if (!require)
+        return 0;
+    if (missing)
+        printf("  required posture eac-v2: NOT MET (%d of %d conditions)\n",
+               missing, AC_POSTURE_COUNT);
+    else
+        printf("  required posture eac-v2: all conditions above hold\n");
+    return missing ? 2 : 0;
 }
 
 /* ------------------------------------------------------------------ */
@@ -11573,6 +11618,8 @@ static void usage(const char *prog)
            "  syscalls                   verify syscall table integrity\n"
            "  modules                    kernel module list + hidden module check\n"
            "  vmcheck                    VM/hypervisor detection (heuristic)\n"
+           "  posture [--require-posture=eac-v2]\n"
+           "                             platform security settings (read-only)\n"
            "  events [--watch]           dump security events\n"
            "  lock | unlock              pin / unpin the kernel module\n"
            "  start [--foreground]       run the monitoring daemon\n"
@@ -11632,6 +11679,8 @@ int main(int argc, char **argv)
         return cmd_modules();
     if (strcmp(cmd, "vmcheck") == 0)
         return cmd_vmcheck();
+    if (strcmp(cmd, "posture") == 0)
+        return cmd_posture(argc - 2, argv + 2);
     if (strcmp(cmd, "events") == 0)
         return cmd_events(argc - 2, argv + 2);
     if (strcmp(cmd, "lock") == 0)
