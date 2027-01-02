@@ -119,10 +119,12 @@ anticheat status                     module status
 anticheat protect --pid N            protect a process (children inherit)
 anticheat protect --pid N --ns-of REFPID   protect a pid namespace-relative
                                       to host-pid REFPID (see below)
+anticheat protect --pid N --starttime T    only if N is still the process that
+                                      started at T (see below)
 anticheat protect --pid N --jit      mark as a known JIT-using binary
                                       (anon-exec growth logs, isn't auto-reported)
 anticheat protect --comm NAME [--jit]   protect by comm name
-anticheat unprotect --pid N
+anticheat unprotect --pid N [--starttime T]
 anticheat list                       list protected processes
 anticheat scan --pid N               VMA scan, RWX + anon-exec detection
 anticheat scan --pid N --hash --save    create memory-integrity baselines
@@ -139,7 +141,18 @@ anticheat lock | unlock              pin / unpin the kernel module
 anticheat start [--foreground]       monitoring daemon (events + periodic checks)
 ```
 
-`scan` prints `start-time: N`. `N` is `SCAN_BEGIN.starttime`, which matches
+A pid alone doesn't say which process is meant: the process may have exited,
+and its pid may have gone to another one. With `--starttime T`, the kernel
+module compares `T` with the start time of the process that it found under
+that pid, and refuses the command (`ESTALE`) if they differ. Without it, the
+command applies to whatever process has the pid. `protect --comm` always uses
+this check: it reads the start time before it checks the name, so the process
+whose name matched is the one that gets protected, or none is. It exits with 1
+if it protected no process at all. A process that
+runs another program (`execve`) keeps its start time, so this check doesn't
+notice that.
+
+`scan` prints `start-time: N`, which is the value for `--starttime`. `N` is `SCAN_BEGIN.starttime`, which matches
 `/proc/<pid>/stat` field 22 (`starttime`): **USER_HZ clock ticks since boot**
 (`getconf CLK_TCK` reports the same tick rate), not wall-clock time or
 nanoseconds. The kernel takes it from `task->start_boottime`, converted by
