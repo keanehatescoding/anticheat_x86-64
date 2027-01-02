@@ -345,14 +345,15 @@ test/fuzz/corpus-build/elf/seed.so: test/fuzz/elf_seed.c
 # pagination/cap smoke test (Phase 5.4): mock returns n_vmas=5000, n_mods=1100,
 # n_events=70 when AC_MOCK_PAGINATION=1; pagination_test proves begin/get/end
 # truncation and AC_GET_EVENTS_MAX_BLOCK_MS clamping.
+# Only builds it, like process-vm-test: test/mock_test.sh runs both, because
+# without the mock preloaded they need the real module and root.
 pagination-test: test/pagination_test
-	./test/pagination_test
 
 test/pagination_test: test/pagination_test.c src/anticheat.h
 	$(CC) $(CFLAGS) -o $@ $< $(LDFLAGS)
 
 # run the daemon CLI against the userspace mock (no kernel module, no root)
-test-mock: mock daemon
+test-mock: mock daemon pagination-test process-vm-test
 	./test/mock_test.sh
 
 # CI entry point: rebuild all userspace with warnings-as-errors and run the
@@ -362,7 +363,7 @@ test-mock: mock daemon
 # Every name in CI_TARGETS must resolve to something to do on a clean tree:
 # a .PHONY name whose rule got deleted is "Nothing to be done" and exits 0,
 # which is how ac-report-url-test went unbuilt and unrun (#91).
-CI_TARGETS := daemon mock ac-open-regular-test baseline-test ac-report-status-test ac-report-url-test daemon-robustness-test
+CI_TARGETS := daemon mock ac-open-regular-test baseline-test ac-report-status-test ac-report-url-test daemon-robustness-test pagination-test process-vm-test
 
 ci:
 	$(MAKE) clean

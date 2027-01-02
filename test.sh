@@ -11,8 +11,7 @@ MIGTEST_PID=""
 SPAWNTEST_PID=""
 CLONEVMTEST_PID=""
 CLONEVM_CHILD=""
-CHILD_PIDFILE=""
-DAEMON_LOG=""
+AC_TMPDIR=""
 RHT_BG=""
 FAILED=0
 
@@ -36,8 +35,7 @@ cleanup() {
         ./anticheat unprotect --pid "$CLONEVM_CHILD" >/dev/null 2>&1
         kill -9 "$CLONEVM_CHILD" 2>/dev/null
     fi
-    [ -n "$CHILD_PIDFILE" ] && rm -f "$CHILD_PIDFILE"
-    [ -n "$DAEMON_LOG" ] && rm -f "$DAEMON_LOG"
+    [ -n "$AC_TMPDIR" ] && rm -rf "$AC_TMPDIR"
     sleep 0.2
     rmmod anticheat 2>/dev/null
 }
@@ -45,6 +43,10 @@ trap cleanup EXIT
 
 [ "$(id -u)" -eq 0 ] || { echo "run with sudo"; exit 1; }
 command -v strace >/dev/null 2>&1 || { echo "strace is required (used by ptrace-denial checks)"; exit 1; }
+# Every log, database, FIFO and pidfile below lives in this directory. It is
+# mode 0700 with a random name, so another user cannot plant a symlink at a
+# path this script is about to write as root. cleanup() removes it.
+AC_TMPDIR="$(mktemp -d)" || { echo "mktemp -d failed"; exit 1; }
 
 say "building"
 make >/dev/null 2>&1 || { echo "build failed"; exit 1; }
@@ -94,9 +96,7 @@ say "protecting a victim process (a bash that will fork a child)"
 # expiring mid-run as the suite grew -- give real headroom instead of
 # re-tuning this number every time a new section is added. The exit trap
 # (line 19) kills it regardless of how far the script gets.
-# mktemp, not a fixed /tmp/ac_child.pid path: a predictable name in
-# world-writable /tmp is a symlink-race hazard for this root-owned redirect.
-CHILD_PIDFILE="$(mktemp)" || { echo "mktemp failed"; exit 1; }
+CHILD_PIDFILE="$AC_TMPDIR/child.pid"
 bash -c 'sleep 1800 & echo $! > "$1"; wait' _ "$CHILD_PIDFILE" &
 VICTIM_PID=$!
 if ./anticheat protect --pid "$VICTIM_PID" >/dev/null; then
@@ -439,7 +439,7 @@ if [ -n "$VK_PID" ]; then
     make render-hook-test >/dev/null 2>&1
     # render_hook_test loops forever once ready, so it can't be waited on
     # normally; read its one line of startup output from a FIFO instead.
-    FIFO=$(mktemp -u)
+    FIFO="$AC_TMPDIR/render_hook.fifo"
     mkfifo "$FIFO"
     setsid ./test/render_hook_test >"$FIFO" 2>&1 &
     HOOK_BG=$!
@@ -461,17 +461,17 @@ if [ -n "$VK_PID" ]; then
         # one-shot command is a diagnostic tool on top of it.
         if ./anticheat protect --pid "$HOOK_PID" >/dev/null 2>&1; then
             AC_RENDER_HOOK_CHECK_INTERVAL=2 ./anticheat start --foreground \
-                >/tmp/ac_render_hook_test_$$.log 2>&1 &
+                >"$AC_TMPDIR/ac_render_hook_test.log" 2>&1 &
             RENDER_DAEMON_PID=$!
             sleep 4
-            if grep -q "render hook detected" /tmp/ac_render_hook_test_$$.log; then
+            if grep -q "render hook detected" "$AC_TMPDIR/ac_render_hook_test.log"; then
                 ok "periodic monitoring loop detected the self-hooked process"
             else
                 bad "periodic monitoring loop did not detect the self-hooked process"
             fi
             kill "$RENDER_DAEMON_PID" 2>/dev/null
             wait "$RENDER_DAEMON_PID" 2>/dev/null
-            rm -f /tmp/ac_render_hook_test_$$.log
+            rm -f "$AC_TMPDIR/ac_render_hook_test.log"
         else
             bad "could not protect render_hook_test pid for the periodic check"
         fi
@@ -492,7 +492,7 @@ if [ -n "$VK_PID" ]; then
     # comfortably inside the real function, so this specifically proves
     # the new capability, not just that hooks at byte 0 are still caught
     # (the test above already covers that).
-    OFFFIFO=$(mktemp -u)
+    OFFFIFO="$AC_TMPDIR/render_hook_off40.fifo"
     mkfifo "$OFFFIFO"
     setsid ./test/render_hook_test libvulkan.so.1 vkQueuePresentKHR 40 >"$OFFFIFO" 2>&1 &
     OFFHOOK_BG=$!
@@ -537,7 +537,7 @@ if [ -n "$GL_PID" ]; then
 
     say "render-hook check (GLX/OpenGL): does it actually catch a real hook?"
     make render-hook-test >/dev/null 2>&1
-    GLFIFO=$(mktemp -u)
+    GLFIFO="$AC_TMPDIR/render_hook_gl.fifo"
     mkfifo "$GLFIFO"
     setsid ./test/render_hook_test libGL.so.1 glXSwapBuffers >"$GLFIFO" 2>&1 &
     GLHOOK_BG=$!
@@ -555,17 +555,17 @@ if [ -n "$GL_PID" ]; then
         say "render-hook check (GLX/OpenGL): periodic monitoring loop, not just one-shot scan"
         if ./anticheat protect --pid "$GLHOOK_PID" >/dev/null 2>&1; then
             AC_RENDER_HOOK_CHECK_INTERVAL=2 ./anticheat start --foreground \
-                >/tmp/ac_gl_render_hook_test_$$.log 2>&1 &
+                >"$AC_TMPDIR/ac_gl_render_hook_test.log" 2>&1 &
             GLRENDER_DAEMON_PID=$!
             sleep 4
-            if grep -q "render hook detected" /tmp/ac_gl_render_hook_test_$$.log; then
+            if grep -q "render hook detected" "$AC_TMPDIR/ac_gl_render_hook_test.log"; then
                 ok "periodic monitoring loop detected the self-hooked GLX process"
             else
                 bad "periodic monitoring loop did not detect the self-hooked GLX process"
             fi
             kill "$GLRENDER_DAEMON_PID" 2>/dev/null
             wait "$GLRENDER_DAEMON_PID" 2>/dev/null
-            rm -f /tmp/ac_gl_render_hook_test_$$.log
+            rm -f "$AC_TMPDIR/ac_gl_render_hook_test.log"
         else
             bad "could not protect GL render_hook_test pid for the periodic check"
         fi
@@ -601,7 +601,7 @@ if [ -n "$EGL_PID" ]; then
 
     say "render-hook check (EGL): does it actually catch a real hook?"
     make render-hook-test >/dev/null 2>&1
-    EGLFIFO=$(mktemp -u)
+    EGLFIFO="$AC_TMPDIR/render_hook_egl.fifo"
     mkfifo "$EGLFIFO"
     setsid ./test/render_hook_test libEGL.so.1 eglSwapBuffers >"$EGLFIFO" 2>&1 &
     EGLHOOK_BG=$!
@@ -619,17 +619,17 @@ if [ -n "$EGL_PID" ]; then
         say "render-hook check (EGL): periodic monitoring loop, not just one-shot scan"
         if ./anticheat protect --pid "$EGLHOOK_PID" >/dev/null 2>&1; then
             AC_RENDER_HOOK_CHECK_INTERVAL=2 ./anticheat start --foreground \
-                >/tmp/ac_egl_render_hook_test_$$.log 2>&1 &
+                >"$AC_TMPDIR/ac_egl_render_hook_test.log" 2>&1 &
             EGLRENDER_DAEMON_PID=$!
             sleep 4
-            if grep -q "render hook detected" /tmp/ac_egl_render_hook_test_$$.log; then
+            if grep -q "render hook detected" "$AC_TMPDIR/ac_egl_render_hook_test.log"; then
                 ok "periodic monitoring loop detected the self-hooked EGL process"
             else
                 bad "periodic monitoring loop did not detect the self-hooked EGL process"
             fi
             kill "$EGLRENDER_DAEMON_PID" 2>/dev/null
             wait "$EGLRENDER_DAEMON_PID" 2>/dev/null
-            rm -f /tmp/ac_egl_render_hook_test_$$.log
+            rm -f "$AC_TMPDIR/ac_egl_render_hook_test.log"
         else
             bad "could not protect EGL render_hook_test pid for the periodic check"
         fi
@@ -650,7 +650,7 @@ fi
 # the diagnostic it failed with). Called directly, not via $(...), so both
 # stay visible to the caller and the helper is this shell's own child.
 start_render_hook_test() {
-    RHT_FIFO=$(mktemp -u)
+    RHT_FIFO="$AC_TMPDIR/render_hook_rht.fifo"
     mkfifo "$RHT_FIFO"
     # Non-interactive shells don't put background jobs in their own
     # process group, so setsid execs in place and $! is the helper itself.
@@ -780,13 +780,13 @@ say "render-hook check: resolves a target-namespaced path correctly (not the hos
 # "inconclusive"; one that opens /proc/<pid>/map_files/ gets the real
 # library the target process actually has mapped, and reports clean. This needs `unshare --mount`, so skip gracefully if that fails
 # rather than treating an unrelated environment gap as a real failure.
-NS_DIR="/tmp/ac_mount_ns_test_$$"
+NS_DIR="$AC_TMPDIR/ac_mount_ns_test"
 make mount-ns-test >/dev/null 2>&1
 if [ -x ./test/mount_ns_probe ]; then
     rm -rf "$NS_DIR"
     mkdir -p "$NS_DIR"
     touch "$NS_DIR/libvulkan.so.1"
-    NS_FIFO=$(mktemp -u)
+    NS_FIFO="$AC_TMPDIR/mount_ns.fifo"
     mkfifo "$NS_FIFO"
     setsid unshare --mount -- bash -c "
         mount --make-rprivate / &&
@@ -843,17 +843,17 @@ if [ -n "$LIBC_PATH" ] && [ -e "$LIBC_PATH" ]; then
 
     if ./anticheat protect --pid "$PRELOAD_PID" >/dev/null 2>&1; then
         AC_LD_PRELOAD_CHECK_INTERVAL=2 ./anticheat start --foreground \
-            >/tmp/ac_preload_test_$$.log 2>&1 &
+            >"$AC_TMPDIR/ac_preload_test.log" 2>&1 &
         PRELOAD_DAEMON_PID=$!
         sleep 4
-        if grep -q "LD_PRELOAD=$LIBC_PATH" /tmp/ac_preload_test_$$.log; then
+        if grep -q "LD_PRELOAD=$LIBC_PATH" "$AC_TMPDIR/ac_preload_test.log"; then
             ok "periodic monitoring loop detected LD_PRELOAD (LOG_WARNING, not a ban-pipeline report)"
         else
             bad "periodic monitoring loop did not detect LD_PRELOAD"
         fi
         kill "$PRELOAD_DAEMON_PID" 2>/dev/null
         wait "$PRELOAD_DAEMON_PID" 2>/dev/null
-        rm -f /tmp/ac_preload_test_$$.log
+        rm -f "$AC_TMPDIR/ac_preload_test.log"
     else
         bad "could not protect the LD_PRELOAD victim pid for the periodic check"
     fi
@@ -890,17 +890,17 @@ fi
 
 if ./anticheat protect --pid "$VKLAYER_PID" >/dev/null 2>&1; then
     AC_VK_LAYER_CHECK_INTERVAL=2 ./anticheat start --foreground \
-        >/tmp/ac_vklayer_test_$$.log 2>&1 &
+        >"$AC_TMPDIR/ac_vklayer_test.log" 2>&1 &
     VKLAYER_DAEMON_PID=$!
     sleep 4
-    if grep -q "VK_LAYER_PATH=/tmp" /tmp/ac_vklayer_test_$$.log; then
+    if grep -q "VK_LAYER_PATH=/tmp" "$AC_TMPDIR/ac_vklayer_test.log"; then
         ok "periodic monitoring loop detected VK_LAYER_PATH (LOG_WARNING, not a ban-pipeline report)"
     else
         bad "periodic monitoring loop did not detect VK_LAYER_PATH"
     fi
     kill "$VKLAYER_DAEMON_PID" 2>/dev/null
     wait "$VKLAYER_DAEMON_PID" 2>/dev/null
-    rm -f /tmp/ac_vklayer_test_$$.log
+    rm -f "$AC_TMPDIR/ac_vklayer_test.log"
 else
     bad "could not protect the VK_LAYER_PATH victim pid for the periodic check"
 fi
@@ -989,10 +989,10 @@ MANIFESTEOF
         IMPLICIT_VPID3=$(pgrep -P "$IMPLICIT_SUDO_PID3" -f "sleep 300")
         if [ -n "$IMPLICIT_VPID3" ] && ./anticheat protect --pid "$IMPLICIT_VPID3" >/dev/null 2>&1; then
             AC_IMPLICIT_LAYER_CHECK_INTERVAL=2 ./anticheat start --foreground \
-                >"/tmp/ac_implicit_test_$$.log" 2>&1 &
+                >"$AC_TMPDIR/ac_implicit_test.log" 2>&1 &
             IMPLICIT_DAEMON_PID=$!
             sleep 3
-            if grep -q "unrecognized implicit Vulkan" "/tmp/ac_implicit_test_$$.log"; then
+            if grep -q "unrecognized implicit Vulkan" "$AC_TMPDIR/ac_implicit_test.log"; then
                 bad "periodic check warned before the layer was even present (bad baseline)"
             else
                 ok "periodic check established a silent baseline with no layer present"
@@ -1008,14 +1008,14 @@ MANIFESTEOF
 }
 MANIFESTEOF2
             sleep 5
-            if grep -q "unrecognized implicit Vulkan.*VK_LAYER_AC_TEST_$$" "/tmp/ac_implicit_test_$$.log"; then
+            if grep -q "unrecognized implicit Vulkan.*VK_LAYER_AC_TEST_$$" "$AC_TMPDIR/ac_implicit_test.log"; then
                 ok "periodic check detected the layer appearing mid-session"
             else
                 bad "periodic check did not detect the layer appearing mid-session"
             fi
             kill "$IMPLICIT_DAEMON_PID" 2>/dev/null
             wait "$IMPLICIT_DAEMON_PID" 2>/dev/null
-            rm -f "/tmp/ac_implicit_test_$$.log"
+            rm -f "$AC_TMPDIR/ac_implicit_test.log"
         else
             bad "could not protect the periodic-growth victim pid"
         fi
@@ -1061,10 +1061,10 @@ fi
 REPORT_PORT=18799
 REPORT_KEY="test-report-key-$$"
 ADMIN_KEY="test-admin-key-$$"
-REPORT_DB="/tmp/ac_report_test_$$.db"
+REPORT_DB="$AC_TMPDIR/ac_report_test.db"
 AC_SERVER_REPORT_KEY="$REPORT_KEY" AC_SERVER_ADMIN_KEY="$ADMIN_KEY" \
     python3 server/ac_server.py --host 127.0.0.1 --port "$REPORT_PORT" --db "$REPORT_DB" \
-    >/tmp/ac_report_server_$$.log 2>&1 &
+    >"$AC_TMPDIR/ac_report_server.log" 2>&1 &
 REPORT_SERVER_PID=$!
 REPORT_SERVER_READY=0
 for _ in $(seq 1 50); do
@@ -1078,10 +1078,10 @@ done
 [ "$REPORT_SERVER_READY" -eq 1 ] || bad "report server never became ready on port $REPORT_PORT"
 
 AC_BASELINE_CHECK_INTERVAL=2 AC_REPORT_URL="127.0.0.1:$REPORT_PORT" AC_REPORT_KEY="$REPORT_KEY" \
-    ./anticheat start --foreground >/tmp/ac_baseline_test_$$.log 2>&1 &
+    ./anticheat start --foreground >"$AC_TMPDIR/ac_baseline_test.log" 2>&1 &
 DAEMON_PID=$!
 sleep 4
-if grep -q "differs from saved baseline" /tmp/ac_baseline_test_$$.log; then
+if grep -q "differs from saved baseline" "$AC_TMPDIR/ac_baseline_test.log"; then
     ok "periodic baseline check detected tampering"
 else
     bad "periodic baseline check did not detect tampering"
@@ -1105,9 +1105,9 @@ else
 fi
 kill "$REPORT_SERVER_PID" 2>/dev/null
 wait "$REPORT_SERVER_PID" 2>/dev/null
-rm -f "$REPORT_DB" "$REPORT_DB-wal" "$REPORT_DB-shm" "/tmp/ac_report_server_$$.log"
+rm -f "$REPORT_DB" "$REPORT_DB-wal" "$REPORT_DB-shm" "$AC_TMPDIR/ac_report_server.log"
 DAEMON_PID=""
-rm -f /tmp/ac_baseline_test_$$.log
+rm -f "$AC_TMPDIR/ac_baseline_test.log"
 # The corruption above (sed -i ... deadbeef...) hits every saved baseline
 # in $BLDIR, not just VICTIM_PID's -- and baselines are keyed by file path,
 # not by pid, so a common shared library (libc.so.6, ld-linux...) stays
@@ -1130,12 +1130,12 @@ say "JIT allowlist: --jit downgrades anon-exec growth so it's still logged but n
 # real report is/isn't sent over real HTTP.
 make anon-exec-test >/dev/null 2>&1
 
-FIFO1=$(mktemp -u); mkfifo "$FIFO1"
+FIFO1="$AC_TMPDIR/anon_exec1.fifo"; mkfifo "$FIFO1"
 setsid ./test/anon_exec_test >"$FIFO1" 2>&1 &
 AE1_LINE=$(timeout 5 head -n1 "$FIFO1"); rm -f "$FIFO1"
 AE1_PID=$(printf '%s' "$AE1_LINE" | sed -n 's/^READY pid=\([0-9]*\)$/\1/p')
 
-FIFO2=$(mktemp -u); mkfifo "$FIFO2"
+FIFO2="$AC_TMPDIR/anon_exec2.fifo"; mkfifo "$FIFO2"
 setsid ./test/anon_exec_test >"$FIFO2" 2>&1 &
 AE2_LINE=$(timeout 5 head -n1 "$FIFO2"); rm -f "$FIFO2"
 AE2_PID=$(printf '%s' "$AE2_LINE" | sed -n 's/^READY pid=\([0-9]*\)$/\1/p')
@@ -1147,10 +1147,10 @@ if [ -n "$AE1_PID" ] && [ -n "$AE2_PID" ]; then
     JIT_REPORT_PORT=18800
     JIT_REPORT_KEY="test-jit-report-key-$$"
     JIT_ADMIN_KEY="test-jit-admin-key-$$"
-    JIT_REPORT_DB="/tmp/ac_jit_report_test_$$.db"
+    JIT_REPORT_DB="$AC_TMPDIR/ac_jit_report_test.db"
     AC_SERVER_REPORT_KEY="$JIT_REPORT_KEY" AC_SERVER_ADMIN_KEY="$JIT_ADMIN_KEY" \
         python3 server/ac_server.py --host 127.0.0.1 --port "$JIT_REPORT_PORT" --db "$JIT_REPORT_DB" \
-        >/tmp/ac_jit_report_server_$$.log 2>&1 &
+        >"$AC_TMPDIR/ac_jit_report_server.log" 2>&1 &
     JIT_REPORT_SERVER_PID=$!
     JIT_SERVER_READY=0
     for _ in $(seq 1 50); do
@@ -1164,18 +1164,18 @@ if [ -n "$AE1_PID" ] && [ -n "$AE2_PID" ]; then
     [ "$JIT_SERVER_READY" -eq 1 ] || bad "JIT-test report server never became ready on port $JIT_REPORT_PORT"
 
     AC_SCAN_CHECK_INTERVAL=2 AC_REPORT_URL="127.0.0.1:$JIT_REPORT_PORT" AC_REPORT_KEY="$JIT_REPORT_KEY" \
-        ./anticheat start --foreground >/tmp/ac_jit_test_$$.log 2>&1 &
+        ./anticheat start --foreground >"$AC_TMPDIR/ac_jit_test.log" 2>&1 &
     JIT_DAEMON_PID=$!
     sleep 3    # let the first scan cycle establish both pids' anon-exec baseline
     kill -USR1 "$AE1_PID" "$AE2_PID"
     sleep 3    # let the next scan cycle observe the growth
 
-    if grep -q "pid $AE1_PID .*possible code injection" /tmp/ac_jit_test_$$.log; then
+    if grep -q "pid $AE1_PID .*possible code injection" "$AC_TMPDIR/ac_jit_test.log"; then
         ok "non-allowlisted process's growth logged at CRITICAL"
     else
         bad "non-allowlisted process's growth was not logged as expected"
     fi
-    if grep -q "pid $AE2_PID .*expected for a JIT-marked process" /tmp/ac_jit_test_$$.log; then
+    if grep -q "pid $AE2_PID .*expected for a JIT-marked process" "$AC_TMPDIR/ac_jit_test.log"; then
         ok "allowlisted process's growth logged at WARNING, not CRITICAL"
     else
         bad "allowlisted process's growth was not logged as expected"
@@ -1206,7 +1206,7 @@ if [ -n "$AE1_PID" ] && [ -n "$AE2_PID" ]; then
     kill "$JIT_REPORT_SERVER_PID" 2>/dev/null
     wait "$JIT_REPORT_SERVER_PID" 2>/dev/null
     rm -f "$JIT_REPORT_DB" "$JIT_REPORT_DB-wal" "$JIT_REPORT_DB-shm" \
-        "/tmp/ac_jit_report_server_$$.log" /tmp/ac_jit_test_$$.log
+        "$AC_TMPDIR/ac_jit_report_server.log" "$AC_TMPDIR/ac_jit_test.log"
 else
     bad "anon_exec_test harness(es) did not report READY (got: '$AE1_LINE' / '$AE2_LINE')"
     # A pid that never got captured (empty/timed-out READY line) can't be
@@ -1227,8 +1227,7 @@ if rmmod anticheat 2>/dev/null; then bad "rmmod succeeded while locked"; else ok
 if ./anticheat unlock >/dev/null; then ok "unlocked"; else bad "unlock"; fi
 
 say "self-protection: daemon should register its own pid"
-DAEMON_LOG="$(mktemp)" || { echo "mktemp failed"; exit 1; }
-./anticheat start --foreground >"$DAEMON_LOG" 2>&1 &
+./anticheat start --foreground >"$AC_TMPDIR/ac_daemon.log" 2>&1 &
 DAEMON_PID=$!
 sleep 1
 if ./anticheat list | grep -qw -- "$DAEMON_PID"; then
