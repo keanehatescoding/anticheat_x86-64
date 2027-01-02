@@ -1498,30 +1498,53 @@ static int ac_add_prot_mm(struct mm_struct *mm, pid_t pid, const char *comm,
     return 0;
 }
 
-static int ac_add_prot_pid(pid_t pid, pid_t ref_pid, bool jit_allowed,
-                            char *comm_out)
+/* Linux fs/proc/array.c proc_pid_stat() field 22:
+ * nsec_to_clock_t(timens_add_boottime_ns(task->start_boottime)).
+ * This project requires NSEC_PER_SEC % USER_HZ == 0 (checked above),
+ * so nsec_to_clock_t's first branch reduces to div_u64(x,
+ * NSEC_PER_SEC / USER_HZ). The caller is assumed to read /proc in
+ * the init time namespace. */
+static u64 ac_task_starttime(const struct task_struct *t)
 {
+    return div_u64(t->start_boottime, NSEC_PER_SEC / USER_HZ);
+}
+
+/* Is the pinned task `t` the process that the caller meant? Its pid alone
+ * doesn't say: that process may have exited since the caller looked at it,
+ * and the pid may have gone to another one (#36). */
+static bool ac_task_is_expected(const struct task_struct *t,
+                                const struct ac_proc_id *id)
+{
+    return !id->starttime || ac_task_starttime(t) == id->starttime;
+}
+
+static int ac_add_prot_pid(struct ac_proc_id *id)
+{
+    pid_t pid = id->pid, ref_pid = id->ref_pid;
     struct task_struct *t = ref_pid > 0 ? ac_find_task_in_ns_of(pid, ref_pid)
                                          : ac_find_task(pid);
     struct mm_struct *mm;
     /* Snapshot via the canonical accessor (#19): a direct t->comm read can
      * tear against a concurrent PR_SET_NAME/exec rename. get_task_comm()
      * needs an array destination (BUILD_BUG_ON on pointers), so snapshot
-     * locally, then pad-copy into the caller's pointer buffer. */
+     * locally, then pad-copy into the caller's struct. */
     char comm[AC_MAX_COMM];
     int ret;
 
     if (!t)
         return -ESRCH;
+    if (!ac_task_is_expected(t, id)) {
+        put_task_struct(t);
+        return -ESTALE;
+    }
     get_task_comm(comm, t);
-    if (comm_out)
-        strscpy_pad(comm_out, comm, AC_MAX_COMM);
+    strscpy_pad(id->comm, comm, AC_MAX_COMM);
     mm = get_task_mm(t);
     if (!mm) {
         put_task_struct(t);
         return -ESRCH;  /* kernel thread, or already tearing down */
     }
-    ret = ac_add_prot_mm(mm, t->pid, comm, jit_allowed);
+    ret = ac_add_prot_mm(mm, t->pid, comm, id->jit_allowed != 0);
     put_task_struct(t);
     mmput(mm);           /* process context (ioctl): plain mmput() is fine */
     return ret;
@@ -3258,14 +3281,9 @@ static int ac_build_vma_snapshot(struct ac_fd_state *st, int pid,
      * same reference-liveness reasoning as ac_find_task_in_ns_of()'s own
      * comment. */
     st->resolved_pid = task_pid_nr(task);
-    /* Linux fs/proc/array.c proc_pid_stat() field 22:
-     * nsec_to_clock_t(timens_add_boottime_ns(task->start_boottime)).
-     * This project requires NSEC_PER_SEC % USER_HZ == 0 (checked above),
-     * so nsec_to_clock_t's first branch reduces to div_u64(x,
-     * NSEC_PER_SEC / USER_HZ). The caller is assumed to read /proc in
-     * the init time namespace. Read this immutable per-task value while
-     * `task` is pinned; do not re-resolve resolved_pid/pid afterward. */
-    st->starttime = div_u64(task->start_boottime, NSEC_PER_SEC / USER_HZ);
+    /* Read this immutable per-task value while `task` is pinned; do not
+     * re-resolve resolved_pid/pid afterward. */
+    st->starttime = ac_task_starttime(task);
     get_task_comm(tcomm, task);
     mm = get_task_mm(task);
     put_task_struct(task);
@@ -3476,7 +3494,7 @@ static long ac_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 
         if (copy_from_user(&a, uarg, sizeof(a)))
             return -EFAULT;
-        ret = ac_add_prot_pid(a.pid, a.ref_pid, a.jit_allowed != 0, a.comm);
+        ret = ac_add_prot_pid(&a);
         if (ret == 0 && READ_ONCE(ac_verbose))
             pr_info("protected pid %d (%s)\n", a.pid, a.comm);
         return ret;
@@ -3492,6 +3510,10 @@ static long ac_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
                            : ac_find_task(d.pid);
         if (!t)
             return -ESRCH;
+        if (!ac_task_is_expected(t, &d)) {
+            put_task_struct(t);
+            return -ESTALE;
+        }
         mm = get_task_mm(t);
         put_task_struct(t);
         if (!mm)
