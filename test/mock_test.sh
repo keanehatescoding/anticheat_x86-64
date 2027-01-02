@@ -301,6 +301,20 @@ echo "== events =="
 expect_out "events: ptrace denied"     "PTRACE-DENIED"  env AC_MOCK_ATTACK=1 ./anticheat events
 expect_out "events: info"              "INFO"           ./anticheat events
 
+echo "== status: privsep mode =="
+# As root the worker can really start, and the mode is "split" in both cases.
+# AC_MOCK_ROOT also makes `id -u` say 0, so ask the kernel.
+if [ "$(awk '/^Uid:/ { print $2 }' /proc/self/status)" -ne 0 ]; then
+    expect_out "status: auto falls back" \
+        "privsep (vulkan json): unavailable-fallback (monolithic fallback)" \
+        env -u AC_VKLAYER_SPLIT AC_PRIVSEP=auto ./anticheat status
+    expect_out "status: required doesn't" \
+        "privsep (vulkan json): unavailable-required (AC_PRIVSEP=required; no fallback" \
+        env -u AC_VKLAYER_SPLIT AC_PRIVSEP=required ./anticheat status
+fi
+expect_out "status: privsep off" "privsep (vulkan json): monolithic (off via" \
+    env AC_PRIVSEP=off ./anticheat status
+
 echo "== lock / unlock =="
 expect_rc  "lock"                     0 ./anticheat lock
 expect_out "status: locked"            "locked            : 1" ./anticheat status

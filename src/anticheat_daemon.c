@@ -134,6 +134,7 @@ static int ac_privsep_state_read_current(char *mode_buf, size_t mode_bufsz,
                                          int *fallback_out, pid_t *pid_out,
                                          int *current_out);
 static const char *ac_privsep_mode_str(void);
+static const char *ac_privsep_mode_note(const char *name);
 static void ac_privsep_reset_for_test(void);
 /* #161 ELF symbol worker (implementation alongside the Vulkan worker). */
 struct ac_elf_loc;
@@ -402,22 +403,17 @@ static int cmd_status(void)
             daemon_pid > 0 &&
             (kill(daemon_pid, 0) == 0 || errno == EPERM) &&
             ac_pid_is_unreaped_zombie(daemon_pid) == 0) {
-            printf("  privsep (vulkan json): %s (daemon pid %ld, "
+            printf("  privsep (vulkan json): %s%s (daemon pid %ld, "
                    "consecutive worker failures %d%s)\n",
-                   daemon_mode, (long)daemon_pid, daemon_consec,
+                   daemon_mode, ac_privsep_mode_note(daemon_mode),
+                   (long)daemon_pid, daemon_consec,
                    daemon_fallback ? ", monolithic fallback active" : "");
         } else {
-            int privsep_mode = ac_privsep_probe();
+            const char *local_mode = ac_privsep_mode_str();
 
             printf("  privsep (vulkan json): %s%s "
                    "(local probe; no current live daemon policy record)\n",
-                   ac_privsep_mode_str(),
-                   privsep_mode == AC_PRIVSEP_MODE_UNAVAILABLE ?
-                       " (unavailable; monolithic fallback)" :
-                   privsep_mode == AC_PRIVSEP_MODE_UNAVAILABLE_REQUIRED ?
-                       " (unavailable; AC_PRIVSEP=required, per-call failures inconclusive)" :
-                   privsep_mode == AC_PRIVSEP_MODE_MONOLITHIC ?
-                       " (off via AC_VKLAYER_SPLIT/AC_PRIVSEP)" : "");
+                   local_mode, ac_privsep_mode_note(local_mode));
         }
     }
     ac_close();
@@ -5332,7 +5328,9 @@ static int ac_privsep_state_mode_valid(const char *mode)
 {
     return strcmp(mode, "split") == 0 ||
            strcmp(mode, "monolithic") == 0 ||
-           strcmp(mode, "unavailable") == 0;
+           strcmp(mode, "unavailable") == 0 ||     /* older daemons */
+           strcmp(mode, "unavailable-fallback") == 0 ||
+           strcmp(mode, "unavailable-required") == 0;
 }
 
 /* A published record is trusted by a reader running as `euid` only if
@@ -5540,10 +5538,31 @@ static const char *ac_privsep_mode_name(int mode)
     switch (mode) {
     case AC_PRIVSEP_MODE_SPLIT:    return "split";
     case AC_PRIVSEP_MODE_MONOLITHIC: return "monolithic";
-    case AC_PRIVSEP_MODE_UNAVAILABLE:
-    case AC_PRIVSEP_MODE_UNAVAILABLE_REQUIRED: return "unavailable";
+    case AC_PRIVSEP_MODE_UNAVAILABLE: return "unavailable-fallback";
+    case AC_PRIVSEP_MODE_UNAVAILABLE_REQUIRED: return "unavailable-required";
     default:                       return "unknown";
     }
+}
+
+/* What a mode name means for the results, for the status command.  It takes
+ * the name because that is what the daemon's record carries:
+ * "unavailable-fallback" still detects everything, "unavailable-required" may
+ * detect nothing.  Older daemons published "unavailable" for both, and one can
+ * still be running when this binary is already installed. */
+static const char *ac_privsep_mode_note(const char *name)
+{
+    if (strcmp(name, ac_privsep_mode_name(AC_PRIVSEP_MODE_UNAVAILABLE)) == 0)
+        return " (monolithic fallback)";
+    if (strcmp(name, "unavailable") == 0)
+        return " (from an older daemon; no fallback if it runs with "
+               "AC_PRIVSEP=required)";
+    if (strcmp(name,
+               ac_privsep_mode_name(AC_PRIVSEP_MODE_UNAVAILABLE_REQUIRED)) == 0)
+        return " (AC_PRIVSEP=required; no fallback, failed checks are "
+               "inconclusive)";
+    if (strcmp(name, ac_privsep_mode_name(AC_PRIVSEP_MODE_MONOLITHIC)) == 0)
+        return " (off via AC_VKLAYER_SPLIT/AC_PRIVSEP)";
+    return "";
 }
 
 __attribute__((unused))
@@ -9442,7 +9461,7 @@ static void ac_periodic_implicit_pass(const struct ac_prot_list *pl)
                  * AC_PRIVSEP=required cached UNAVAILABLE_REQUIRED; a
                  * real batch exchange proves split works, so promote
                  * and publish instead of leaving status on
-                 * "unavailable" forever.  Update mode and counters
+                 * "unavailable-required" forever.  Update mode and counters
                  * together before the single recovery publication. */
                 if (promoting)
                     logmsg(LOG_INFO, "privsep: Vulkan worker usable; "
