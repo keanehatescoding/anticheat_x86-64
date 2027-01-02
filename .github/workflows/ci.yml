@@ -152,6 +152,33 @@ jobs:
       - name: AUR sha256sums placeholder guard
         run: ./scripts/check-aur-checksum.sh
 
+  # --- report server on every supported distribution ---
+  # The userspace job above runs these same tests on the runner's Python and
+  # SQLite only. This runs them with the versions the packages use.
+  server:
+    name: server tests (${{ matrix.image }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { distro: debian, image: "debian:trixie" }
+          - { distro: debian, image: "ubuntu:24.04" }
+          - { distro: debian, image: "ubuntu:26.04" }
+          - { distro: fedora, image: "fedora:latest" }
+          - { distro: arch, image: "archlinux:latest" }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - name: Run every server test
+        env:
+          IMAGE: ${{ matrix.image }}
+          DISTRO: ${{ matrix.distro }}
+        run: |
+          docker run --rm -v "$PWD:/src:ro" "$IMAGE" \
+            /src/scripts/server-tests.sh "$DISTRO"
+
   # --- #34 privsep: real-privilege proof of the Vulkan JSON worker ---
   # Blocked-worker /proc status (uid/caps/NoNewPrivs/seccomp), SIGSYS +
   # x32 canaries, hung-worker self-kill + reap, and worker-vs-monolithic

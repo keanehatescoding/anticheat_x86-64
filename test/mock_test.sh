@@ -510,6 +510,33 @@ if [ "$per_audit_count" -eq 1 ]; then pass "periodic LD_AUDIT warned exactly onc
 ./anticheat unprotect --pid $PER_PID >/dev/null 2>&1 || true
 kill $PER_PID 2>/dev/null; wait $PER_PID 2>/dev/null || true
 
+# run_helper <desc> <helper> [VAR=value...]
+# A test program with its own PASS/FAIL lines. It gets an empty mock state of
+# its own: it drains the event ring and protects its own child.
+run_helper() {
+    local desc="$1" helper="$2"; shift 2
+    local state="$AC_MOCK_STATE.helper" out rc
+    rm -f "$state"
+    out=$(timeout -k 2 60 env AC_MOCK_STATE="$state" "$@" "$helper" 2>&1)
+    rc=$?
+    rm -f "$state"
+    if [ "$rc" -eq 0 ]; then
+        pass "$desc"
+    else
+        fail "$desc (rc=$rc): $(printf '%s' "$out" | grep -v '^PASS')"
+    fi
+}
+
+echo "== begin/get/end pagination, caps and GET_EVENTS blocking (mock) =="
+run_helper "pagination: results within the caps" ./test/pagination_test
+run_helper "pagination: results over the caps are truncated, block_ms is clamped" \
+    ./test/pagination_test AC_MOCK_PAGINATION=1
+
+echo "== process_vm_readv/writev against a protected process (mock) =="
+run_helper "process_vm: denied with ESRCH and reported" ./test/process_vm_test
+run_helper "process_vm: denied, reported and the attacker killed" \
+    ./test/process_vm_test AC_MOCK_ATTACK=1
+
 
 echo
 if [ "$FAIL" -eq 0 ]; then
