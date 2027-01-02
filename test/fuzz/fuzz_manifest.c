@@ -59,8 +59,13 @@
  * the checks stricter. */
 #define MODEL_STR 512                   /* more than the daemon holds */
 
+/* HAS_NAME and HAS_LIB are for the members that the loader uses: the first of
+ * that name, if it is a string. ANY_NAME and ANY_LIB are for the first string
+ * of that name, even after one that isn't a string. The daemon may report
+ * that, and it is what `name` and `lib` hold. */
 enum { HAS_NAME = 1, HAS_LIB = 2, HAS_DISABLE = 4, LIB_ESCAPED = 8,
-       NOT_LOADED = 16 };       /* the loader doesn't take it for a layer */
+       NOT_LOADED = 16,         /* the loader doesn't take it for a layer */
+       ANY_NAME = 32, ANY_LIB = 64, HAS_COMPONENTS = 128 };
 
 struct model_layer {
     unsigned int has;
@@ -141,31 +146,32 @@ static int model_string(struct model *m, char *out, size_t outsz)
     return model_eat(m, '"');
 }
 
-/* Is the library path that the daemon reports the loader's? It is only for
- * display, so one with escapes or invalid UTF-8, or that doesn't fit, needn't
- * be. */
+/* Is the library path that the daemon reports this layer's, or empty if it has
+ * none? It is only for display, so one that doesn't fit may be cut, and one
+ * with escapes or invalid UTF-8 may differ. */
 static int same_library(const struct ac_implicit_layer *got,
                         const struct model_layer *want)
 {
     const char *c;
 
-    if (!(want->has & HAS_LIB) || (want->has & LIB_ESCAPED) ||
-        strlen(got->library_path) == AC_MANIFEST_STR_LEN - 1)
+    if (!(want->has & ANY_LIB))
+        return (want->has & HAS_COMPONENTS) && !got->library_path[0];
+    if (want->has & LIB_ESCAPED)
         return 1;
     for (c = want->lib; *c; c++)
         if ((unsigned char)*c >= 0x80)
             return 1;
-    return strcmp(got->library_path, want->lib) == 0;
+    return strncmp(got->library_path, want->lib, AC_MANIFEST_STR_LEN - 1) == 0;
 }
 
 /* Could `got` be the daemon's report of `want`? Not if it has another name, or
- * if it would look up the wrong disable variable or wrongly none. A name or
- * path that the loader finds missing isn't compared. */
+ * if it would look up the wrong disable variable or wrongly none. */
 static int same_layer(const struct ac_implicit_layer *got,
                       const struct model_layer *want)
 {
-    if ((want->has & HAS_NAME) && !(got->flags & AC_LAYER_NAME_UNTRUSTED) &&
-        strcmp(got->name, want->name) != 0)
+    if (!(want->has & ANY_NAME) ||
+        (!(got->flags & AC_LAYER_NAME_UNTRUSTED) &&
+         strcmp(got->name, want->name) != 0))
         return 0;
     if (!(got->flags & AC_LAYER_DISABLE_UNPROVEN) &&
         strcmp(got->disable_env,
@@ -191,8 +197,10 @@ static void model_layer_end(struct model *m)
         m->right++;
         m->next = m->layers;
     }
-    if (m->missed || (l->has & (HAS_NAME | HAS_LIB | NOT_LOADED)) !=
-                     (HAS_NAME | HAS_LIB))
+    /* The loader drops some of these, such as one with both a path and
+     * components; the daemon must still report them. */
+    if (m->missed || (l->has & (HAS_NAME | NOT_LOADED)) != HAS_NAME ||
+        !(l->has & (HAS_LIB | HAS_COMPONENTS)))
         return;
     while (m->passed < found->count &&
            !same_layer(&found->layer[m->passed], l))
@@ -242,6 +250,7 @@ static int model_value(struct model *m, enum model_ctx ctx,
     do {
         enum model_ctx sub = IN_OTHER;
         char *value = NULL;     /* where a string goes */
+        int repeated = 0;
 
         name[0] = '\0';
         if (object) {
@@ -274,13 +283,17 @@ static int model_value(struct model *m, enum model_ctx ctx,
             seen |= 4U;
             sub = IN_DISABLE;
         } else if (ctx == IN_LAYER && !strcasecmp(name, "name") &&
-                   !(seen & 8U)) {
+                   !(l->has & ANY_NAME)) {
+            repeated = (seen & 8U) != 0;
             seen |= 8U;
             value = l->name;
         } else if (ctx == IN_LAYER && !strcasecmp(name, "library_path") &&
-                   !(seen & 16U)) {
+                   !(l->has & ANY_LIB)) {
+            repeated = (seen & 16U) != 0;
             seen |= 16U;
             value = l->lib;
+        } else if (ctx == IN_LAYER && !strcasecmp(name, "component_layers")) {
+            l->has |= HAS_COMPONENTS;
         }
         model_ws(m);
         /* The name and path must be strings. */
@@ -291,7 +304,9 @@ static int model_value(struct model *m, enum model_ctx ctx,
                 return 0;
             if (value == l->lib && memchr(start, '\\', (size_t)(m->p - start)))
                 l->has |= LIB_ESCAPED;
-            l->has |= value == l->name ? HAS_NAME : HAS_LIB;
+            l->has |= value == l->name ? ANY_NAME : ANY_LIB;
+            if (!repeated)
+                l->has |= value == l->name ? HAS_NAME : HAS_LIB;
             continue;
         }
         /* Only an object can be a layer or hold a variable. */

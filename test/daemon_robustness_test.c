@@ -533,9 +533,9 @@ static void test_disable_variable(void)
 #define T_L8         T_L("1") "," T_L("2") "," T_L("3") "," T_L("4") "," \
                      T_L("5") "," T_L("6") "," T_L("7") "," T_L("8")
 
-/* `want` is each layer's name, then "~" if it may not be the loader's, ":" and
- * its disable variable if that counts, or ":?" if it is unproven.  "?" at the
- * end says that there are more layers. */
+/* `want` is each layer's name, then "~" if it may not be the loader's, "!" if it
+ * has no library path, ":" and its disable variable if that counts, or ":?" if
+ * it is unproven.  "?" at the end says that there are more layers. */
 static void test_manifest_layers(void)
 {
     static const struct {
@@ -590,6 +590,19 @@ static void test_manifest_layers(void)
           "1 2 3 4 5 6 7 8 ?" },
         { "one more that isn't a layer", "{\"layers\":[" T_L8 ",{}]}",
           "1 2 3 4 5 6 7 8 " },
+        { "a meta-layer", "{\"layers\":[{\"name\":\"A\",\"component_layers\":["
+          "\"B\",\"name\"]," T_DIS("X") "}," T_LD("B", "Y") "]}",
+          "A!:X B:Y " },
+        { "a meta-layer with a path that isn't a string", "{\"layer\":{"
+          "\"name\":\"A\",\"library_path\":1,\"component_layers\":[]}}", "A! " },
+        { "a meta-layer with odd members", "{\"layer\":{\"name\":\"A\","
+          "\"Component\\u005fLayers\":[\"B\"]," T_DIS("X") "}}", "A!:? " },
+        { "one with both a path and components", "{\"layer\":{\"name\":\"A\","
+          "\"library_path\":\"/A.so\",\"component_layers\":[\"B\"]}}", "A " },
+        { "none with components but no name", "{\"layer\":{"
+          "\"component_layers\":[\"B\"]}}", "" },
+        { "none without a path or components", "{\"layers\":[{\"name\":\"A\","
+          "\"component_layers\":[\"B\"]},{\"name\":\"B\"}]}", "A! " },
         { "none at the root", T_L("A"), "" },
         { "none without \"layer\" or \"layers\"", "{" T_V("1.0.0")
           "\"metadata\":{\"NAME\":\"A\",\"LIBRARY_PATH\":\"/A.so\"}}", "" },
@@ -610,9 +623,10 @@ static void test_manifest_layers(void)
         for (j = 0, off = 0, libs = 1; j < m->count; j++) {
             const struct ac_implicit_layer *l = &m->layer[j];
             int unproven = (l->flags & AC_LAYER_DISABLE_UNPROVEN) != 0;
-            int len = snprintf(got + off, sizeof(got) - off, "%.20s%s%s%.20s%s ",
+            int len = snprintf(got + off, sizeof(got) - off, "%.20s%s%s%s%.20s%s ",
                                l->name,
                                l->flags & AC_LAYER_NAME_UNTRUSTED ? "~" : "",
+                               l->library_path[0] ? "" : "!",
                                l->disable_env[0] || unproven ? ":" : "",
                                l->disable_env, unproven ? "?" : "");
 
@@ -620,7 +634,7 @@ static void test_manifest_layers(void)
                 break;
             off += (size_t)len;
             snprintf(lib, sizeof(lib), "/%.20s.so", l->name);
-            libs &= strcmp(l->library_path, lib) == 0;
+            libs &= !l->library_path[0] || strcmp(l->library_path, lib) == 0;
         }
         if (m->unread)
             snprintf(got + off, sizeof(got) - off, "?");

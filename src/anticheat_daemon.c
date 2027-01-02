@@ -4392,7 +4392,8 @@ static int json_span_copy(const struct json_span *s, char *out, size_t outsz)
 }
 
 /* The members of a layer that we use. */
-enum { AC_LAYER_NAME, AC_LAYER_LIBRARY, AC_LAYER_DISABLE, AC_LAYER_NVALUES };
+enum { AC_LAYER_NAME, AC_LAYER_LIBRARY, AC_LAYER_DISABLE, AC_LAYER_COMPONENTS,
+       AC_LAYER_NVALUES };
 
 static void ac_layer_disable_unproven(struct ac_implicit_layer *l)
 {
@@ -4400,9 +4401,10 @@ static void ac_layer_disable_unproven(struct ac_implicit_layer *l)
     l->flags |= AC_LAYER_DISABLE_UNPROVEN;
 }
 
-/* Adds a layer to *out if it has a name and a library_path; one missing either
- * is skipped, not guessed at. `seen` is the members it has, as bits; if that
- * includes a disable variable, sets the layer's bit in *declared. */
+/* Adds a layer to *out if it has a name and either a library_path or, as a
+ * meta-layer, which makes the loader load other layers, component_layers. Any
+ * other is skipped, not guessed at. `seen` is the members it has, as bits; if
+ * that includes a disable variable, sets the layer's bit in *declared. */
 static void ac_manifest_add_layer(struct ac_manifest_layers *out,
                                   const struct json_span *value,
                                   unsigned int seen, unsigned int *declared)
@@ -4410,7 +4412,8 @@ static void ac_manifest_add_layer(struct ac_manifest_layers *out,
     struct ac_implicit_layer *l;
     int exact;
 
-    if (!value[AC_LAYER_NAME].p || !value[AC_LAYER_LIBRARY].p)
+    if (!value[AC_LAYER_NAME].p ||
+        (!value[AC_LAYER_LIBRARY].p && !(seen & (1U << AC_LAYER_COMPONENTS))))
         return;
     if (out->count >= AC_MANIFEST_MAX_LAYERS) {
         out->unread = 1;
@@ -4462,7 +4465,7 @@ static void ac_parse_layer_manifest(const char *json, size_t len,
 {
     static const char *const root_names[] = { "layer", "layers" };
     static const char *const layer_names[AC_LAYER_NVALUES] = {
-        "name", "library_path", "disable_environment",
+        "name", "library_path", "disable_environment", "component_layers",
     };
     enum { LAYER, LAYERS };
     struct json_span value[AC_LAYER_NVALUES], s;
@@ -7167,7 +7170,8 @@ static unsigned int g_implicit_scan_unread;
  * AC_MAX_IMPLICIT_LAYERS total across all directories -- more than that
  * many implicit layers on one machine would be extraordinary, and the
  * manifests they are in count as unread). A
- * layer missing "name" or "library_path" is skipped, not guessed at.
+ * layer without a "name", or with neither "library_path" nor
+ * "component_layers", is skipped, not guessed at.
  * A missing directory is the overwhelmingly common case (most machines
  * have none of these paths at all) and is silently skipped, not an
  * error.  Returns -1 only for an isolated-worker inconclusive. */

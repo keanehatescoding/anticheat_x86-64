@@ -531,8 +531,8 @@ own `$HOME`, which would silently miss the entire per-user vector.
 **Manifests are parsed, never executed, and never trusted as well-formed.**
 This is exactly the kind of file the check exists to be suspicious of, so
 `ac_parse_layer_manifest()` is a small, targeted parser for the specific
-fields this schema needs (each layer's `name`, `library_path`, and the first
-key inside its `disable_environment` object) — not a general JSON parser, bounded
+fields this schema needs (each layer's `name`, `library_path`, whether it has
+`component_layers`, and the first key inside its `disable_environment` object) — not a general JSON parser, bounded
 and defensive throughout, the same posture as `elf_find_symbol_offset()` in
 the render-hook check.
 Nothing from a discovered layer's `library_path` is ever opened or loaded,
@@ -542,8 +542,10 @@ the same directory don't crash or hang the check, they're just skipped.
 
 **Every layer in a manifest is checked.** One file can describe several
 layers, and the Vulkan loader accepts member names in any case (`"Name"`) and
-with JSON escapes, so the daemon does too. It reports each layer that has both
-a `name` and a `library_path`, up to 8 per file. A file with more than that
+with JSON escapes, so the daemon does too. It reports each layer that has a
+`name` and a `library_path`, and each meta-layer, which has `component_layers`
+instead of a library and makes the loader load those layers; that one is listed
+with `(no library_path)`. It reports up to 8 per file. A file with more than that
 counts as not fully read, like one over 64 KiB: the scan reports the layers it
 has and says that its coverage is incomplete.
 
@@ -552,7 +554,7 @@ layer from the report, so a manifest could be written to make the daemon see
 a different variable than the loader does. If a file is unusual in a way that
 could do that, the daemon looks up the variable of none of its layers. That is
 the case when a member it uses (`layer` or `layers`, `name`, `library_path`,
-`disable_environment`) is repeated or not spelled exactly like this, when there
+`component_layers`, `disable_environment`) is repeated or not spelled exactly like this, when there
 is another object beside the layers, or when the file is cut short. A layer's
 variable also doesn't count if any of the values used for that layer contains
 escapes or invalid UTF-8, or is longer than 255 bytes. A layer whose variable
