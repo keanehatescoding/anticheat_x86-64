@@ -352,19 +352,22 @@ static int dma_group(const char *root, const char *name, void *arg)
     return 0;
 }
 
+/* What the kernel's isspace() accepts, which includes the byte 0xa0. */
+#define KERNEL_SPACE " \t\n\v\f\r\xa0"
+
 /* Takes the next argument off the command line, without its quotes, the way the
  * kernel's next_arg() does: a quote anywhere protects spaces up to the next
  * one, but only those around the whole argument or its value are removed.
  * *val is NULL if the argument has no "=". Returns NULL at the end. */
 static char *next_arg(char **args, char **val)
 {
-    char *p = *args + strspn(*args, " \t\n"), *param, *end, *eq = NULL;
+    char *p = *args + strspn(*args, KERNEL_SPACE), *param, *end, *eq = NULL;
     int quoted = *p == '"', in_quote = quoted;
 
     if (!*p)
         return NULL;
     param = p += quoted;
-    for (; *p && (in_quote || !strchr(" \t\n", *p)); p++) {
+    for (; *p && (in_quote || !strchr(KERNEL_SPACE, *p)); p++) {
         if (*p == '=' && !eq && p != param)
             eq = p;
         if (*p == '"')

@@ -269,6 +269,9 @@ int main(void)
     cmdline("iommu.passthrough=enable iommu=pt", AC_POSTURE_NO);
     cmdline("iommu.passthrough=enable iommu=nopt", AC_POSTURE_YES);
     cmdline("quiet -- iommu=pt", AC_POSTURE_YES);
+    cmdline("iommu=nopt\riommu=pt", AC_POSTURE_NO);
+    cmdline("quiet\viommu=pt\fro", AC_POSTURE_NO);
+    cmdline("quiet\xa0" "iommu=pt", AC_POSTURE_NO);
     cmdline("iommu=\"pt\"", AC_POSTURE_NO);
     cmdline("quiet \"iommu=force,pt\" ro", AC_POSTURE_NO);
     cmdline("iommu.passthrough=\"1\"", AC_POSTURE_NO);
