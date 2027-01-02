@@ -1126,7 +1126,8 @@ static void test_privsep_mode(void)
     CHECK(ac_privsep_use_worker() == (mode == AC_PRIVSEP_MODE_SPLIT),
           "privsep auto: worker used iff probe succeeded");
     CHECK(strcmp(ac_privsep_mode_str(),
-                 mode == AC_PRIVSEP_MODE_SPLIT ? "split" : "unavailable") == 0,
+                 mode == AC_PRIVSEP_MODE_SPLIT ? "split" :
+                 "unavailable-fallback") == 0,
           "privsep auto: mode_str matches probed mode");
 
     /* Explicit off: monolithic, no probe round trip. */
@@ -1659,7 +1660,7 @@ static void test_privsep_policy(void)
             } modes[] = {
                 { AC_PRIVSEP_MODE_SPLIT, "split", "" },
                 { AC_PRIVSEP_MODE_MONOLITHIC, "monolithic", "off via" },
-                { AC_PRIVSEP_MODE_UNAVAILABLE, "unavailable",
+                { AC_PRIVSEP_MODE_UNAVAILABLE, "unavailable-fallback",
                   "monolithic fallback" },
                 { AC_PRIVSEP_MODE_UNAVAILABLE_REQUIRED, "unavailable-required",
                   "no fallback" },
@@ -1679,6 +1680,13 @@ static void test_privsep_policy(void)
                       "published mode names the policy and reads back");
             }
             g_privsep_mode = saved_mode;
+            /* What a daemon from before the two names publishes. */
+            CHECK(ac_privsep_state_publish("unavailable", 0, 0, getpid()) == 0 &&
+                  ac_privsep_state_read(mode, sizeof(mode), &consec,
+                                        &fallback, &pid_seen) == 0 &&
+                  strstr(ac_privsep_mode_note(mode), "older daemon") &&
+                  !strstr(ac_privsep_mode_note(mode), "monolithic fallback"),
+                  "an older daemon's \"unavailable\" is read as ambiguous");
         }
         /* A record another account could have written is not trusted:
          * the reader requires the file owned by this euid and not

@@ -1237,6 +1237,14 @@ int stat64(const char *path, struct stat64 *st)
     return real(map_files_redirect(path), st);
 }
 
+/* A daemon that really runs on this machine publishes its worker policy here,
+ * and status prefers that to its own environment. Hide it from the tests. */
+static int is_real_policy_record(const char *path, int flags)
+{
+    return path && (flags & O_ACCMODE) == O_RDONLY &&
+           strcmp(path, "/run/anticheat-daemon/privsep.state") == 0;
+}
+
 static int mock_open_common(void)
 {
     load_state();
@@ -1256,6 +1264,10 @@ int open(const char *path, int flags, ...)
         real = dlsym(RTLD_NEXT, "open");
     if (is_mock_path(path))
         return mock_open_common();
+    if (is_real_policy_record(path, flags)) {
+        errno = ENOENT;
+        return -1;
+    }
     path = map_files_redirect(path);
     /* environ mock */
     if (getenv("AC_MOCK_ENVIRON") && is_environ_path(path)) {
@@ -1291,6 +1303,10 @@ int open64(const char *path, int flags, ...)
         real = dlsym(RTLD_NEXT, "open64");
     if (is_mock_path(path))
         return mock_open_common();
+    if (is_real_policy_record(path, flags)) {
+        errno = ENOENT;
+        return -1;
+    }
     path = map_files_redirect(path);
     if (getenv("AC_MOCK_ENVIRON") && is_environ_path(path)) {
         int fd = make_fake_environ_fd();
@@ -1329,6 +1345,10 @@ int openat(int dirfd, const char *path, int flags, ...)
         real = dlsym(RTLD_NEXT, "openat");
     if (is_mock_path(path))
         return mock_open_common();
+    if (is_real_policy_record(path, flags)) {
+        errno = ENOENT;
+        return -1;
+    }
     path = map_files_redirect(path);
     if (getenv("AC_MOCK_ENVIRON") && is_environ_at(dirfd, path)) {
         int fd = make_fake_environ_fd();
@@ -1433,6 +1453,10 @@ int openat64(int dirfd, const char *path, int flags, ...)
         real = dlsym(RTLD_NEXT, "openat64");
     if (is_mock_path(path))
         return mock_open_common();
+    if (is_real_policy_record(path, flags)) {
+        errno = ENOENT;
+        return -1;
+    }
     path = map_files_redirect(path);
     if (getenv("AC_MOCK_ENVIRON") && is_environ_path(path)) {
         int fd = make_fake_environ_fd();

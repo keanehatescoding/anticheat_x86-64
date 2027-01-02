@@ -5232,7 +5232,8 @@ static int ac_privsep_state_mode_valid(const char *mode)
 {
     return strcmp(mode, "split") == 0 ||
            strcmp(mode, "monolithic") == 0 ||
-           strcmp(mode, "unavailable") == 0 ||
+           strcmp(mode, "unavailable") == 0 ||     /* older daemons */
+           strcmp(mode, "unavailable-fallback") == 0 ||
            strcmp(mode, "unavailable-required") == 0;
 }
 
@@ -5441,19 +5442,24 @@ static const char *ac_privsep_mode_name(int mode)
     switch (mode) {
     case AC_PRIVSEP_MODE_SPLIT:    return "split";
     case AC_PRIVSEP_MODE_MONOLITHIC: return "monolithic";
-    case AC_PRIVSEP_MODE_UNAVAILABLE: return "unavailable";
+    case AC_PRIVSEP_MODE_UNAVAILABLE: return "unavailable-fallback";
     case AC_PRIVSEP_MODE_UNAVAILABLE_REQUIRED: return "unavailable-required";
     default:                       return "unknown";
     }
 }
 
 /* What a mode name means for the results, for the status command.  It takes
- * the name because that is what the daemon's record carries: "unavailable"
- * still detects everything, "unavailable-required" may detect nothing. */
+ * the name because that is what the daemon's record carries:
+ * "unavailable-fallback" still detects everything, "unavailable-required" may
+ * detect nothing.  Older daemons published "unavailable" for both, and one can
+ * still be running when this binary is already installed. */
 static const char *ac_privsep_mode_note(const char *name)
 {
     if (strcmp(name, ac_privsep_mode_name(AC_PRIVSEP_MODE_UNAVAILABLE)) == 0)
         return " (monolithic fallback)";
+    if (strcmp(name, "unavailable") == 0)
+        return " (from an older daemon; no fallback if it runs with "
+               "AC_PRIVSEP=required)";
     if (strcmp(name,
                ac_privsep_mode_name(AC_PRIVSEP_MODE_UNAVAILABLE_REQUIRED)) == 0)
         return " (AC_PRIVSEP=required; no fallback, failed checks are "

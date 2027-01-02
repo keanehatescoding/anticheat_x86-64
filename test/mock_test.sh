@@ -239,7 +239,7 @@ echo "== status: privsep mode =="
 # AC_MOCK_ROOT also makes `id -u` say 0, so ask the kernel.
 if [ "$(awk '/^Uid:/ { print $2 }' /proc/self/status)" -ne 0 ]; then
     expect_out "status: auto falls back" \
-        "privsep (vulkan json): unavailable (monolithic fallback)" \
+        "privsep (vulkan json): unavailable-fallback (monolithic fallback)" \
         env -u AC_VKLAYER_SPLIT AC_PRIVSEP=auto ./anticheat status
     expect_out "status: required doesn't" \
         "privsep (vulkan json): unavailable-required (AC_PRIVSEP=required; no fallback" \

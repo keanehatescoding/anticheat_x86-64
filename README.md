@@ -614,7 +614,7 @@ as successful only when at least one batch exchange completed and the
 whole split parse succeeded: a first batch that completes followed by a
 later batch that fails is a failed pass and does not publish `split`.
 This is separate from `AC_PRIVSEP=auto` startup fallback. After a failed
-startup probe the mode is `unavailable` if the daemon parses in-process
+startup probe the mode is `unavailable-fallback` if the daemon parses in-process
 instead, and `unavailable-required` if `AC_PRIVSEP=required` forbids that, so
 that checks are inconclusive while the worker keeps failing. `status` reads
 the live daemon's published policy record (mode, consecutive failure
