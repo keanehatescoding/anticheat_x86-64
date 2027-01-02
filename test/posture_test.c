@@ -249,7 +249,19 @@ int main(void)
     cmdline("iommu=pt iommu=nopt", AC_POSTURE_YES);
     cmdline("iommu.passthrough=0 iommu=pt", AC_POSTURE_NO);
     cmdline("iommu.passthrough=", AC_POSTURE_YES);
-    cmdline("xiommu=pt iommu=ptx", AC_POSTURE_YES);
+    cmdline("xiommu=pt", AC_POSTURE_YES);
+    /* The kernel compares only the start of each value. */
+    cmdline("iommu=ptx", AC_POSTURE_NO);
+    cmdline("iommu=pt iommu=noptx", AC_POSTURE_YES);
+    cmdline("iommu=usedac,pt", AC_POSTURE_YES);
+    cmdline("iommu=pt,usedac,nopt", AC_POSTURE_NO);
+    /* Older kernels ignore "enable" and "disable". */
+    cmdline("iommu.passthrough=enable", AC_POSTURE_UNKNOWN);
+    cmdline("iommu.passthrough=disable", AC_POSTURE_YES);
+    cmdline("iommu.passthrough=1 iommu.passthrough=enable", AC_POSTURE_NO);
+    cmdline("iommu.passthrough=1 iommu.passthrough=disable", AC_POSTURE_UNKNOWN);
+    cmdline("iommu.passthrough=enable iommu=pt", AC_POSTURE_NO);
+    cmdline("iommu.passthrough=enable iommu=nopt", AC_POSTURE_YES);
     cmdline("quiet -- iommu=pt", AC_POSTURE_YES);
     cmdline("iommu=\"pt\"", AC_POSTURE_NO);
     cmdline("quiet \"iommu=force,pt\" ro", AC_POSTURE_NO);

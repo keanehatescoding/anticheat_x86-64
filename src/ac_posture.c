@@ -388,7 +388,8 @@ static char *next_arg(char **args, char **val)
 }
 
 /* Does the command line turn passthrough on? As in the kernel, the last of the
- * options that decide this counts. */
+ * options that decide this counts. -1 if that depends on the kernel: older ones
+ * (6.12, for example) don't know "enable" and "disable" and ignore them. */
 static int cmdline_passthrough(char *cmdline)
 {
     char *save, *t, *v;
@@ -399,20 +400,27 @@ static int cmdline_passthrough(char *cmdline)
             if (strcmp(t, "--") == 0)
                 break;          /* the rest is for init */
         } else if (strcmp(t, "iommu.passthrough") == 0) {
-            if (strchr("1yYtTeE", *v) && *v)
+            if (strchr("1yYtT", *v) && *v)
                 on = 1;
-            else if (strchr("0nNfFdD", *v) && *v)
+            else if (strchr("0nNfF", *v) && *v)
                 on = 0;
+            else if (*v == 'e' || *v == 'E')
+                on = on == 1 ? 1 : -1;
+            else if (*v == 'd' || *v == 'D')
+                on = on == 0 ? 0 : -1;
             else if (strncasecmp(v, "on", 2) == 0)
                 on = 1;
             else if (strncasecmp(v, "of", 2) == 0)
                 on = 0;
         } else if (strcmp(t, "iommu") == 0) {
-            for (v = strtok_r(v, ",", &save); v;
+            /* Like the kernel's iommu_setup(): only the start of each value is
+             * compared, and nothing after "usedac" is read. */
+            for (v = strtok_r(v, ",", &save);
+                 v && strncmp(v, "usedac", 6) != 0;
                  v = strtok_r(NULL, ",", &save)) {
-                if (strcmp(v, "pt") == 0)
+                if (strncmp(v, "pt", 2) == 0)
                     on = 1;
-                else if (strcmp(v, "nopt") == 0)
+                else if (strncmp(v, "nopt", 4) == 0)
                     on = 0;
             }
         }
@@ -429,8 +437,9 @@ static void check_dma(const char *root, struct ac_posture_item *it)
     char cmdline[16384];
     int n = each_entry(root, path, dma_group, &g);
     int c = read_file(root, "/proc/cmdline", cmdline, sizeof(cmdline));
+    int on = c >= 0 ? cmdline_passthrough(cmdline) : 0;
 
-    if (c >= 0 && cmdline_passthrough(cmdline))
+    if (on > 0)
         set(it, AC_POSTURE_NO, "turned on by the kernel command line");
     else if (n < 0)
         set_unread(it, root, n, path, "/sys/kernel", AC_POSTURE_NO,
@@ -448,6 +457,9 @@ static void check_dma(const char *root, struct ac_posture_item *it)
     else if (c < 0)
         set(it, AC_POSTURE_UNKNOWN, "can't read /proc/cmdline: %s",
             strerror(-c));
+    else if (on < 0)
+        set(it, AC_POSTURE_UNKNOWN,
+            "iommu.passthrough=enable/disable works only on newer kernels");
     else
         set(it, AC_POSTURE_YES,
             "DMA is translated or blocked for all %d device groups", n);
