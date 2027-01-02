@@ -1847,7 +1847,12 @@ static int render_addr_in_load(int pid, const struct ac_map_id *id,
  * all (some other segment of the file), or whose mismatching prediction
  * lands outside the load, predicts nothing and returns -2. Returns 1 if
  * hooked, 0 if clean, -1 if inconclusive (nothing readable there, or
- * the in-load confirmation itself failed). */
+ * the in-load confirmation itself failed).
+ * Accepted limit: if a library had a second executable segment sharing a
+ * file page with the symbol's but loaded at another delta, its mapping's
+ * prediction could be unreadable and make a clean library inconclusive.
+ * Linkers emit one executable segment, and "nothing readable" must not
+ * be taken for "predicts nothing" when it may be the symbol's own page. */
 static int compare_render_map(int pid, int memfd, const struct ac_render_map *m,
                                const struct ac_map_id *id,
                                const struct ac_elf_loc *loc,
@@ -2007,7 +2012,11 @@ static const struct {
  * " (deleted)" suffix d_path() appends to an unlinked file -- that case
  * stays a candidate rather than reading as "not loaded"; map_files
  * still opens the unlinked file, so it is checked like any other. A plain prefix match let any
- * file named e.g. libvulkan.so.evil stand in for the library. */
+ * file named e.g. libvulkan.so.evil stand in for the library.
+ * Accepted limit: the name is all there is to go by, and it is the mapped
+ * file's own, not that of a symlink it was loaded through. A library whose
+ * file has any other name (libEGL.so.1 -> libEGL.so.evil) is not found, and
+ * reads as not loaded. */
 static int render_lib_name_matches(const char *base, const char *soname,
                                     size_t soname_len)
 {
@@ -2021,12 +2030,35 @@ static int render_lib_name_matches(const char *base, const char *soname,
         return 0;
     if (len == soname_len)
         return 1;
-    if (base[soname_len] != '.' || len == soname_len + 1)
+    if (base[soname_len] != '.')
         return 0;
-    for (i = soname_len + 1; i < len; i++)
-        if (!isdigit((unsigned char)base[i]) && base[i] != '.')
+    for (i = soname_len; i < len; i++)          /* a digit after every dot */
+        if (!isdigit((unsigned char)base[i]) &&
+            (base[i] != '.' || i + 1 == len ||
+             !isdigit((unsigned char)base[i + 1])))
             return 0;
     return 1;
+}
+
+/* The path of the file mapped at vi. The module cuts it to fit vi->path, which
+ * may cut or lose the file's name, so a path that fills it is read again,
+ * whole, from map_files. So is one that is missing. Returns NULL if that
+ * fails, or else a string in vi or in buf. */
+static const char *vma_whole_path(int pid, const struct ac_vma_info *vi,
+                                  char *buf, size_t len)
+{
+    if (!vi->path[0] || strlen(vi->path) >= sizeof(vi->path) - 1) {
+        char link[PATH_MAX];
+        ssize_t n;
+
+        map_files_path(link, sizeof(link), pid, vi->start, vi->end);
+        n = readlink(link, buf, len);
+        if (n <= 0 || (size_t)n >= len)
+            return NULL;
+        buf[n] = '\0';
+        return buf;
+    }
+    return vi->path;
 }
 
 /* Single streaming pass over the target's VMAs that collects every
@@ -2045,6 +2077,7 @@ static int find_render_lib_maps(int pid, unsigned long long expect_start,
 {
     struct ac_scan_begin b;
     size_t soname_lens[AC_RENDER_APIS_COUNT];
+    char full[PATH_MAX];
     unsigned int v, k;
     int incomplete;
 
@@ -2071,7 +2104,7 @@ static int find_render_lib_maps(int pid, unsigned long long expect_start,
     for (v = 0; v < b.n_vmas; v++) {
         struct ac_scan_get g;
         struct ac_vma_info *vi;
-        const char *base;
+        const char *path, *base;
 
         memset(&g, 0, sizeof(g));
         g.pid = pid;
@@ -2081,13 +2114,19 @@ static int find_render_lib_maps(int pid, unsigned long long expect_start,
             break;
         }
         vi = &g.vma;
-        if (!vi->is_file || !vi->path[0])
+        if (!vi->is_file)
             continue;
-        base = strrchr(vi->path, '/');
-        base = base ? base + 1 : vi->path;
+        path = vma_whole_path(pid, vi, full, sizeof(full));
+        if (!path) {
+            incomplete = 1;     /* it may be any of them */
+            continue;
+        }
+        base = strrchr(path, '/');
+        base = base ? base + 1 : path;
         for (k = 0; k < AC_RENDER_APIS_COUNT; k++) {
             struct ac_lib_result *res = &results[k];
             struct ac_render_map *m;
+            size_t len;
 
             if (!render_lib_name_matches(base, AC_RENDER_APIS[k].soname,
                                          soname_lens[k]))
@@ -2105,7 +2144,13 @@ static int find_render_lib_maps(int pid, unsigned long long expect_start,
             m->end = vi->end;
             m->offset = vi->offset;
             m->inode = vi->inode;
-            snprintf(m->path, sizeof(m->path), "%s", vi->path);
+            /* For messages. The end of a long path is what has the name. */
+            len = strlen(path);
+            if (len < sizeof(m->path))
+                snprintf(m->path, sizeof(m->path), "%s", path);
+            else
+                snprintf(m->path, sizeof(m->path), "...%s",
+                         path + len - (sizeof(m->path) - 4));
         }
     }
     (void)ioctl(dev_fd, AC_IOCTL_SCAN_END, NULL); /* END only frees snapshot; failure is non-fatal */
@@ -2125,7 +2170,8 @@ static int find_render_lib_maps(int pid, unsigned long long expect_start,
  * rendering API), -1 (inconclusive), 0 (clean), or 1 (hooked); libpaths[]
  * (same length, each AC_VMA_PATH bytes) is filled on any non-(-2)
  * status. A library not found in a truncated VMA snapshot is -1, not
- * -2: its mapping may just be past the cut-off. So is one whose file is
+ * -2: its mapping may just be past the cut-off. The same goes if the name
+ * of some mapped file can't be read. So is one whose file is
  * mapped but nowhere executable: there is no code of it to compare, which
  * is also what replacing all of its text leaves. expect_start is the start
  * time of the instance to check, or 0 to check whatever holds the pid
