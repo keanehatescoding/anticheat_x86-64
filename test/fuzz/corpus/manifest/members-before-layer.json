@@ -1,0 +1,1 @@
+{"file_format_version": "1.0.0", "x": {"name": "A", "library_path": "/A.so"}, "layer": {"name": "B", "library_path": "/B.so", "disable_environment": {"NO_B": "1"}}, "y": {"name": "C", "library_path": "/C.so"}}
