@@ -10,7 +10,7 @@ isolation is meant to contain.
 
 | Harness | Parser under test | Production cap mirrored |
 |---|---|---|
-| `fuzz_manifest.c` | `json_extract_string()`, `json_extract_disable_env()`, `ac_layer_from_manifest_monolithic()`, `ac_vklayer_worker_handle()` (incl. UTF-8 sanitization) — plus property assertions: every honest worker reply passes the parent's strict validator (`ac_vklayer_output_valid`), worker and monolithic agree on the result, and a disable variable that would be looked up is the one a separate model of the Vulkan loader's parser finds | 64 KiB (`AC_MANIFEST_MAX_BYTES`) |
+| `fuzz_manifest.c` | `ac_parse_layer_manifest()`, `ac_vklayer_worker_handle()` (incl. UTF-8 sanitization) — plus property assertions: every honest worker reply passes the parent's strict validator (`ac_vklayer_output_valid`), worker and in-process parsing agree on the result, every layer that a separate model of the Vulkan loader's parser finds is reported, and a disable variable that would be looked up is the one the model finds for that layer | 64 KiB (`AC_MANIFEST_MAX_BYTES`) |
 | `fuzz_environ.c` | `ac_parse_environ_buf()` (+ `ac_fmt_environ_warning()` notes) | 256 KiB (`AC_ENVIRON_BUF`) |
 | `fuzz_elf.c` | `elf_find_symbol_offset()`, `elf_vaddr_to_file_off()` | 1 MiB input; parser-internal caps apply as in prod |
 
