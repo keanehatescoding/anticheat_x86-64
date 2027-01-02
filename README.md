@@ -136,6 +136,8 @@ anticheat scan --pid N --check-implicit-layers  implicit Vulkan-layer manifest c
 anticheat syscalls                   verify syscall table integrity
 anticheat modules                    detect modules hidden from /proc/modules
 anticheat vmcheck                    VM/hypervisor detection (heuristic, not a verdict)
+anticheat posture [--require-posture=eac-v2]   Secure Boot, lockdown, IOMMU, ...
+                                      (read-only report, see below)
 anticheat events [--watch]           dump security events
 anticheat lock | unlock              pin / unpin the kernel module
 anticheat start [--foreground]       monitoring daemon (events + periodic checks)
@@ -786,6 +788,47 @@ configured to hide the CPUID leaf above (VMware's
 masking) and to override the DMI strings above (QEMU's `-smbios` flag).
 That defeats both checks — a property of the technique itself, not a
 bug more engineering closes (see `THREAT_MODEL.md`).
+
+### Platform posture report
+
+`anticheat posture` reports whether the platform is set up the way that newer
+anti-cheats want it. The conditions are those that Easy Anti-Cheat for Linux v2
+is reported to look for:
+
+| Condition | Holds if |
+|---|---|
+| Secure Boot enabled | the `SecureBoot` UEFI variable is 1 |
+| TPM 2.0 | a TPM in `/sys/class/tpm` has major version 2 |
+| measured boot log | the firmware handed the kernel a TPM event log that isn't empty |
+| lockdown in integrity mode | `/sys/kernel/security/lockdown` is `[integrity]` |
+| module signatures enforced | `sig_enforce` of the kernel's `module` parameters is `Y`, or it is `N` and lockdown is in integrity or confidentiality mode |
+| kexec disabled | `kernel.kexec_load_disabled` is 1, or the kernel has no kexec |
+| BPF LSM active | `/sys/kernel/security/lsm` lists `bpf` |
+| IOMMU on | `/sys/class/iommu` has an entry |
+| IOMMU passthrough off | every group in `/sys/kernel/iommu_groups` is `DMA`, `DMA-FQ` or `blocked`, and the kernel command line doesn't turn passthrough on |
+
+Each one is `yes`, `no` or `unknown`. A file that can't be read makes it
+`unknown`, never `no`. Run it as root: only root can read the event log.
+
+The command changes nothing, needs no kernel module, and exits 0 whatever it
+finds. With `--require-posture=eac-v2` it exits 2 unless every condition is
+`yes`, for use in a script. The daemon doesn't run this check.
+
+**This is advice, not a verdict from Easy Anti-Cheat.** The list comes from
+public reports, since Epic's own page couldn't be read when this was written.
+The report doesn't check whether the kernel, its modules and the boot loader are
+signed with keys that an anti-cheat recognizes, and it doesn't compare the event
+log with the TPM.
+
+Two of the conditions matter to this project itself:
+
+- A cheat on a PCIe or Thunderbolt device reads the game's memory by DMA, which
+  no kernel module can see. An IOMMU without passthrough is the defense.
+- With module signatures enforced, or lockdown in integrity mode, the kernel
+  loads `anticheat.ko` only if it is signed with a key that the kernel trusts.
+  Whether Easy Anti-Cheat accepts a system with such a module is not known.
+
+For tests, `AC_POSTURE_ROOT` names a directory to read instead of `/`.
 
 ### Ban-pipeline reporting (server-side)
 

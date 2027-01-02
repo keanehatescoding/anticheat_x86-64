@@ -100,8 +100,8 @@ all: module daemon
 module:
 	$(MAKE) -C $(KDIR) M=$(PWD) LLVM=$(LLVM) $(if $(AC_MODULE_CC),CC="$(AC_MODULE_CC)") modules
 
-daemon: src/anticheat_daemon.c src/sha256.c src/sha256.h src/anticheat.h src/ac_open.c src/ac_open.h src/ac_worker.c src/ac_worker.h
-	$(CC) $(CFLAGS) -o anticheat src/anticheat_daemon.c src/sha256.c src/ac_open.c src/ac_worker.c $(LDFLAGS) -pie
+daemon: src/anticheat_daemon.c src/sha256.c src/sha256.h src/anticheat.h src/ac_open.c src/ac_open.h src/ac_worker.c src/ac_worker.h src/ac_posture.c src/ac_posture.h
+	$(CC) $(CFLAGS) -o anticheat src/anticheat_daemon.c src/sha256.c src/ac_open.c src/ac_worker.c src/ac_posture.c $(LDFLAGS) -pie
 
 mock: test/libmock_anticheat.so
 
@@ -233,8 +233,15 @@ test/ac_open_proc_regular_real: test/ac_open_proc_regular_real.c src/ac_open.c s
 baseline-test: test/baseline_test
 	./test/baseline_test
 
-test/baseline_test: test/baseline_test.c src/anticheat_daemon.c src/sha256.c src/sha256.h src/anticheat.h src/ac_open.c src/ac_open.h src/ac_worker.c src/ac_worker.h
-	$(CC) $(CFLAGS) -o $@ test/baseline_test.c src/sha256.c src/ac_open.c src/ac_worker.c $(LDFLAGS)
+# The posture report's conditions, against fake sysfs/procfs trees (#132).
+posture-test: test/posture_test
+	./test/posture_test
+
+test/posture_test: test/posture_test.c src/ac_posture.c src/ac_posture.h
+	$(CC) $(CFLAGS) -o $@ test/posture_test.c src/ac_posture.c $(LDFLAGS)
+
+test/baseline_test: test/baseline_test.c src/anticheat_daemon.c src/sha256.c src/sha256.h src/anticheat.h src/ac_open.c src/ac_open.h src/ac_worker.c src/ac_worker.h src/ac_posture.c src/ac_posture.h
+	$(CC) $(CFLAGS) -o $@ test/baseline_test.c src/sha256.c src/ac_open.c src/ac_worker.c src/ac_posture.c $(LDFLAGS)
 
 # ac_report() HTTP status-line parsing unit test (#57): pulls
 # anticheat_daemon.c in directly and proves ac_http_status_code() decides
@@ -244,8 +251,8 @@ test/baseline_test: test/baseline_test.c src/anticheat_daemon.c src/sha256.c src
 ac-report-status-test: test/ac_report_status_test
 	./test/ac_report_status_test
 
-test/ac_report_status_test: test/ac_report_status_test.c src/anticheat_daemon.c src/sha256.c src/sha256.h src/anticheat.h src/ac_open.c src/ac_open.h src/ac_worker.c src/ac_worker.h
-	$(CC) $(CFLAGS) -o $@ test/ac_report_status_test.c src/sha256.c src/ac_open.c src/ac_worker.c $(LDFLAGS)
+test/ac_report_status_test: test/ac_report_status_test.c src/anticheat_daemon.c src/sha256.c src/sha256.h src/anticheat.h src/ac_open.c src/ac_open.h src/ac_worker.c src/ac_worker.h src/ac_posture.c src/ac_posture.h
+	$(CC) $(CFLAGS) -o $@ test/ac_report_status_test.c src/sha256.c src/ac_open.c src/ac_worker.c src/ac_posture.c $(LDFLAGS)
 
 # ac_report() AC_REPORT_URL parsing unit test (#67): pulls
 # anticheat_daemon.c in directly and proves ac_report_parse_url() accepts
@@ -257,8 +264,8 @@ test/ac_report_status_test: test/ac_report_status_test.c src/anticheat_daemon.c 
 ac-report-url-test: test/ac_report_url_test
 	./test/ac_report_url_test
 
-test/ac_report_url_test: test/ac_report_url_test.c src/anticheat_daemon.c src/sha256.c src/sha256.h src/anticheat.h src/ac_open.c src/ac_open.h src/ac_worker.c src/ac_worker.h
-	$(CC) $(CFLAGS) -o $@ test/ac_report_url_test.c src/sha256.c src/ac_open.c src/ac_worker.c $(LDFLAGS)
+test/ac_report_url_test: test/ac_report_url_test.c src/anticheat_daemon.c src/sha256.c src/sha256.h src/anticheat.h src/ac_open.c src/ac_open.h src/ac_worker.c src/ac_worker.h src/ac_posture.c src/ac_posture.h
+	$(CC) $(CFLAGS) -o $@ test/ac_report_url_test.c src/sha256.c src/ac_open.c src/ac_worker.c src/ac_posture.c $(LDFLAGS)
 
 # daemon robustness unit test (#29): pulls anticheat_daemon.c in directly
 # and proves format_event_time() never crashes on an out-of-range kernel
@@ -275,8 +282,8 @@ daemon-robustness-test: test/daemon_robustness_test test/libwaitpid_eintr_fault.
 	./test/daemon_robustness_test
 	AC_WAITPID_FAULT_TEST=1 LD_PRELOAD=./test/libwaitpid_eintr_fault.so ./test/daemon_robustness_test
 
-test/daemon_robustness_test: test/daemon_robustness_test.c src/anticheat_daemon.c src/sha256.c src/sha256.h src/anticheat.h src/ac_open.c src/ac_open.h src/ac_worker.c src/ac_worker.h
-	$(CC) $(CFLAGS) -o $@ test/daemon_robustness_test.c src/sha256.c src/ac_open.c src/ac_worker.c -ldl $(LDFLAGS)
+test/daemon_robustness_test: test/daemon_robustness_test.c src/anticheat_daemon.c src/sha256.c src/sha256.h src/anticheat.h src/ac_open.c src/ac_open.h src/ac_worker.c src/ac_worker.h src/ac_posture.c src/ac_posture.h
+	$(CC) $(CFLAGS) -o $@ test/daemon_robustness_test.c src/sha256.c src/ac_open.c src/ac_worker.c src/ac_posture.c -ldl $(LDFLAGS)
 
 test/libwaitpid_eintr_fault.so: test/waitpid_eintr_fault.c
 	$(CC) $(CFLAGS) -shared -fPIC -o $@ test/waitpid_eintr_fault.c -ldl
@@ -290,8 +297,8 @@ test/libwaitpid_eintr_fault.so: test/waitpid_eintr_fault.c
 vklayer-privsep-test: test/vklayer_privsep_test
 	sudo ./test/vklayer_privsep_test
 
-test/vklayer_privsep_test: test/vklayer_privsep_test.c src/anticheat_daemon.c src/sha256.c src/sha256.h src/anticheat.h src/ac_open.c src/ac_open.h src/ac_worker.c src/ac_worker.h
-	$(CC) $(CFLAGS) -o $@ test/vklayer_privsep_test.c src/sha256.c src/ac_open.c src/ac_worker.c -ldl $(LDFLAGS)
+test/vklayer_privsep_test: test/vklayer_privsep_test.c src/anticheat_daemon.c src/sha256.c src/sha256.h src/anticheat.h src/ac_open.c src/ac_open.h src/ac_worker.c src/ac_worker.h src/ac_posture.c src/ac_posture.h
+	$(CC) $(CFLAGS) -o $@ test/vklayer_privsep_test.c src/sha256.c src/ac_open.c src/ac_worker.c src/ac_posture.c -ldl $(LDFLAGS)
 
 # Parser fuzz harnesses (#34 follow-up): libFuzzer + ASan + UBSan over the
 # three parsers that consume attacker-influenced bytes inside the
@@ -313,17 +320,17 @@ fuzz-environ: test/fuzz_environ
 
 fuzz-elf: test/fuzz_elf
 
-test/fuzz_manifest: test/fuzz/fuzz_manifest.c src/anticheat_daemon.c src/sha256.c src/sha256.h src/anticheat.h src/ac_open.c src/ac_open.h src/ac_worker.c src/ac_worker.h
+test/fuzz_manifest: test/fuzz/fuzz_manifest.c src/anticheat_daemon.c src/sha256.c src/sha256.h src/anticheat.h src/ac_open.c src/ac_open.h src/ac_worker.c src/ac_worker.h src/ac_posture.c src/ac_posture.h
 	@command -v $(FUZZ_CC) >/dev/null || { echo "fuzz targets need clang (libFuzzer): install clang or pass FUZZ_CC=<path>"; exit 1; }
-	$(FUZZ_CC) $(FUZZ_CFLAGS) -o $@ $< src/sha256.c src/ac_open.c src/ac_worker.c -ldl
+	$(FUZZ_CC) $(FUZZ_CFLAGS) -o $@ $< src/sha256.c src/ac_open.c src/ac_worker.c src/ac_posture.c -ldl
 
-test/fuzz_environ: test/fuzz/fuzz_environ.c src/anticheat_daemon.c src/sha256.c src/sha256.h src/anticheat.h src/ac_open.c src/ac_open.h src/ac_worker.c src/ac_worker.h
+test/fuzz_environ: test/fuzz/fuzz_environ.c src/anticheat_daemon.c src/sha256.c src/sha256.h src/anticheat.h src/ac_open.c src/ac_open.h src/ac_worker.c src/ac_worker.h src/ac_posture.c src/ac_posture.h
 	@command -v $(FUZZ_CC) >/dev/null || { echo "fuzz targets need clang (libFuzzer): install clang or pass FUZZ_CC=<path>"; exit 1; }
-	$(FUZZ_CC) $(FUZZ_CFLAGS) -o $@ $< src/sha256.c src/ac_open.c src/ac_worker.c -ldl
+	$(FUZZ_CC) $(FUZZ_CFLAGS) -o $@ $< src/sha256.c src/ac_open.c src/ac_worker.c src/ac_posture.c -ldl
 
-test/fuzz_elf: test/fuzz/fuzz_elf.c src/anticheat_daemon.c src/sha256.c src/sha256.h src/anticheat.h src/ac_open.c src/ac_open.h src/ac_worker.c src/ac_worker.h
+test/fuzz_elf: test/fuzz/fuzz_elf.c src/anticheat_daemon.c src/sha256.c src/sha256.h src/anticheat.h src/ac_open.c src/ac_open.h src/ac_worker.c src/ac_worker.h src/ac_posture.c src/ac_posture.h
 	@command -v $(FUZZ_CC) >/dev/null || { echo "fuzz targets need clang (libFuzzer): install clang or pass FUZZ_CC=<path>"; exit 1; }
-	$(FUZZ_CC) $(FUZZ_CFLAGS) -o $@ $< src/sha256.c src/ac_open.c src/ac_worker.c -ldl
+	$(FUZZ_CC) $(FUZZ_CFLAGS) -o $@ $< src/sha256.c src/ac_open.c src/ac_worker.c src/ac_posture.c -ldl
 
 # ELF seed corpus: a freshly compiled tiny shared library (valid ELF64
 # with the symbol names fuzz_elf looks up), generated into the build
@@ -363,7 +370,7 @@ test-mock: mock daemon pagination-test process-vm-test
 # Every name in CI_TARGETS must resolve to something to do on a clean tree:
 # a .PHONY name whose rule got deleted is "Nothing to be done" and exits 0,
 # which is how ac-report-url-test went unbuilt and unrun (#91).
-CI_TARGETS := daemon mock ac-open-regular-test baseline-test ac-report-status-test ac-report-url-test daemon-robustness-test pagination-test process-vm-test
+CI_TARGETS := daemon mock ac-open-regular-test posture-test baseline-test ac-report-status-test ac-report-url-test daemon-robustness-test pagination-test process-vm-test
 
 ci:
 	$(MAKE) clean
@@ -376,7 +383,7 @@ ci:
 
 clean:
 	@if [ -d $(KDIR) ]; then $(MAKE) -C $(KDIR) M=$(PWD) clean; fi
-	rm -f anticheat test/ac_open_regular_test test/ac_open_proc_regular_real test/libmock_anticheat.so test/priv_drop_test test/render_hook_test test/mount_ns_probe test/anon_exec_test test/thread_exit_migration_test test/thread_spawn_after_protect_test test/clone_vm_exec_test test/process_vm_test test/pagination_test test/ioctl_fuzz test/baseline_test test/ac_report_status_test test/ac_report_url_test test/daemon_robustness_test test/libwaitpid_eintr_fault.so test/vklayer_privsep_test test/fuzz_manifest test/fuzz_environ test/fuzz_elf
+	rm -f anticheat test/ac_open_regular_test test/ac_open_proc_regular_real test/libmock_anticheat.so test/priv_drop_test test/render_hook_test test/mount_ns_probe test/anon_exec_test test/thread_exit_migration_test test/thread_spawn_after_protect_test test/clone_vm_exec_test test/process_vm_test test/pagination_test test/ioctl_fuzz test/posture_test test/baseline_test test/ac_report_status_test test/ac_report_url_test test/daemon_robustness_test test/libwaitpid_eintr_fault.so test/vklayer_privsep_test test/fuzz_manifest test/fuzz_environ test/fuzz_elf
 	rm -rf test/lld test/fuzz/corpus-build
 
 # 0711, not 0755: when a process cannot read the file it runs, execve sets
@@ -411,4 +418,4 @@ install-deck: all
 uninstall-deck:
 	rm -rf $(DECK_PREFIX)
 
-.PHONY: all module daemon mock ac-open-regular-test real-test test-mock priv-drop-test render-hook-test lld-render-lib mount-ns-test thread-exit-migration-test thread-spawn-after-protect-test clone-vm-exec-test process-vm-test pagination-test ioctl-fuzz baseline-test ac-report-status-test ac-report-url-test daemon-robustness-test vklayer-privsep-test fuzz-manifest fuzz-environ fuzz-elf fuzz-elf-seed ci clean install uninstall install-deck uninstall-deck
+.PHONY: all module daemon mock ac-open-regular-test real-test test-mock priv-drop-test render-hook-test lld-render-lib mount-ns-test thread-exit-migration-test thread-spawn-after-protect-test clone-vm-exec-test process-vm-test pagination-test ioctl-fuzz posture-test baseline-test ac-report-status-test ac-report-url-test daemon-robustness-test vklayer-privsep-test fuzz-manifest fuzz-environ fuzz-elf fuzz-elf-seed ci clean install uninstall install-deck uninstall-deck

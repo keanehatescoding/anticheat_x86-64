@@ -157,6 +157,17 @@ where the relevant code lives:
   configuration itself, not just the guest OS, can suppress both
   signatures. Fundamental to the technique, not something more detection
   logic closes.
+- **DMA hardware.** A PCIe or Thunderbolt device that reads the game's memory
+  doesn't run code that this project could see. An IOMMU that translates DMA
+  for every device is the usual defense. `posture` reports whether each existing
+  IOMMU group has its DMA translated or blocked, and whether the kernel command
+  line turns translation off for new devices (`iommu=pt`, for example). Either
+  one alone makes it say `no`. It doesn't see devices outside those groups, and
+  nothing here turns translation on or stops a game without it.
+- **A dishonest posture report.** `posture` asks the running kernel. A kernel
+  that was compromised at boot can answer what it likes. Remote attestation
+  against the TPM, which this project doesn't do, can reveal a modified boot
+  chain, but not a kernel that was exploited after it was measured.
 
 ## Operating assumptions
 

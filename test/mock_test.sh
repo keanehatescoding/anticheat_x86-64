@@ -260,6 +260,43 @@ expect_out "vmcheck header"            "VM/hypervisor check:" ./anticheat vmchec
 expect_out "vmcheck CPUID line"        "CPUID hypervisor bit" ./anticheat vmcheck
 expect_out "vmcheck DMI line"          "DMI/SMBIOS strings"   ./anticheat vmcheck
 
+echo "== posture =="
+# Each condition has its cases in test/posture_test.c. This is about the
+# command: the options, the exit codes and AC_POSTURE_ROOT.
+POSTURE_ROOT=$(mktemp -d)
+expect_rc  "posture"                  0 ./anticheat posture
+expect_out "posture header"            "Platform posture:" ./anticheat posture
+expect_out "posture is advisory"       "This is advice." ./anticheat posture
+expect_rc  "posture: unknown option"  1 ./anticheat posture --require-posture=other
+expect_rc  "posture: nothing readable" 0 env AC_POSTURE_ROOT="$POSTURE_ROOT" ./anticheat posture
+expect_out "posture: names a fake root" "read from $POSTURE_ROOT" \
+    env AC_POSTURE_ROOT="$POSTURE_ROOT" ./anticheat posture
+expect_rc  "posture: unknown fails the required one" 2 \
+    env AC_POSTURE_ROOT="$POSTURE_ROOT" ./anticheat posture --require-posture=eac-v2
+(
+    cd "$POSTURE_ROOT" || exit 1
+    sec=sys/kernel/security efi=sys/firmware/efi/efivars
+    mkdir -p $sec/tpm0 $efi sys/class/tpm/tpm0 sys/class/iommu/dmar0 \
+        sys/kernel/iommu_groups/0 sys/module/module/parameters proc/sys/kernel
+    printf '\006\000\000\000\001' > $efi/SecureBoot-8be4df61-93ca-11d2-aa0d-00e098032b8c
+    echo 2 > sys/class/tpm/tpm0/tpm_version_major
+    echo log > $sec/tpm0/binary_bios_measurements
+    echo 'none [integrity] confidentiality' > $sec/lockdown
+    echo lockdown,yama,bpf > $sec/lsm
+    echo Y > sys/module/module/parameters/sig_enforce
+    echo 1 > proc/sys/kernel/kexec_load_disabled
+    echo DMA-FQ > sys/kernel/iommu_groups/0/type
+    echo quiet > proc/cmdline
+)
+expect_rc  "posture: all conditions hold" 0 \
+    env AC_POSTURE_ROOT="$POSTURE_ROOT" ./anticheat posture --require-posture=eac-v2
+echo 0 > "$POSTURE_ROOT/proc/sys/kernel/kexec_load_disabled"
+expect_rc  "posture: one doesn't hold" 2 \
+    env AC_POSTURE_ROOT="$POSTURE_ROOT" ./anticheat posture --require-posture=eac-v2
+expect_rc  "posture: only a report by default" 0 \
+    env AC_POSTURE_ROOT="$POSTURE_ROOT" ./anticheat posture
+rm -rf "$POSTURE_ROOT"
+
 echo "== events =="
 expect_out "events: ptrace denied"     "PTRACE-DENIED"  env AC_MOCK_ATTACK=1 ./anticheat events
 expect_out "events: info"              "INFO"           ./anticheat events
