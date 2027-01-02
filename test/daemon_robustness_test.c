@@ -1795,6 +1795,36 @@ static void test_privsep_policy(void)
                                     &fallback, &pid_seen) == 0 &&
               consec == 3 && fallback == 1,
               "fallback transition state read back");
+        /* A failed startup probe is published differently for auto mode,
+         * which falls back, and required mode, which doesn't (#142). */
+        {
+            static const struct {
+                int mode;
+                const char *name, *note;
+            } modes[] = {
+                { AC_PRIVSEP_MODE_SPLIT, "split", "" },
+                { AC_PRIVSEP_MODE_MONOLITHIC, "monolithic", "off via" },
+                { AC_PRIVSEP_MODE_UNAVAILABLE, "unavailable",
+                  "monolithic fallback" },
+                { AC_PRIVSEP_MODE_UNAVAILABLE_REQUIRED, "unavailable-required",
+                  "no fallback" },
+            };
+            int saved_mode = g_privsep_mode;
+            size_t m;
+
+            for (m = 0; m < sizeof(modes) / sizeof(modes[0]); m++) {
+                g_privsep_mode = modes[m].mode;
+                ac_privsep_publish_state();
+                CHECK(!g_privsep_state_pending &&
+                      ac_privsep_state_read(mode, sizeof(mode), &consec,
+                                            &fallback, &pid_seen) == 0 &&
+                      strcmp(mode, modes[m].name) == 0 &&
+                      strstr(ac_privsep_mode_note(mode), modes[m].note) &&
+                      !ac_privsep_mode_note(mode)[0] == !modes[m].note[0],
+                      "published mode names the policy and reads back");
+            }
+            g_privsep_mode = saved_mode;
+        }
         /* A record another account could have written is not trusted:
          * the reader requires the file owned by this euid and not
          * group/other-writable.  The mode is changed through an fd,
