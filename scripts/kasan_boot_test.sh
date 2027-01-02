@@ -477,32 +477,67 @@ echo "== booting via virtme-ng =="
 # lets the real checks below inspect partial output instead of aborting
 # immediately. `timeout` bounds each boot attempt (KASAN_BOOT_TIMEOUT,
 # default 25m); `timeout -k 60` escalates to SIGKILL 60s after SIGTERM.
-# A timeout with no guest kernel output is retried as a runner/QEMU
-# startup hang; after guest output it is not retried as infrastructure;
-# existing finding/completion checks still apply.
+# A boot with no guest output after KASAN_BOOT_START_TIMEOUT seconds (default
+# 720) is stopped and retried as a runner/QEMU startup hang; after guest
+# output it is not retried as infrastructure; existing finding/completion
+# checks still apply. Without KVM a good boot needs up to 8 minutes for its
+# first output. Waiting the full 25 minutes for a hung one would use up
+# ci.yml's 60-minute job limit before the third attempt.
 # tee already writes $CONSOLE_LOG directly at its final ($REPO_ROOT)
 # location as output arrives, so a cancellation partway through still
 # leaves a real partial log on disk -- see the CONSOLE_LOG assignment
 # above for why that's not just under $WORKDIR.
 MAX_BOOT_ATTEMPTS=${KASAN_BOOT_ATTEMPTS:-3}
+BOOT_START_TIMEOUT=${KASAN_BOOT_START_TIMEOUT:-720}
+# The payload's own trace or markers, or a kernel log line. The guest boots
+# with "quiet", so the payload's trace is normally the first of them.
+GUEST_OUTPUT_RE='^(\+ |AC_KASAN_BOOT:|\[ *[0-9]+\.[0-9]+\])'
+BOOT_PID_FILE="$WORKDIR/boot.pid"
+BOOT_HUNG_FILE="$WORKDIR/boot.hung"
+
+# Stops the boot whose pid is in $BOOT_PID_FILE if the guest printed nothing
+# in time. `timeout` passes the SIGTERM on and still escalates to SIGKILL.
+watch_boot_start() {
+    local deadline=$((SECONDS + BOOT_START_TIMEOUT))
+    while [ "$SECONDS" -lt "$deadline" ]; do
+        sleep 2
+        if grep -qE "$GUEST_OUTPUT_RE" "$CONSOLE_LOG"; then
+            return 0
+        fi
+    done
+    touch "$BOOT_HUNG_FILE"
+    kill -TERM "$(cat "$BOOT_PID_FILE")"
+}
+
 attempt=1
 while :; do
     echo "== boot attempt $attempt/$MAX_BOOT_ATTEMPTS =="
+    rm -f "$BOOT_HUNG_FILE" "$BOOT_PID_FILE"
+    : > "$CONSOLE_LOG"
+    watch_boot_start >/dev/null 2>&1 &
+    watchdog=$!
     set +e
-    timeout -k 60 "${KASAN_BOOT_TIMEOUT:-25m}" vng --run "$KDIR" --memory 3072M --append no5lvl --exec "$PAYLOAD" 2>&1 | tee "$CONSOLE_LOG"
+    # shellcheck disable=SC2016 # expanded by the inner shell
+    bash -c 'echo "$$" > "$1"; shift; exec timeout -k 60 "$@"' _ "$BOOT_PID_FILE" \
+        "${KASAN_BOOT_TIMEOUT:-25m}" \
+        vng --run "$KDIR" --memory 3072M --append no5lvl --exec "$PAYLOAD" 2>&1 | tee "$CONSOLE_LOG"
     vng_rc=${PIPESTATUS[0]}
+    kill "$watchdog" 2>/dev/null
+    wait "$watchdog" 2>/dev/null
     set -e
-    if [ "$vng_rc" -eq 124 ]; then
-        if ! grep -qE '^\[ *[0-9]+\.[0-9]+\]' "$CONSOLE_LOG"; then
-            # No kernel output at all: vng/QEMU never got the guest going.
+    if [ "$vng_rc" -eq 124 ] || [ -e "$BOOT_HUNG_FILE" ]; then
+        if ! grep -qE "$GUEST_OUTPUT_RE" "$CONSOLE_LOG"; then
+            # No guest output at all: vng/QEMU never got the guest going.
             # That is a runner/startup hang, not the module: retry it.
             if [ "$attempt" -lt "$MAX_BOOT_ATTEMPTS" ]; then
-                echo "::warning title=KASAN boot did not start::vng produced no guest output within ${KASAN_BOOT_TIMEOUT:-25m} (attempt $attempt of $MAX_BOOT_ATTEMPTS): runner/QEMU startup hang, not the module. Retrying."
+                echo "::warning title=KASAN boot did not start::vng produced no guest output within ${BOOT_START_TIMEOUT}s (attempt $attempt of $MAX_BOOT_ATTEMPTS): runner/QEMU startup hang, not the module. Retrying."
                 attempt=$((attempt + 1))
                 continue
             fi
+            echo "::error title=KASAN boot did not start::vng produced no guest output within ${BOOT_START_TIMEOUT}s on any of $MAX_BOOT_ATTEMPTS attempts: runner/QEMU startup hang, not the module."
+            exit 1
         fi
-        echo "::error title=KASAN boot timeout::vng exceeded ${KASAN_BOOT_TIMEOUT:-25m} on attempt $attempt; partial log in $CONSOLE_LOG. If it contains guest output, treat it as a hang inside the guest, not a slow runner."
+        echo "::error title=KASAN boot timeout::vng exceeded ${KASAN_BOOT_TIMEOUT:-25m} on attempt $attempt; partial log in $CONSOLE_LOG. The guest had started, so treat it as a hang inside the guest, not a slow runner."
     fi
 
     # An early-boot finding (before the payload starts) is runner noise
