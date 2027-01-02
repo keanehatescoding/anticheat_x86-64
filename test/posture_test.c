@@ -180,6 +180,12 @@ int main(void)
     CASE("not booted through UEFI", SECURE_BOOT, NO, drop("/sys/firmware/efi"));
 
     CASE("TPM 1.2", TPM2, NO, put(TPM, "1\n"));
+    CASE("TPM version empty", TPM2, UNKNOWN, put(TPM, ""));
+    CASE("TPM version with other content", TPM2, UNKNOWN, put(TPM, "x\n"));
+    CASE("TPM 2.0 after one with an empty version", TPM2, YES,
+         (put(TPM, ""), put("/sys/class/tpm/tpm1/tpm_version_major", "2\n")));
+    CASE("TPM 1.2 and one with an empty version", TPM2, UNKNOWN,
+         (put(TPM, "1\n"), put("/sys/class/tpm/tpm1/tpm_version_major", "")));
     CASE("TPM version unreadable", TPM2, UNKNOWN, unreadable(TPM));
     CASE("TPM version missing", TPM2, UNKNOWN, drop(TPM));
     CASE("no TPM", TPM2, NO, drop("/sys/class/tpm/tpm0"));
@@ -189,6 +195,8 @@ int main(void)
 
     CASE("no event log", MEASURED_BOOT, NO, drop(LOG));
     CASE("empty event log", MEASURED_BOOT, NO, put(LOG, ""));
+    CASE("event log of one byte", MEASURED_BOOT, YES, put(LOG, "x"));
+    CASE("event log of one newline", MEASURED_BOOT, YES, put(LOG, "\n"));
     CASE("event log unreadable", MEASURED_BOOT, UNKNOWN, unreadable(LOG));
 
     CASE("lockdown none", LOCKDOWN, NO,
@@ -221,6 +229,7 @@ int main(void)
 
     CASE("no BPF LSM", BPF_LSM, NO, put(LSM, "capability,yama"));
     CASE("an LSM whose name contains bpf", BPF_LSM, NO, put(LSM, "yama,bpfx,xbpf"));
+    CASE("lsm empty", BPF_LSM, UNKNOWN, put(LSM, ""));
     CASE("lsm unreadable", BPF_LSM, UNKNOWN, unreadable(LSM));
     memset(big, 'a', sizeof(big));
     CASE("lsm too long", BPF_LSM, UNKNOWN, put_bytes(LSM, big, sizeof(big)));

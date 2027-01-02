@@ -164,7 +164,7 @@ static int each_entry(const char *root, const char *path,
 }
 
 /* *arg: 2 if there is a TPM 2.0, else 1 if there is another, else a negative
- * errno if the version of one couldn't be read. */
+ * errno if the version of one couldn't be read or isn't one we know. */
 static int tpm_version(const char *root, const char *name, void *arg)
 {
     char path[PATH_MAX], v[16];
@@ -175,6 +175,8 @@ static int tpm_version(const char *root, const char *name, void *arg)
     n = snprintf(path, sizeof(path), "/sys/class/tpm/%s/tpm_version_major", name);
     n = n < (int)sizeof(path) ? read_file(root, path, v, sizeof(v)) :
                                 -ENAMETOOLONG;
+    if (n >= 0 && strcmp(v, "1") != 0 && strcmp(v, "2") != 0)
+        n = -EINVAL;
     if (n < 0) {
         *found = n;
         return 0;
@@ -209,10 +211,10 @@ static void check_tpm(const char *root, struct ac_posture_item *it)
 static void check_measured_boot(const char *root, struct ac_posture_item *it)
 {
     static const char path[] = SECURITYFS "/tpm0/binary_bios_measurements";
-    char buf[2];
+    char buf[1];                /* too small for a log of any length */
     int n = read_file(root, path, buf, sizeof(buf));
 
-    if (n == -E2BIG)            /* more than we asked for, so there is a log */
+    if (n == -E2BIG)            /* there is at least one byte */
         set(it, AC_POSTURE_YES, "present, not checked against the PCRs");
     else if (n >= 0)
         set(it, AC_POSTURE_NO, "the firmware's event log is empty");
@@ -302,6 +304,10 @@ static void check_bpf_lsm(const char *root, struct ac_posture_item *it)
 
     if (n < 0) {
         set(it, AC_POSTURE_UNKNOWN, "can't read %s: %s", path, strerror(-n));
+        return;
+    }
+    if (n == 0) {               /* "capability" is always in it */
+        set(it, AC_POSTURE_UNKNOWN, "%s is empty", path);
         return;
     }
     for (t = strtok_r(v, ",", &save); t; t = strtok_r(NULL, ",", &save)) {
