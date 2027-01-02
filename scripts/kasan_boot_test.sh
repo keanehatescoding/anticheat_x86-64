@@ -466,6 +466,12 @@ echo "== booting via virtme-ng =="
 # doubles effective memory pressure, and a too-small guest failing to
 # boot at all would otherwise look identical to a genuine hang.
 #
+# no5lvl: on a runner whose CPU has 5-level paging (la57), this kernel can
+# report a KASAN wild-memory-access in do_raw_spin_lock before the module is
+# loaded, on every attempt. identify_cpu() clears the CPU's feature bits for a
+# moment, KASAN's shadow bounds depend on the la57 bit until alternatives are
+# patched, and an interrupt at that moment finds valid addresses out of bounds.
+#
 # vng's ordinary nonzero exit code isn't the pass/fail signal here (same
 # reasoning as the ioctl_fuzz harness's own exit code below); `set +e`
 # lets the real checks below inspect partial output instead of aborting
@@ -483,7 +489,7 @@ attempt=1
 while :; do
     echo "== boot attempt $attempt/$MAX_BOOT_ATTEMPTS =="
     set +e
-    timeout -k 60 "${KASAN_BOOT_TIMEOUT:-25m}" vng --run "$KDIR" --memory 3072M --exec "$PAYLOAD" 2>&1 | tee "$CONSOLE_LOG"
+    timeout -k 60 "${KASAN_BOOT_TIMEOUT:-25m}" vng --run "$KDIR" --memory 3072M --append no5lvl --exec "$PAYLOAD" 2>&1 | tee "$CONSOLE_LOG"
     vng_rc=${PIPESTATUS[0]}
     set -e
     if [ "$vng_rc" -eq 124 ]; then
