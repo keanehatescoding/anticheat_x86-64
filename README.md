@@ -785,7 +785,7 @@ is reported to look for:
 | TPM 2.0 | a TPM in `/sys/class/tpm` has major version 2 |
 | measured boot log | the firmware handed the kernel a TPM event log that isn't empty |
 | lockdown in integrity mode | `/sys/kernel/security/lockdown` is `[integrity]` |
-| module signatures enforced | `sig_enforce` of the kernel's `module` parameters is `Y` |
+| module signatures enforced | `sig_enforce` of the kernel's `module` parameters is `Y`, or it is `N` and lockdown is in integrity or confidentiality mode |
 | kexec disabled | `kernel.kexec_load_disabled` is 1, or the kernel has no kexec |
 | BPF LSM active | `/sys/kernel/security/lsm` lists `bpf` |
 | IOMMU on | `/sys/class/iommu` has an entry |

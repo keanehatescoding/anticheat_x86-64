@@ -199,7 +199,17 @@ int main(void)
     CASE("lockdown unreadable", LOCKDOWN, UNKNOWN, unreadable(LOCKDOWN));
     CASE("lockdown not active", LOCKDOWN, NO, drop(LOCKDOWN));
 
-    CASE("sig_enforce off", MODULE_SIG, NO, put(SIG, "N\n"));
+    CASE("sig_enforce off, lockdown integrity", MODULE_SIG, YES, put(SIG, "N\n"));
+    CASE_WIDE("sig_enforce off, lockdown confidentiality", MODULE_SIG, YES,
+              (put(SIG, "N\n"),
+               put(LOCKDOWN, "none integrity [confidentiality]\n")));
+    CASE_WIDE("sig_enforce off, lockdown none", MODULE_SIG, NO,
+              (put(SIG, "N\n"),
+               put(LOCKDOWN, "[none] integrity confidentiality\n")));
+    CASE_WIDE("sig_enforce off, lockdown not active", MODULE_SIG, NO,
+              (put(SIG, "N\n"), drop(LOCKDOWN)));
+    CASE_WIDE("sig_enforce off, lockdown unreadable", MODULE_SIG, UNKNOWN,
+              (put(SIG, "N\n"), unreadable(LOCKDOWN)));
     CASE("sig_enforce with other content", MODULE_SIG, UNKNOWN, put(SIG, "?\n"));
     CASE("sig_enforce unreadable", MODULE_SIG, UNKNOWN, unreadable(SIG));
     CASE("no module signatures", MODULE_SIG, NO, drop(SIG));
@@ -241,6 +251,15 @@ int main(void)
     cmdline("iommu.passthrough=", AC_POSTURE_YES);
     cmdline("xiommu=pt iommu=ptx", AC_POSTURE_YES);
     cmdline("quiet -- iommu=pt", AC_POSTURE_YES);
+    cmdline("iommu=\"pt\"", AC_POSTURE_NO);
+    cmdline("quiet \"iommu=force,pt\" ro", AC_POSTURE_NO);
+    cmdline("iommu.passthrough=\"1\"", AC_POSTURE_NO);
+    cmdline("iommu=\"pt", AC_POSTURE_NO);
+    cmdline("dyndbg=\"file a.c +p\" iommu=pt", AC_POSTURE_NO);
+    cmdline("dyndbg=\"x iommu=pt y\" ro", AC_POSTURE_YES);
+    cmdline("\"dyndbg=x iommu=pt\"", AC_POSTURE_YES);
+    cmdline("dyndbg=\"x -- y\" iommu=pt", AC_POSTURE_NO);
+    cmdline("iommu", AC_POSTURE_YES);
 
     /* Without the parent directories, nothing can be said about anything. */
     CASE_WIDE("no securityfs", LOCKDOWN, UNKNOWN, drop("/sys/kernel/security"));

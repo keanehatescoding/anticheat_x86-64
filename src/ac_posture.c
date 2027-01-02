@@ -241,6 +241,26 @@ static void check_lockdown(const char *root, struct ac_posture_item *it)
         set(it, AC_POSTURE_UNKNOWN, "unexpected content in %s", path);
 }
 
+/* With sig_enforce off, a kernel that checks signatures still rejects unsigned
+ * modules while lockdown is active, in either mode. */
+static void check_module_sig_lockdown(const char *root,
+                                      struct ac_posture_item *it)
+{
+    static const char path[] = SECURITYFS "/lockdown";
+    char v[128];
+    int n = read_file(root, path, v, sizeof(v));
+
+    if (n < 0)
+        set_unread(it, root, n, path, SECURITYFS "/lsm", AC_POSTURE_NO,
+                   "sig_enforce = N, and the lockdown LSM is not active");
+    else if (strstr(v, "[integrity]") || strstr(v, "[confidentiality]"))
+        set(it, AC_POSTURE_YES, "by lockdown, although sig_enforce = N");
+    else if (strstr(v, "[none]"))
+        set(it, AC_POSTURE_NO, "sig_enforce = N, lockdown = none");
+    else
+        set(it, AC_POSTURE_UNKNOWN, "unexpected content in %s", path);
+}
+
 static void check_module_sig(const char *root, struct ac_posture_item *it)
 {
     static const char path[] = "/sys/module/module/parameters/sig_enforce";
@@ -250,9 +270,10 @@ static void check_module_sig(const char *root, struct ac_posture_item *it)
     if (n < 0)
         set_unread(it, root, n, path, "/sys/module", AC_POSTURE_NO,
                    "the kernel doesn't check module signatures");
-    else if (strcmp(v, "Y") == 0 || strcmp(v, "N") == 0)
-        set(it, v[0] == 'Y' ? AC_POSTURE_YES : AC_POSTURE_NO,
-            "sig_enforce = %s", v);
+    else if (strcmp(v, "Y") == 0)
+        set(it, AC_POSTURE_YES, "sig_enforce = Y");
+    else if (strcmp(v, "N") == 0)
+        check_module_sig_lockdown(root, it);
     else
         set(it, AC_POSTURE_UNKNOWN, "unexpected content in %s", path);
 }
@@ -331,20 +352,53 @@ static int dma_group(const char *root, const char *name, void *arg)
     return 0;
 }
 
+/* Takes the next argument off the command line, without its quotes, the way the
+ * kernel's next_arg() does: a quote anywhere protects spaces up to the next
+ * one, but only those around the whole argument or its value are removed.
+ * *val is NULL if the argument has no "=". Returns NULL at the end. */
+static char *next_arg(char **args, char **val)
+{
+    char *p = *args + strspn(*args, " \t\n"), *param, *end, *eq = NULL;
+    int quoted = *p == '"', in_quote = quoted;
+
+    if (!*p)
+        return NULL;
+    param = p += quoted;
+    for (; *p && (in_quote || !strchr(" \t\n", *p)); p++) {
+        if (*p == '=' && !eq && p != param)
+            eq = p;
+        if (*p == '"')
+            in_quote = !in_quote;
+    }
+    end = p;
+    *args = *p ? p + 1 : p;
+    *end = '\0';
+    *val = NULL;
+    if (eq) {
+        *eq = '\0';
+        *val = eq + 1;
+        if (**val == '"') {
+            (*val)++;
+            quoted = 1;
+        }
+    }
+    if (quoted && end > param && end[-1] == '"')
+        end[-1] = '\0';
+    return param;
+}
+
 /* Does the command line turn passthrough on? As in the kernel, the last of the
  * options that decide this counts. */
 static int cmdline_passthrough(char *cmdline)
 {
-    static const char opt[] = "iommu=", bool_opt[] = "iommu.passthrough=";
-    char *save, *t, *s2, *v;
+    char *save, *t, *v;
     int on = 0;
 
-    for (t = strtok_r(cmdline, " \t\n", &save); t;
-         t = strtok_r(NULL, " \t\n", &save)) {
-        if (strcmp(t, "--") == 0)
-            break;              /* the rest is for init */
-        if (strncmp(t, bool_opt, sizeof(bool_opt) - 1) == 0) {
-            v = t + sizeof(bool_opt) - 1;
+    while ((t = next_arg(&cmdline, &v)) != NULL) {
+        if (!v) {
+            if (strcmp(t, "--") == 0)
+                break;          /* the rest is for init */
+        } else if (strcmp(t, "iommu.passthrough") == 0) {
             if (strchr("1yYtTeE", *v) && *v)
                 on = 1;
             else if (strchr("0nNfFdD", *v) && *v)
@@ -353,9 +407,9 @@ static int cmdline_passthrough(char *cmdline)
                 on = 1;
             else if (strncasecmp(v, "of", 2) == 0)
                 on = 0;
-        } else if (strncmp(t, opt, sizeof(opt) - 1) == 0) {
-            for (v = strtok_r(t + sizeof(opt) - 1, ",", &s2); v;
-                 v = strtok_r(NULL, ",", &s2)) {
+        } else if (strcmp(t, "iommu") == 0) {
+            for (v = strtok_r(v, ",", &save); v;
+                 v = strtok_r(NULL, ",", &save)) {
                 if (strcmp(v, "pt") == 0)
                     on = 1;
                 else if (strcmp(v, "nopt") == 0)
@@ -395,7 +449,8 @@ static void check_dma(const char *root, struct ac_posture_item *it)
         set(it, AC_POSTURE_UNKNOWN, "can't read /proc/cmdline: %s",
             strerror(-c));
     else
-        set(it, AC_POSTURE_YES, "DMA is translated for all %d device groups", n);
+        set(it, AC_POSTURE_YES,
+            "DMA is translated or blocked for all %d device groups", n);
 }
 
 void ac_posture_check(const char *root,
