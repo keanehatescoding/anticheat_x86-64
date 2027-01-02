@@ -260,6 +260,12 @@ int main(void)
     cmdline("iommu.passthrough=disable", AC_POSTURE_YES);
     cmdline("iommu.passthrough=1 iommu.passthrough=enable", AC_POSTURE_NO);
     cmdline("iommu.passthrough=1 iommu.passthrough=disable", AC_POSTURE_UNKNOWN);
+    cmdline("iommu.passthrough=enable iommu.passthrough=disable",
+            AC_POSTURE_YES);
+    cmdline("iommu.passthrough=1 iommu.passthrough=disable "
+            "iommu.passthrough=enable", AC_POSTURE_NO);
+    cmdline("iommu.passthrough=disable iommu.passthrough=enable",
+            AC_POSTURE_UNKNOWN);
     cmdline("iommu.passthrough=enable iommu=pt", AC_POSTURE_NO);
     cmdline("iommu.passthrough=enable iommu=nopt", AC_POSTURE_YES);
     cmdline("quiet -- iommu=pt", AC_POSTURE_YES);

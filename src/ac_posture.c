@@ -393,7 +393,7 @@ static char *next_arg(char **args, char **val)
 static int cmdline_passthrough(char *cmdline)
 {
     char *save, *t, *v;
-    int on = 0;
+    int on = 0, old = 0;    /* on a current and on an older kernel */
 
     while ((t = next_arg(&cmdline, &v)) != NULL) {
         if (!v) {
@@ -401,17 +401,17 @@ static int cmdline_passthrough(char *cmdline)
                 break;          /* the rest is for init */
         } else if (strcmp(t, "iommu.passthrough") == 0) {
             if (strchr("1yYtT", *v) && *v)
-                on = 1;
+                on = old = 1;
             else if (strchr("0nNfF", *v) && *v)
-                on = 0;
+                on = old = 0;
             else if (*v == 'e' || *v == 'E')
-                on = on == 1 ? 1 : -1;
-            else if (*v == 'd' || *v == 'D')
-                on = on == 0 ? 0 : -1;
-            else if (strncasecmp(v, "on", 2) == 0)
                 on = 1;
-            else if (strncasecmp(v, "of", 2) == 0)
+            else if (*v == 'd' || *v == 'D')
                 on = 0;
+            else if (strncasecmp(v, "on", 2) == 0)
+                on = old = 1;
+            else if (strncasecmp(v, "of", 2) == 0)
+                on = old = 0;
         } else if (strcmp(t, "iommu") == 0) {
             /* Like the kernel's iommu_setup(): only the start of each value is
              * compared, and nothing after "usedac" is read. */
@@ -419,13 +419,13 @@ static int cmdline_passthrough(char *cmdline)
                  v && strncmp(v, "usedac", 6) != 0;
                  v = strtok_r(NULL, ",", &save)) {
                 if (strncmp(v, "pt", 2) == 0)
-                    on = 1;
+                    on = old = 1;
                 else if (strncmp(v, "nopt", 4) == 0)
-                    on = 0;
+                    on = old = 0;
             }
         }
     }
-    return on;
+    return on == old ? on : -1;
 }
 
 /* The groups show what each device gets now. The command line also matters for
