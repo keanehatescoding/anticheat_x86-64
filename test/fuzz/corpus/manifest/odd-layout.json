@@ -1,8 +1,10 @@
-{
+{"layer"
+:	{
 	"disable_environment"	:
 {
 "DISABLE_ODD" : "1" } ,
 "library_path"
 : "/tmp/odd.so",
 "name" : "VK_LAYER_ODD_overlay"
+}
 }
