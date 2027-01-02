@@ -41,6 +41,8 @@
  *                       per-slot hook/redirect flagged (see #63)
  *   AC_MOCK_VERSION=N   report ioctl ABI version N instead of the real
  *                       AC_IOCTL_VERSION (simulates a stale module)
+ *   AC_MOCK_PID_REUSED  the pid given to ADD_PROC/DEL_PROC went to another
+ *                       process after the caller read its start time
  *   AC_MOCK_STATE=path  state file location
  *   AC_MOCK_HOOK_LIB=lib:symbol:status
  *                       inject a synthetic VMA for render-hook checks;
@@ -204,6 +206,32 @@ static void read_comm(int pid, char *out, size_t n)
  * process also reads back 0 bytes of cmdline and would have been
  * misclassified as a kernel thread by that heuristic. */
 #define AC_MOCK_PF_KTHREAD 0x00200000UL
+/* The module's check of ac_proc_id.starttime: /proc/<pid>/stat field 22. */
+static int names_another_process(const struct ac_proc_id *id)
+{
+    char path[64], line[1024], *rparen;
+    unsigned long long start = 0;
+    size_t n;
+    FILE *f;
+
+    if (!id->starttime)
+        return 0;
+    if (getenv("AC_MOCK_PID_REUSED"))
+        return 1;
+    snprintf(path, sizeof(path), "/proc/%d/stat", id->pid);
+    f = fopen(path, "r");
+    if (!f)
+        return 1;
+    n = fread(line, 1, sizeof(line) - 1, f);
+    fclose(f);
+    line[n] = '\0';
+    rparen = strrchr(line, ')');
+    return !rparen ||
+           sscanf(rparen + 1, " %*c %*d %*d %*d %*d %*d %*u %*u %*u %*u %*u "
+                  "%*u %*u %*d %*d %*d %*d %*d %*d %llu", &start) != 1 ||
+           start != id->starttime;
+}
+
 static int is_kthread_like(int pid)
 {
     char path[64], line[512], *rparen;
@@ -848,6 +876,10 @@ static int do_ioctl(unsigned long req, void *arg)
          * without root or a loaded module. Checked first, matching
          * ac_add_prot_task()'s precedence: the real module rejects a
          * kernel thread before it ever looks at registry capacity. */
+        if (names_another_process(id)) {
+            errno = ESTALE;
+            return -1;
+        }
         if (is_kthread_like(id->pid)) {
             errno = EINVAL;
             return -1;
@@ -875,6 +907,10 @@ static int do_ioctl(unsigned long req, void *arg)
         struct ac_proc_id *id = arg;
         unsigned int i;
 
+        if (names_another_process(id)) {
+            errno = ESTALE;
+            return -1;
+        }
         for (i = 0; i < S.nprots; i++)
             if (S.prots[i].pid == id->pid) {
                 S.prots[i] = S.prots[S.nprots - 1];

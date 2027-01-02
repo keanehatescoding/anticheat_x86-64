@@ -72,6 +72,36 @@ expect_out "list updates jit=no on re-protect" "jit=no" ./anticheat list
 expect_rc  "protect --comm bash"      0 ./anticheat protect --comm bash
 expect_rc  "unprotect"                0 ./anticheat unprotect --pid $$
 
+echo "== protect / unprotect: the pid must still be the same process (#36) =="
+START=$(./anticheat scan --pid $$ 2>/dev/null | sed -n 's/^start-time: //p')
+expect_rc  "protect, another start time" 1 ./anticheat protect --pid $$ --starttime $((START + 1))
+expect_out "protect, another start time: says why" "another process now" \
+    ./anticheat protect --pid $$ --starttime $((START + 1))
+if ./anticheat list | grep -qw -- "$$"; then
+    fail "protect, another start time: protected pid $$ anyway"
+else
+    pass "protect, another start time: nothing protected"
+fi
+expect_rc  "protect, the start time that scan printed" 0 ./anticheat protect --pid $$ --starttime "$START"
+expect_rc  "unprotect, another start time" 1 ./anticheat unprotect --pid $$ --starttime $((START + 1))
+expect_out "unprotect, another start time: still protected" "$$" ./anticheat list
+expect_rc  "unprotect, the right start time" 0 ./anticheat unprotect --pid $$ --starttime "$START"
+expect_rc  "protect --comm, pid reused after the match" 1 \
+    env AC_MOCK_PID_REUSED=1 ./anticheat protect --comm bash
+expect_out "protect --comm, pid reused: says why" "another process now" \
+    env AC_MOCK_PID_REUSED=1 ./anticheat protect --comm bash
+expect_rc  "protect --pid, no start time: not checked" 0 \
+    env AC_MOCK_PID_REUSED=1 ./anticheat protect --pid $$
+expect_rc  "unprotect --pid, no start time: not checked" 0 \
+    env AC_MOCK_PID_REUSED=1 ./anticheat unprotect --pid $$
+for bad in 0 -1 12x '' 99999999999999999999; do
+    expect_out "--starttime '$bad' refused" "invalid --starttime" \
+        ./anticheat protect --pid $$ --starttime "$bad"
+done
+expect_out "--starttime needs --pid" "requires --pid" ./anticheat protect --comm bash --starttime 5
+expect_out "--starttime with --pid and --comm refused" "cannot be combined" \
+    ./anticheat protect --pid $$ --comm bash --starttime 5
+
 echo "== protect --comm: exe-basename precision (issue #69) =="
 # pid_of_comm() now prefers matching /proc/<pid>/exe's basename (the
 # executable's real, untruncated name) over the raw /proc/<pid>/comm

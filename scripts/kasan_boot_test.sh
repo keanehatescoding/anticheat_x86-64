@@ -194,6 +194,27 @@ echo "AC_KASAN_BOOT: pre-insmod"
 insmod ./anticheat.ko ac_verbose=1 || { echo "AC_KASAN_BOOT: insmod failed"; exit 1; }
 sleep 0.3
 
+# The module must report no lost defense on this kernel: its load-time
+# self-test passed, and it said so without [DEGRADED]. Tracing off, so the
+# trace can't print text that the host-side checks look for.
+set +x
+load_log=\$(dmesg | grep "anticheat: ")
+if printf '%s\n' "\$load_log" | grep -q "anticheat: self-test passed" &&
+    printf '%s\n' "\$load_log" | grep "anticheat: loaded (" | grep -qv "DEGRADED"; then
+    echo "AC_KASAN_BOOT: load self-test ok"
+else
+    printf '%s\n' "\$load_log" | grep -E "DEGRADED|not located|self-test|loaded \("
+    echo "AC_KASAN_BOOT: load self-test FAIL"
+fi
+# During init the module isn't live yet, so the self-test can't see itself
+# in the module walk. Now it can: an empty list would hide every module.
+if ./anticheat modules | grep -qE "^ *anticheat +size="; then
+    echo "AC_KASAN_BOOT: module walk ok"
+else
+    echo "AC_KASAN_BOOT: module walk FAIL"
+fi
+set -x
+
 ./anticheat status
 echo "AC_KASAN_BOOT: status exited \$?"
 
@@ -272,7 +293,7 @@ fi
 if [ "\$privsep_mount_ok" -eq 1 ] && ! mkdir -p /usr/local/share/vulkan/implicit_layer.d 2>/dev/null; then
     privsep_fixture_ok=0
 fi
-if [ "\$privsep_fixture_ok" -eq 1 ] && ! printf '%s\n' '{"name":"VK_LAYER_AC_KASAN_PROBE","library_path":"/tmp/ac_kasan_probe.so"}' > /usr/local/share/vulkan/implicit_layer.d/ac-kasan-probe.json; then
+if [ "\$privsep_fixture_ok" -eq 1 ] && ! printf '%s\n' '{"layer":{"name":"VK_LAYER_AC_KASAN_PROBE","library_path":"/tmp/ac_kasan_probe.so"}}' > /usr/local/share/vulkan/implicit_layer.d/ac-kasan-probe.json; then
     privsep_fixture_ok=0
 fi
 if [ "\$privsep_fixture_ok" -eq 1 ]; then
@@ -348,7 +369,7 @@ if [ "\$periodic_fixture_ok" -eq 1 ]; then
         grep -qE "^pid \${V} \(sleep\): [0-9]+ unrecognized implicit Vulkan layer\(s\) active \(.*VK_LAYER_AC_KASAN_PERIODIC_UNKNOWN.*\(parsed by privsep Vulkan worker batch exchange\)$" "\$periodic_log" &&
             ! grep -q "falling back to monolithic" "\$periodic_log"
     }
-    if ! printf '%s\n' '{"name":"VK_LAYER_AC_KASAN_PERIODIC_UNKNOWN","library_path":"/tmp/ac_kasan_periodic.so"}' > /usr/local/share/vulkan/implicit_layer.d/ac-kasan-periodic.json; then
+    if ! printf '%s\n' '{"layer":{"name":"VK_LAYER_AC_KASAN_PERIODIC_UNKNOWN","library_path":"/tmp/ac_kasan_periodic.so"}}' > /usr/local/share/vulkan/implicit_layer.d/ac-kasan-periodic.json; then
         periodic_fixture_ok=0
     fi
     # Bounded wait for the actual expected signal instead of fixed
@@ -372,7 +393,7 @@ if [ "\$periodic_fixture_ok" -eq 1 ]; then
         periodic_waited=\$((periodic_waited + 1))
     done
     if ! periodic_warned && [ "\$periodic_died_early" -eq 0 ]; then
-        if ! printf '%s\n' '{"name":"VK_LAYER_AC_KASAN_PERIODIC_SECOND","library_path":"/tmp/ac_kasan_periodic2.so"}' > /usr/local/share/vulkan/implicit_layer.d/ac-kasan-periodic2.json; then
+        if ! printf '%s\n' '{"layer":{"name":"VK_LAYER_AC_KASAN_PERIODIC_SECOND","library_path":"/tmp/ac_kasan_periodic2.so"}}' > /usr/local/share/vulkan/implicit_layer.d/ac-kasan-periodic2.json; then
             periodic_fixture_ok=0
         fi
         periodic_waited=0
@@ -525,6 +546,17 @@ done
 
 if ! grep -q "AC_KASAN_BOOT: payload complete" "$CONSOLE_LOG"; then
     echo "FAIL: payload never reported completion -- boot, insmod, or the in-VM script likely crashed/hung before finishing. See $CONSOLE_LOG." >&2
+    exit 1
+fi
+
+# The module must have loaded with every defense active, and must see itself
+# in its own module walk. A missing marker fails as well.
+if ! grep -q "AC_KASAN_BOOT: load self-test ok" "$CONSOLE_LOG"; then
+    echo "FAIL: the module loaded DEGRADED, or its load-time self-test didn't pass. See $CONSOLE_LOG." >&2
+    exit 1
+fi
+if ! grep -q "AC_KASAN_BOOT: module walk ok" "$CONSOLE_LOG"; then
+    echo "FAIL: the module walk doesn't list the anticheat module itself. See $CONSOLE_LOG." >&2
     exit 1
 fi
 

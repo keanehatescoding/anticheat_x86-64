@@ -1217,6 +1217,27 @@ fi
 kill "$AE1_PID" "$AE2_PID" 2>/dev/null
 wait "$AE1_PID" "$AE2_PID" 2>/dev/null
 
+say "protect/unprotect --starttime: a pid that is another process now is refused (#36)"
+# Field 22, counted after the comm field, which may hold spaces.
+VICTIM_START=$(sed 's/.*) //' "/proc/$VICTIM_PID/stat" | cut -d' ' -f20)
+if ./anticheat unprotect --pid "$VICTIM_PID" --starttime "$((VICTIM_START + 1))" >/dev/null 2>&1; then
+    bad "unprotect accepted the wrong start time"
+elif ./anticheat list | grep -qw -- "$VICTIM_PID"; then
+    ok "unprotect refused the wrong start time"
+else
+    bad "unprotect failed on the wrong start time, but dropped the protection"
+fi
+if ./anticheat protect --pid "$VICTIM_PID" --starttime "$((VICTIM_START + 1))" >/dev/null 2>&1; then
+    bad "protect accepted the wrong start time"
+else
+    ok "protect refused the wrong start time"
+fi
+if ./anticheat protect --pid "$VICTIM_PID" --starttime "$VICTIM_START" >/dev/null; then
+    ok "protect accepted the right start time"
+else
+    bad "protect refused the right start time ($VICTIM_START)"
+fi
+
 say "unprotect + cleanup"
 if ./anticheat unprotect --pid "$VICTIM_PID" >/dev/null; then ok "unprotected"; else bad "unprotect"; fi
 [ -n "$CHILD_PID" ] && kill "$CHILD_PID" 2>/dev/null
