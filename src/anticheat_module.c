@@ -634,6 +634,11 @@ static void ac_derive_bounds(unsigned long base, unsigned long anchor)
 /* Yield every this many bytes of scanned image (power of two). */
 #define AC_SCAN_RESCHED_BYTES 0x8000UL
 
+/* How far past the scan's start the table may be. Without _etext the scan
+ * starts inside .text, so this has to cover the rest of .text before it
+ * reaches .rodata: a KASAN kernel has more than 50 MB of it. */
+#define AC_SCAN_FORWARD_BYTES 0x8000000UL   /* 128 MB */
+
 static unsigned long ac_find_syscall_table(void)
 {
     unsigned long rh, wh, lo, hi, addr, base, v1, v2;
@@ -651,13 +656,14 @@ static unsigned long ac_find_syscall_table(void)
                 "using anchor-relative scan window around handler\n");
 
     /* Primary window: from the end of .text forward.  On x86-64 the table
-     * lives in .rodata right after .text. */
-    lo = ac_etext ? ac_etext : (ac_stext ? ac_stext : rh);
-    hi = lo + 0x2000000UL;      /* 32 MB window */
+     * lives in .rodata right after .text. Without _etext, start at the
+     * read handler: it is in .text, so the table is still ahead of it. */
+    lo = ac_etext ? ac_etext : rh;
+    hi = lo + AC_SCAN_FORWARD_BYTES;
     if (READ_ONCE(ac_verbose))
         pr_info("table scan window [0x%lx, 0x%lx)\n", lo, hi);
     for (addr = lo; addr < hi; addr += sizeof(unsigned long)) {
-        /* 32 MB / 8 = 4M iterations, each an ac_kread(), plus a 512-entry
+        /* 128 MB / 8 = 16M iterations, each an ac_kread(), plus a 512-entry
          * plausibility scan per candidate. ac_init() is process context
          * with nothing held, so yield periodically rather than sitting in
          * one uninterruptible burst on a CONFIG_PREEMPT_NONE kernel --
@@ -667,8 +673,13 @@ static unsigned long ac_find_syscall_table(void)
          * path. */
         if ((addr & (AC_SCAN_RESCHED_BYTES - 1)) == 0)
             cond_resched();
-        if (ac_kread(&v1, (void *)addr, sizeof(v1)))
+        if (ac_kread(&v1, (void *)addr, sizeof(v1))) {
+            /* Unmapped: the rest of this page is too. Go to its last word,
+             * so a window that runs past the image takes one fault per page
+             * instead of 512. */
+            addr |= PAGE_SIZE - sizeof(unsigned long);
             continue;
+        }
         if (v1 != rh)
             continue;
         base = addr - __NR_read * sizeof(unsigned long);
@@ -3201,17 +3212,21 @@ static unsigned long long ac_module_size(const struct module *mod)
  * (#82: the previous is_vmalloc_addr() test rejected every real module
  * on x86-64, so ac_build_mod_snapshot() walked zero entries and the
  * hidden-module cross-check was silently dead.) */
-static bool ac_module_sane(const struct module *m)
+static bool ac_module_layout_sane(const struct module *m)
 {
     if (!is_vmalloc_or_module_addr(m))
-        return false;
-    if (m->state != MODULE_STATE_LIVE)
         return false;
     if (!m->mem[MOD_TEXT].base || !m->mem[MOD_TEXT].size)
         return false;
     if (m->mem[MOD_TEXT].size > 0x40000000UL)   /* > 1 GiB text: bogus */
         return false;
     return true;
+}
+
+static bool ac_module_sane(const struct module *m)
+{
+    /* Layout first: it rejects the list head, whose ->state isn't one. */
+    return ac_module_layout_sane(m) && m->state == MODULE_STATE_LIVE;
 }
 
 static int ac_build_vma_snapshot(struct ac_fd_state *st, int pid,
@@ -3863,6 +3878,66 @@ static void ac_clear_protected(void)
     }
 }
 
+/*
+ * Load-time self-test (#94). Each check here stands for a detection that
+ * reports "clean" when it is broken, so nothing else would show the failure.
+ * An example is #82, where ac_module_sane() rejected every module and the
+ * hidden-module check compared against an empty list.
+ *
+ * Call it after misc_register(), when everything it checks is set up. Each
+ * failure goes to the kernel log and to the daemon. Returns their number.
+ */
+static unsigned int __init ac_self_test(void)
+{
+    struct module *m;
+    unsigned int failed = 0, others = 0, sane = 0;
+
+#define AC_SELF_TEST(ok, what)                                              \
+    do {                                                                    \
+        if (!(ok)) {                                                        \
+            failed++;                                                       \
+            pr_err("DEGRADED: self-test failed: %s\n", what);               \
+            ac_emit(AC_EV_INFO, 0, "?",                                     \
+                    "module loaded DEGRADED: self-test failed: %s", what);  \
+        }                                                                   \
+    } while (0)
+
+    /* This module is certainly a real one, and it is always in the list. It
+     * isn't LIVE until ac_init() returns, so check only its layout. */
+    AC_SELF_TEST(ac_module_layout_sane(THIS_MODULE),
+                 "module walk rejects real modules");
+
+    /* The list's own head is always there as well, so a working walk visits
+     * at least that. It can't demand a LIVE module: this one may be the
+     * first that was loaded. */
+    rcu_read_lock();
+    ac_for_each_module_rcu(m) {
+        if (m == THIS_MODULE)
+            continue;
+        others++;
+        if (ac_module_sane(m))
+            sane++;
+    }
+    rcu_read_unlock();
+    AC_SELF_TEST(others, "module walk visits no other entry");
+
+    /* A missing table is reported by the caller. */
+    if (ac_syscall_table) {
+        AC_SELF_TEST(ac_in_core_text(ac_anchor),
+                     "known syscall handler isn't classified as core text");
+        AC_SELF_TEST(ac_entry_bad((unsigned long)THIS_MODULE->mem[MOD_TEXT].base),
+                     "module code is accepted as a syscall handler");
+        AC_SELF_TEST(ac_syscall_baseline_ready &&
+                     bitmap_full(ac_baseline_captured, __NR_syscalls),
+                     "syscall handler baseline is incomplete");
+    }
+#undef AC_SELF_TEST
+
+    if (!failed)
+        pr_info("self-test passed (%u other live modules visible)\n", sane);
+    return failed;
+}
+
 static int __init ac_init(void)
 {
     int ret;
@@ -3946,12 +4021,14 @@ static int __init ac_init(void)
     }
 
     /* Any reason the module is running with less than its full set of
-     * defenses. Both sources have to feed the load line below, or the two
+     * defenses. Every source has to feed the load line below, or the two
      * channels contradict each other: a missing syscall table emits a
      * "loaded DEGRADED" event to the daemon, so an untagged load line in
      * dmesg would tell an operator the opposite of what the daemon was
      * being told. */
     degraded = ac_degraded_n || !ac_syscall_table;
+    if (ac_self_test())
+        degraded = true;
 
     if (ac_degraded_n) {
         char list[256];
