@@ -12,6 +12,10 @@
  *                           in-namespace pid is known but its host pid
  *                           isn't -- --comm below is usually simpler
  *                           when a comm name is available)
+ *   protect --pid N --starttime T    protect that process only if its
+ *                           start time is T (/proc/<pid>/stat field 22,
+ *                           which scan prints), so never another process
+ *                           that has been given pid N since
  *   protect --pid N --jit  mark this pid as a known JIT-using binary
  *                           (Mono/JVM/V8/...) -- anon-exec growth still
  *                           logs, at reduced severity, but isn't
@@ -26,6 +30,7 @@
  *   unprotect --pid N --ns-of REFPID   remove protection from a pid as
  *                           seen inside the pid namespace that host-pid
  *                           REFPID lives in (same targeting as protect)
+ *   unprotect --pid N --starttime T    same check as for protect
  *   list                   list protected processes
  *   scan --pid N           VMA scan (RWX detection)
  *   scan --pid N --ns-of REFPID   scan a pid as seen inside the pid
@@ -580,8 +585,35 @@ static int ac_parse_pid(const char *s, const char *what)
     return (int)v;
 }
 
+/* --starttime: the start time that `scan` prints, so the same number. */
+static unsigned long long ac_parse_starttime(const char *s)
+{
+    char *end;
+    unsigned long long v;
+
+    errno = 0;
+    v = strtoull(s, &end, 10);
+    if (errno != 0 || *s < '0' || *s > '9' || *end != '\0' || v == 0)
+        die("invalid --starttime '%s': must be a positive integer", s);
+    return v;
+}
+
+/* ADD_PROC or DEL_PROC. Says so if the pid now names another process. */
+static int ac_proc_ioctl(unsigned long req, struct ac_proc_id *id)
+{
+    int r = ioctl(dev_fd, req, id);
+
+    if (r < 0 && errno == ESTALE)
+        fprintf(stderr, "pid %d is another process now: its start time is "
+                "not %llu\n", id->pid, id->starttime);
+    else if (r < 0)
+        fprintf(stderr, "ioctl %#lx failed: %s\n", req, strerror(errno));
+    return r;
+}
+
 static int cmd_protect(int argc, char **argv)
 {
+    unsigned long long starttime = 0;
     struct ac_proc_id id;
     int pid = -1, ref_pid = -1, jit = 0, i, n;
     const char *comm = NULL;
@@ -599,16 +631,24 @@ static int cmd_protect(int argc, char **argv)
             if (i + 1 >= argc)
                 die("usage: --ns-of requires a value");
             ref_pid = ac_parse_pid(argv[++i], "--ns-of");
+        } else if (strcmp(argv[i], "--starttime") == 0) {
+            if (i + 1 >= argc)
+                die("usage: --starttime requires a value");
+            starttime = ac_parse_starttime(argv[++i]);
         } else if (strcmp(argv[i], "--jit") == 0)
             jit = 1;
     }
     if (pid < 0 && !comm)
-        die("usage: anticheat protect --pid N [--ns-of REFPID] [--jit] | "
-            "--comm NAME [--jit]");
+        die("usage: anticheat protect --pid N [--ns-of REFPID] "
+            "[--starttime T] [--jit] | --comm NAME [--jit]");
     if (ref_pid >= 0 && comm)
         die("usage: --ns-of cannot be combined with --comm");
     if (ref_pid >= 0 && pid < 0)
         die("usage: --ns-of requires --pid");
+    if (starttime && pid < 0)
+        die("usage: --starttime requires --pid");
+    if (starttime && comm)
+        die("usage: --starttime cannot be combined with --comm");
 
     ac_open("operate");
     if (comm) {
@@ -629,37 +669,41 @@ static int cmd_protect(int argc, char **argv)
         for (i = 0; i < n; i++) {
             char cur_comm[AC_MAX_COMM + 1];
 
-            /* Re-check right before the ioctl, not just at scan time:
-             * pids[i] may have exited and been reused by an unrelated
-             * process in between, and this is our last chance to catch
-             * that before silently protecting the wrong process. Uses the
-             * same exe-basename-preferred match pid_of_comm() used to find
-             * pids[i] in the first place -- re-checking via the plain comm
-             * string alone would reject every pid that was only found via
-             * its exe basename. */
-            if (!pid_identifies_as(pids[i], comm, cur_comm, sizeof(cur_comm))) {
+            memset(&id, 0, sizeof(id));
+            /* pids[i] may have exited since the scan, and been reused by an
+             * unrelated process. So take its start time first, then check
+             * that it still matches, and have the kernel refuse the pid if
+             * the start time is another one by then: the process checked
+             * here is the one that gets protected, or none is (#36). The
+             * check uses the same exe-basename-preferred match as
+             * pid_of_comm() -- the plain comm string alone would reject
+             * every pid that was only found via its exe basename. */
+            if (ac_proc_start_time(pids[i], &id.starttime) != 0 ||
+                !pid_identifies_as(pids[i], comm, cur_comm, sizeof(cur_comm))) {
                 fprintf(stderr,
                         "skipping pid %d: no longer matches '%s' (exited/reused?)\n",
                         pids[i], comm);
                 continue;
             }
-            memset(&id, 0, sizeof(id));
             id.pid = pids[i];
             id.jit_allowed = jit;
             snprintf(id.comm, sizeof(id.comm), "%.*s",
                      (int)sizeof(id.comm) - 1, cur_comm);
-            if (ioctl_ok(AC_IOCTL_ADD_PROC, &id) == 0) {
+            if (ac_proc_ioctl(AC_IOCTL_ADD_PROC, &id) == 0) {
                 printf("protected pid %d (%s)\n", pids[i], id.comm);
                 protected_count++;
             }
         }
         printf("%d process(es) protected\n", protected_count);
+        if (protected_count == 0)
+            return 1;
     } else {
         memset(&id, 0, sizeof(id));
         id.pid = pid;
         id.ref_pid = ref_pid;
         id.jit_allowed = jit;
-        if (ioctl_ok(AC_IOCTL_ADD_PROC, &id) < 0)
+        id.starttime = starttime;
+        if (ac_proc_ioctl(AC_IOCTL_ADD_PROC, &id) < 0)
             return 1;
         printf("protected pid %d (%s)\n", pid, id.comm);
     }
@@ -669,6 +713,7 @@ static int cmd_protect(int argc, char **argv)
 
 static int cmd_unprotect(int argc, char **argv)
 {
+    unsigned long long starttime = 0;
     struct ac_proc_id id;
     int pid = -1, ref_pid = -1, i;
 
@@ -681,16 +726,22 @@ static int cmd_unprotect(int argc, char **argv)
             if (i + 1 >= argc)
                 die("usage: --ns-of requires a value");
             ref_pid = ac_parse_pid(argv[++i], "--ns-of");
+        } else if (strcmp(argv[i], "--starttime") == 0) {
+            if (i + 1 >= argc)
+                die("usage: --starttime requires a value");
+            starttime = ac_parse_starttime(argv[++i]);
         }
     }
     if (pid < 0)
-        die("usage: anticheat unprotect --pid N [--ns-of REFPID]");
+        die("usage: anticheat unprotect --pid N [--ns-of REFPID] "
+            "[--starttime T]");
 
     ac_open("operate");
     memset(&id, 0, sizeof(id));
     id.pid = pid;
     id.ref_pid = ref_pid;
-    if (ioctl_ok(AC_IOCTL_DEL_PROC, &id) < 0)
+    id.starttime = starttime;
+    if (ac_proc_ioctl(AC_IOCTL_DEL_PROC, &id) < 0)
         return 1;
     printf("protection removed from pid %d\n", pid);
     ac_close();
@@ -11254,8 +11305,9 @@ static void usage(const char *prog)
     printf("usage: %s <command> [options]\n"
            "\n"
            "  status                     kernel module status\n"
-           "  protect --pid N [--ns-of REFPID] [--jit] | --comm NAME [--jit]\n"
-           "  unprotect --pid N [--ns-of REFPID]\n"
+           "  protect --pid N [--ns-of REFPID] [--starttime T] [--jit] | "
+           "--comm NAME [--jit]\n"
+           "  unprotect --pid N [--ns-of REFPID] [--starttime T]\n"
            "  list                       list protected processes\n"
            "  scan --pid N [--ns-of REFPID] [--hash [--save|--check]] [--check-hooks] "
            "[--check-preload]\n"
