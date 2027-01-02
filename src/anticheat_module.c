@@ -87,6 +87,16 @@
 /* forward declarations */
 static void ac_emit(unsigned int type, int pid, const char *comm,
                     const char *fmt, ...);
+/* Kernels that have WQ_PERCPU (6.17 and later) want it, or WQ_UNBOUND, named:
+ * newer ones print a WARNING (which taints the kernel, and panics it with
+ * panic_on_warn) if neither is, and later ones then pick WQ_UNBOUND. Older
+ * ones are per-CPU without a flag. */
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 17, 0)
+#define AC_WQ_PERCPU WQ_PERCPU
+#else
+#define AC_WQ_PERCPU 0
+#endif
+
 /* Defined in the kill-from-workqueue section below; the mm-registration
  * deferral in the protected-process registry (see AC_PROT_RESERVED and
  * ac_schedule_prot_add()/ac_schedule_prot_rekey() further down) needs it
@@ -3889,7 +3899,8 @@ static int __init ac_init(void)
      * fine here since each one only touches its own independently-owned
      * pid, with no state shared between work items.
      */
-    ac_wq = alloc_workqueue("anticheat", WQ_MEM_RECLAIM | WQ_HIGHPRI, 0);
+    ac_wq = alloc_workqueue("anticheat",
+                            WQ_MEM_RECLAIM | WQ_HIGHPRI | AC_WQ_PERCPU, 0);
     if (!ac_wq)
         return -ENOMEM;
 
