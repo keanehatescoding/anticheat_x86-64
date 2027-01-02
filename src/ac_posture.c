@@ -218,20 +218,50 @@ static void check_tpm(const char *root, struct ac_posture_item *it)
         set(it, AC_POSTURE_NO, found ? "the TPM is not version 2.0" : "no TPM");
 }
 
-/* The kernel only has this file if the firmware handed it an event log. */
+struct event_logs {
+    int err;                    /* why one couldn't be read, or 0 */
+    int empty, found;
+};
+
+/* The kernel names a log's directory after its TPM, and only has one if the
+ * firmware handed it a log. */
+static int event_log(const char *root, const char *name, void *arg)
+{
+    struct event_logs *l = arg;
+    char path[PATH_MAX], buf[1];        /* too small for a log of any length */
+    int n;
+
+    if (strncmp(name, "tpm", 3) != 0)
+        return 0;
+    n = snprintf(path, sizeof(path), SECURITYFS "/%s/binary_bios_measurements",
+                 name);
+    n = n < (int)sizeof(path) ? read_bytes(root, path, buf, sizeof(buf)) :
+                                -ENAMETOOLONG;
+    if (n == -E2BIG)            /* there is at least one byte */
+        return l->found = 1;
+    if (n == 0)
+        l->empty = 1;
+    else if (n != -ENOENT)
+        l->err = n;
+    return 0;
+}
+
 static void check_measured_boot(const char *root, struct ac_posture_item *it)
 {
-    static const char path[] = SECURITYFS "/tpm0/binary_bios_measurements";
-    char buf[1];                /* too small for a log of any length */
-    int n = read_bytes(root, path, buf, sizeof(buf));
+    struct event_logs l = { 0 };
+    int n = each_entry(root, SECURITYFS, event_log, &l);
 
-    if (n == -E2BIG)            /* there is at least one byte */
+    if (l.found)
         set(it, AC_POSTURE_YES, "present, not checked against the PCRs");
-    else if (n >= 0)
+    else if (n < 0 || l.err)
+        set(it, AC_POSTURE_UNKNOWN, "can't read %s: %s",
+            n < 0 ? SECURITYFS : "the firmware's event log",
+            strerror(n < 0 ? -n : -l.err));
+    else if (l.empty)
         set(it, AC_POSTURE_NO, "the firmware's event log is empty");
-    else
-        set_unread(it, root, n, path, SECURITYFS "/lsm", AC_POSTURE_NO,
-                   "no event log from the firmware");
+    else                        /* unless securityfs isn't mounted */
+        set_unread(it, root, -ENOENT, SECURITYFS, SECURITYFS "/lsm",
+                   AC_POSTURE_NO, "no event log from the firmware");
 }
 
 static void check_lockdown(const char *root, struct ac_posture_item *it)

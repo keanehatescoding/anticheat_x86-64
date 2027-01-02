@@ -19,6 +19,7 @@
 #define SB "/sys/firmware/efi/efivars/SecureBoot-8be4df61-93ca-11d2-aa0d-00e098032b8c"
 #define TPM "/sys/class/tpm/tpm0/tpm_version_major"
 #define LOG "/sys/kernel/security/tpm0/binary_bios_measurements"
+#define LOG1 "/sys/kernel/security/tpm1/binary_bios_measurements"
 #define LOCKDOWN "/sys/kernel/security/lockdown"
 #define LSM "/sys/kernel/security/lsm"
 #define SIG "/sys/module/module/parameters/sig_enforce"
@@ -201,6 +202,16 @@ int main(void)
     CASE("empty event log", MEASURED_BOOT, NO, put(LOG, ""));
     CASE("event log of one byte", MEASURED_BOOT, YES, put(LOG, "x"));
     CASE("event log of one newline", MEASURED_BOOT, YES, put(LOG, "\n"));
+    CASE("event log of a TPM with another number", MEASURED_BOOT, YES,
+         (drop("/sys/kernel/security/tpm0"), put(LOG1, "some events")));
+    CASE("event log of the second TPM", MEASURED_BOOT, YES,
+         (put(LOG, ""), put(LOG1, "some events")));
+    CASE("one event log unreadable, one there", MEASURED_BOOT, YES,
+         (unreadable(LOG), put(LOG1, "some events")));
+    CASE("one event log unreadable, one empty", MEASURED_BOOT, UNKNOWN,
+         (unreadable(LOG), put(LOG1, "")));
+    CASE("no directory for an event log", MEASURED_BOOT, NO,
+         drop("/sys/kernel/security/tpm0"));
     CASE("event log unreadable", MEASURED_BOOT, UNKNOWN, unreadable(LOG));
 
     CASE("lockdown none", LOCKDOWN, NO,
