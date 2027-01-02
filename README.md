@@ -626,7 +626,10 @@ pass restores and publishes `split` mode without a restart. A pass counts
 as successful only when at least one batch exchange completed and the
 whole split parse succeeded: a first batch that completes followed by a
 later batch that fails is a failed pass and does not publish `split`.
-This is separate from `AC_PRIVSEP=auto` startup fallback. `status` reads
+This is separate from `AC_PRIVSEP=auto` startup fallback. After a failed
+startup probe the mode is `unavailable-fallback` if the daemon parses in-process
+instead, and `unavailable-required` if `AC_PRIVSEP=required` forbids that, so
+that checks are inconclusive while the worker keeps failing. `status` reads
 the live daemon's published policy record (mode, consecutive failure
 count, fallback flag) rather than probing the worker itself, and accepts
 it as current only when the daemon's live record lock on that inode
